@@ -52,7 +52,9 @@ jobs:
         with:
           python-version: "3.11"
           cache: pip
-          cache-dependency-path: backend/requirements-dev.txt
+          cache-dependency-path: |
+            backend/requirements-dev.txt
+            backend/constraints.txt
       # requirements-*dev*.txt, not requirements.txt. It carries `cffi`, which
       # is not a linter but a runtime dependency that only shows up on a clean
       # machine: without it `import app.main` dies at collection with

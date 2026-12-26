@@ -29,7 +29,7 @@ from app.routers import quote_intelligence
 from app.seed import SEED_PASSWORD, ensure_org_and_users
 
 ORG = "org_pie"
-AS_OF = date(2026, 7, 1)
+AS_OF = date.today()
 
 OWNER = "s.menon@pie.example"
 MANAGER = "m.rao@pie.example"

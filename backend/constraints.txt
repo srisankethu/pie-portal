@@ -1,0 +1,68 @@
+# The exact version of everything requirements.txt pulls in, transitives included.
+#
+# requirements.txt says what the app needs; this says which release it gets.
+# It is read through the `-c constraints.txt` line at the top of that file, so
+# CI, the production image and a laptop all install the same tree without any of
+# them having to name it.
+#
+# It exists because the ranges alone moved the published contract with no commit
+# behind it: pydantic 2.14 stopped emitting a `pattern` on Decimal fields that
+# 2.13 emitted, `spec_version()` hashes those bytes, and docs/spec went stale on
+# an unchanged tree. Production resolves at image build, so the next deploy would
+# have stamped its syncs with a spec version nobody published.
+#
+# Upgrading is a deliberate commit, as in requirements-dev.txt: change the pin
+# and run `make verify`. To refresh the whole tree, from backend/:
+#
+#   grep -v '^-c' requirements.txt | uv pip compile - --universal --upgrade \
+#     --python-version 3.11 --no-header --annotation-style line
+#
+# pytest and cffi are pinned in requirements-dev.txt as well. If the two ever
+# disagree pip refuses to install, which is the failure wanted.
+
+alembic==1.20.0           # via requirements.txt
+annotated-doc==0.0.5      # via fastapi
+annotated-types==0.8.0    # via pydantic
+anyio==4.15.1             # via httpx, starlette, watchfiles
+certifi==2026.11.20       # via httpcore, httpx, requests
+cffi==2.1.1 ; platform_python_implementation != 'PyPy'  # via cryptography
+charset-normalizer==3.5.1  # via requests
+click==8.5.0              # via uvicorn
+colorama==0.4.6 ; sys_platform == 'win32'  # via pytest
+cryptography==50.0.1      # via requirements.txt
+et-xmlfile==2.0.0         # via openpyxl
+fastapi==0.141.1          # via requirements.txt
+h11==0.16.0               # via httpcore, uvicorn
+httpcore==1.0.9           # via httpx
+httptools==0.8.0          # via uvicorn
+httpx==0.28.1             # via requirements.txt
+idna==3.20                # via anyio, httpx, requests
+iniconfig==2.3.0          # via pytest
+mako==1.4.3               # via alembic
+markupsafe==3.0.3         # via mako
+openpyxl==3.1.5           # via requirements.txt
+packaging==26.3           # via pytest
+pluggy==1.6.0             # via pytest
+psycopg==3.3.6            # via requirements.txt
+psycopg-binary==3.3.6 ; implementation_name != 'pypy'  # via psycopg
+pycparser==3.0 ; implementation_name != 'PyPy' and platform_python_implementation != 'PyPy'  # via cffi
+pydantic==2.13.5          # via fastapi, requirements.txt
+pydantic-core==2.46.5     # via pydantic
+pygments==2.21.0          # via pytest
+pyjwt==2.15.0             # via requirements.txt
+pytest==9.1.1             # via requirements.txt
+python-dotenv==1.2.3      # via uvicorn
+python-multipart==0.0.32  # via requirements.txt
+pyyaml==6.0.3             # via uvicorn, requirements.txt
+requests==2.34.2          # via resend
+resend==2.48.0            # via requirements.txt
+sqlalchemy==2.1.1         # via alembic, requirements.txt
+starlette==1.7.0          # via fastapi
+typing-extensions==4.16.0  # via alembic, anyio, fastapi, psycopg, pydantic, pydantic-core, resend, sqlalchemy, starlette, typing-inspection
+typing-inspection==0.4.4  # via fastapi, pydantic
+tzdata==2026.4 ; sys_platform == 'win32'  # via psycopg
+urllib3==2.8.0            # via requests
+uvicorn==0.54.0           # via requirements.txt
+uvloop==0.22.1 ; platform_python_implementation != 'PyPy' and sys_platform != 'cygwin' and sys_platform != 'win32'  # via uvicorn
+watchfiles==1.3.0         # via uvicorn
+websockets==17.1          # via uvicorn

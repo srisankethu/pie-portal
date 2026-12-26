@@ -1325,7 +1325,10 @@ def test_every_document_the_real_client_projects_lands_usable_as_evidence(sessio
             {"contact_id": vend, "contact_name": "YG", "contact_type": "vendor",
              "status": "active"}], **page},
     }
-    src = ZohoApiSource(http=_FakeHttp(routes), credentials=ZohoCredentials(
+    # `since` is explicit because the payloads carry their real dates, and the
+    # default window is rolling: it would drop the invoice in December 2027.
+    src = ZohoApiSource(http=_FakeHttp(routes), since=date(2025, 1, 1),
+                        credentials=ZohoCredentials(
         organization_id="org-x", client_id="c", client_secret="s",
         refresh_token="r"))
     SyncService(session, src, "org_a").run()

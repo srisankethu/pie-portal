@@ -23,7 +23,7 @@ from app.routers import accounts, commercial, insight, platform_auth
 from app.seed import SEED_PASSWORD, ensure_org_and_users
 
 ORG = "org_pie"          # the seeded default org the demo users belong to
-AS_OF = date(2026, 7, 1)
+AS_OF = date.today()
 
 
 def _d(days_ago: int) -> date:

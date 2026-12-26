@@ -61,6 +61,23 @@ TODAY = clock.today(CommercialThresholds().timezone)
 #: whose *relationship* to today is the claim must be derived from today.
 DUE_NEXT_WEEK = TODAY + timedelta(days=(7 - TODAY.isoweekday()) + 3)
 
+#: When the two overdue documents fell due. Named because the cash-projection
+#: suite reads this same book and asserts the week each one lands in.
+INV_2_DUE = TODAY - timedelta(days=180)
+BILL_1_DUE = TODAY - timedelta(days=124)
+
+
+def _ago(days: int) -> str:
+    """A document date, as the source writes it, ``days`` before TODAY.
+
+    Every past date in the book below goes through this. The book is described
+    by age — "last sold seven months ago", "due four months ago" — and the
+    detectors judge age, so a literal date stops being the situation it was
+    written as: "slow" was a fixed 2026-01-05, which on turning a year old
+    becomes a second dead-stock card and fails 22 tests at once.
+    """
+    return (TODAY - timedelta(days=days)).isoformat()
+
 
 class _Source:
     """A book with one of each situation the detectors can find."""
@@ -123,13 +140,14 @@ class _Source:
             # Settled long ago: a zero balance must produce no receivable at
             # all, which is the case a "count every invoice" fold gets wrong.
             {"invoice_id": "inv1", "invoice_number": "INV-1", "customer_id": "c1",
-             "date": "2024-06-01", "due_date": "2024-07-01", "status": "paid",
+             "date": _ago(790), "due_date": _ago(760), "status": "paid",
              "total": "9000", "balance": "0",
              "line_items": [{"line_item_id": "l1", "item_id": "dead",
                              "quantity": 10, "rate": "900", "item_total": "9000"}]},
-            # Overdue: due 2026-02-04, still owed in full on TODAY.
+            # Overdue: due six months ago, still owed in full on TODAY.
             {"invoice_id": "inv2", "invoice_number": "INV-2", "customer_id": "c1",
-             "date": "2026-01-05", "due_date": "2026-02-04", "status": "overdue",
+             "date": _ago(210), "due_date": INV_2_DUE.isoformat(),
+             "status": "overdue",
              "total": "16700", "balance": "16700",
              "line_items": [{"line_item_id": "l1", "item_id": "slow",
                              "quantity": 20, "rate": "700", "item_total": "14000"},
@@ -143,7 +161,7 @@ class _Source:
             # Two weeks out keeps it off week one of the cash timeline and past
             # a one-week horizon, which is what the projection tests rely on.
             {"invoice_id": "inv3", "invoice_number": "INV-3", "customer_id": "c1",
-             "date": "2026-07-20", "due_date": DUE_NEXT_WEEK.isoformat(),
+             "date": _ago(14), "due_date": DUE_NEXT_WEEK.isoformat(),
              "status": "sent", "total": "85200", "balance": "85200",
              "line_items": [{"line_item_id": "l1", "item_id": "short",
                              "quantity": 100, "rate": "600", "item_total": "60000"},
@@ -157,10 +175,10 @@ class _Source:
         return self._over.get("payments", [
             # Settles inv1 in full. The only thing the receivables fold takes
             # from a receipt is the date.
-            {"payment_id": "pay1", "customer_id": "c1", "date": "2024-07-15",
+            {"payment_id": "pay1", "customer_id": "c1", "date": _ago(746),
              "amount": "9000", "payment_mode": "banktransfer",
              "invoices": [{"invoice_id": "inv1", "invoice_number": "INV-1",
-                           "date": "2024-06-01", "due_date": "2024-07-01",
+                           "date": _ago(790), "due_date": _ago(760),
                            "amount_applied": "9000"}]},
         ])
 
@@ -169,24 +187,24 @@ class _Source:
             # Overdue payable: ₹3,00,000, due four months ago. v1 also becomes
             # the sole source of "dead" and of "slow".
             {"bill_id": "b1", "bill_number": "BILL-1", "vendor_id": "v1",
-             "date": "2026-03-01", "due_date": "2026-04-01", "status": "open",
+             "date": _ago(155), "due_date": BILL_1_DUE.isoformat(), "status": "open",
              "total": "300000", "balance": "300000",
              "line_items": [{"line_item_id": "l1", "item_id": "dead",
                              "quantity": 1000, "rate": "500"}]},
             {"bill_id": "b2", "bill_number": "BILL-2", "vendor_id": "v1",
-             "date": "2026-03-05", "due_date": "2026-04-05", "status": "paid",
+             "date": _ago(151), "due_date": _ago(120), "status": "paid",
              "total": "80000", "balance": "0",
              "line_items": [{"line_item_id": "l1", "item_id": "slow",
                              "quantity": 200, "rate": "400"}]},
             # "excess" is bought from BOTH suppliers, so it is the control:
             # neither may report it as sole-sourced.
             {"bill_id": "b3", "bill_number": "BILL-3", "vendor_id": "v1",
-             "date": "2026-04-01", "due_date": "2026-05-01", "status": "paid",
+             "date": _ago(124), "due_date": _ago(94), "status": "paid",
              "total": "20000", "balance": "0",
              "line_items": [{"line_item_id": "l1", "item_id": "excess",
                              "quantity": 400, "rate": "50"}]},
             {"bill_id": "b4", "bill_number": "BILL-4", "vendor_id": "v2",
-             "date": "2026-04-10", "due_date": "2026-05-10", "status": "paid",
+             "date": _ago(115), "due_date": _ago(85), "status": "paid",
              "total": "20000", "balance": "0",
              "line_items": [{"line_item_id": "l1", "item_id": "excess",
                              "quantity": 400, "rate": "50"}]},
@@ -194,7 +212,7 @@ class _Source:
 
     def list_purchase_orders(self):
         return self._over.get("purchase_orders", [
-            {"purchaseorder_id": "po1", "vendor_id": "v1", "date": "2026-05-01",
+            {"purchaseorder_id": "po1", "vendor_id": "v1", "date": _ago(94),
              "status": "issued", "received_status": "pending",
              "quantity_yet_to_receive": 500, "total": "250000"},
         ])
@@ -312,7 +330,7 @@ def test_the_overdue_payable_figure_is_zoho_s_balance(session):
     d = _by_type(session)[DecisionType.CASH_PAYABLE_OVERDUE.value]
     assert Decimal(d.impact["financial"]) == Decimal("300000")
     assert d.confidence["evidence"]["overdue_bills"] == 1
-    assert d.impact["operational"]["days_past_due"] == (TODAY - date(2026, 4, 1)).days
+    assert d.impact["operational"]["days_past_due"] == (TODAY - BILL_1_DUE).days
 
 
 # ── receivables ─────────────────────────────────────────────────────────────
@@ -325,7 +343,7 @@ def test_the_overdue_receivable_figure_is_zoho_s_balance(session):
     # inv2 alone: inv1 is settled and inv3 is not due yet.
     assert Decimal(d.impact["financial"]) == Decimal("16700")
     assert d.confidence["evidence"]["overdue_invoices"] == 1
-    assert d.impact["operational"]["days_past_due"] == (TODAY - date(2026, 2, 4)).days
+    assert d.impact["operational"]["days_past_due"] == (TODAY - INV_2_DUE).days
 
 
 def test_a_settled_invoice_is_not_a_receivable(session):
@@ -384,7 +402,7 @@ def test_a_receipt_contributes_its_date_and_never_its_amount(session):
     _generate(session)
     rows = load(session, ORG, RECEIVABLES, TODAY)
     (value,) = rows.values()
-    assert value["last_paid_on"] == "2024-07-15"
+    assert value["last_paid_on"] == _ago(746)
     assert value["receipts"] == 1
     # The ₹9,000 receipt is nowhere in the money. Outstanding is the two open
     # balances and nothing else.
@@ -396,7 +414,7 @@ def test_an_invoice_with_no_terms_is_counted_but_never_aged(session):
     untermed invoice as overdue from the day it was raised."""
     _seed(session, invoices=[
         {"invoice_id": "inv9", "invoice_number": "INV-9", "customer_id": "c1",
-         "date": "2025-01-01", "status": "sent",
+         "date": _ago(580), "status": "sent",
          "total": "500000", "balance": "500000",
          "line_items": [{"line_item_id": "l1", "item_id": "dead",
                          "quantity": 10, "rate": "50000",
@@ -517,7 +535,7 @@ def test_a_cost_line_whose_bill_named_no_supplier_is_skipped_not_bucketed(sessio
     from app.state.reducers.supplier import SUPPLIER
 
     _seed(session, bills=[
-        {"bill_id": "nov", "bill_number": "NO-VENDOR", "date": "2026-03-01",
+        {"bill_id": "nov", "bill_number": "NO-VENDOR", "date": _ago(155),
          "status": "open", "total": "900000", "balance": "900000",
          "line_items": [{"line_item_id": "l1", "item_id": "dead",
                          "quantity": 1000, "rate": "900"}]},

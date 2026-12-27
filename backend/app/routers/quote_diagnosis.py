@@ -43,6 +43,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy.orm import Session
 
+from .. import quote_workspace
 from ..authz import Principal, current_principal
 from ..clock import aware
 from ..commercial.policy import load_for_org
@@ -58,7 +59,8 @@ from ..db import get_session
 # a third — on the path that decides whether somebody sees a quote at all.
 from .insight import _assigned_customer_ids
 from .quote_intelligence import (_NO_SUCH_PLATFORM_QUOTE, _holds_account,
-                                 _holds_platform_quote, _visible_customer_ref)
+                                 _holds_platform_quote, _started_by,
+                                 _visible_customer_ref)
 from ..domain import models
 
 router = APIRouter(prefix="/api/v1/quote-diagnosis", tags=["quote-diagnosis"])
@@ -381,9 +383,14 @@ def dismiss(quote_diagnosis_id: str, body: DismissRequest,
     Open to a salesperson on purpose — they are the person the card interrupted,
     and a dismissal only they can make but only a manager can record is a
     dismissal nobody records. It writes a new row; the diagnosis is untouched.
+
+    Open to whoever the card was for, though: the reader of the quote, the
+    person whose draft it is on, or the holder of the account it names. To
+    anybody else it is the same 404 as an id that names nothing.
     """
     row = session.get(models.QuoteDiagnosis, quote_diagnosis_id)
-    if row is None or row.organization_id != principal.organization_id:
+    if (row is None or row.organization_id != principal.organization_id
+            or not _was_shown(session, principal, row)):
         raise HTTPException(status_code=404, detail="no such diagnosis")
     try:
         service.dismiss(session, principal.organization_id,
@@ -396,8 +403,18 @@ def dismiss(quote_diagnosis_id: str, body: DismissRequest,
     return {"dismissed": True, "quote_diagnosis_id": quote_diagnosis_id}
 
 
+def _was_shown(session: Session, principal: Principal,
+               row: models.QuoteDiagnosis) -> bool:
+    if row.customer_id and _holds_account(session, principal, row.customer_id):
+        return True
+    draft = quote_workspace.load(session, principal.organization_id, row.quote_id,
+                                 user_id=principal.user_id)
+    return _holds_platform_quote(session, principal, row.quote_id,
+                                 when_unattributed=_started_by(draft, principal))
+
+
 @router.get("/reasons")
-def reasons() -> dict[str, Any]:
+def reasons(_: Principal = Depends(current_principal)) -> dict[str, Any]:
     """The dismissal vocabulary the front end offers.
 
     Served rather than duplicated in TypeScript: a front end offering a reason

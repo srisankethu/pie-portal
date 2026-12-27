@@ -304,7 +304,13 @@ def test_the_status_screen_does_not_hand_a_salesperson_purchase_values(client,
                          "missing_id": "1", "label": "CNMG 120408", "lines": 2,
                          "value": 2469.0,
                          "examples": [{"document": "KTI/1", "qty": 10,
-                                       "value": 1234.5}]}])
+                                       "value": 1234.5,
+                                       "party": "Zebrawood Carbide Supply"}]},
+                        {"kind": "sales_txn", "code": "UNKNOWN_PRODUCT",
+                         "missing_id": "2", "label": "DNMG 150608", "lines": 1,
+                         "value": 90.0,
+                         "examples": [{"document": "INV/7", "qty": 1, "value": 90.0,
+                                       "party": "Acme Engineering"}]}])
         session.add(run)
         session.commit()
     finally:
@@ -317,6 +323,10 @@ def test_the_status_screen_does_not_hand_a_salesperson_purchase_values(client,
     assert sales["unresolved"][0]["examples"][0]["value"] is None
     assert sales["unresolved"][0]["examples"][0]["qty"] is None
     assert "context" not in sales["skipped_sample"][0]
+    # Who it was bought from is management's, like every other supplier view.
+    # Who it was sold to is how the desk finds the invoice.
+    assert "Zebrawood" not in str(sales)
+    assert sales["unresolved"][1]["examples"][0]["party"] == "Acme Engineering"
     # The control survives: they can still see that something is unresolved,
     # what it is called, and how many lines it holds up.
     assert sales["unresolved"][0]["lines"] == 2
@@ -326,3 +336,4 @@ def test_the_status_screen_does_not_hand_a_salesperson_purchase_values(client,
     owner = client.get("/api/v1/data/status",
                        headers=_hdr(client, "s.menon@pie.example")).json()["last_sync"]
     assert owner["unresolved"][0]["value"] == 2469.0, "a manager still ranks the worklist"
+    assert owner["unresolved"][0]["examples"][0]["party"] == "Zebrawood Carbide Supply"

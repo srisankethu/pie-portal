@@ -383,6 +383,49 @@ def test_the_reasons_endpoint_serves_what_the_writer_accepts(client):
     assert all(r["label"] for r in served)
 
 
+def test_the_reasons_are_for_somebody_signed_in(client):
+    assert client.get("/api/v1/quote-diagnosis/reasons").status_code == 401
+
+
+def test_a_card_on_a_quote_the_reader_may_not_open_cannot_be_dismissed(client):
+    """Reading the quote answered 404 and dismissing its card answered 200, so a
+    "this was wrong" could be filed against a colleague's work."""
+    diagnosis_id = _assess(client, SALES, quote_id="q-mine")["lines"][0]["quote_diagnosis_id"]
+    with client.Maker() as s:
+        s.get(models.Customer, "c1").assigned_user_id = "usr_somebody_else"
+        s.commit()
+
+    def dismiss(card):
+        return client.post(f"/api/v1/quote-diagnosis/{card}/dismiss",
+                           headers=_hdr(client, SALES), json={"reason_code": "OTHER"})
+
+    refused, unknown = dismiss(diagnosis_id), dismiss("not-a-real-id")
+    assert refused.status_code == unknown.status_code == 404
+    assert refused.json() == unknown.json()
+    with client.Maker() as s:
+        assert s.query(models.QuoteDiagnosisDismissal).count() == 0
+
+
+def test_a_card_on_ones_own_draft_can_be_dismissed_whoever_the_customer_is(client):
+    """A walk-in is no account anybody holds, and an unsent draft has nothing
+    recorded about it: the person typing it is who the card interrupted."""
+    with client.Maker() as s:
+        s.add(models.QuoteDraft(quote_id="q-draft", organization_id=ORG,
+                                customer_name="A walk-in", salesperson_id="usr_sales",
+                                number="QB-0001", sequence=1, reference="ref-1",
+                                lines=[], fields={}))
+        s.commit()
+    r = client.post("/api/v1/quote-diagnosis/assess", headers=_hdr(client, SALES),
+                    json={"quote_id": "q-draft",
+                          "lines": [{"line_id": "L1", "product_id": "p1",
+                                     "customer_id": "A walk-in", "qty": 10,
+                                     "quoted_unit_price": 850.0}]})
+    card = r.json()["lines"][0]["quote_diagnosis_id"]
+    assert client.post(f"/api/v1/quote-diagnosis/{card}/dismiss",
+                       headers=_hdr(client, SALES),
+                       json={"reason_code": "OTHER"}).status_code == 200
+
+
 def test_dismissing_a_diagnosis_from_another_organization_is_a_404(client):
     r = client.post("/api/v1/quote-diagnosis/not-a-real-id/dismiss",
                     headers=_hdr(client, SALES),

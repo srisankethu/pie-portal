@@ -212,8 +212,8 @@ def translate_sales_invoice(row: dict[str, Any]) -> dict[str, Any]:
         "invoice_number": str(row.get("number") or "") or None,
         "customer_id": (str(row["customerId"]) if row.get("customerId") else None),
         "customer_name": str(row.get("customerName") or ""),
-        "date": iso_date(row.get("invoiceDate")),
-        "due_date": iso_date(row.get("dueDate")),
+        "date": bc_date(row.get("invoiceDate")),
+        "due_date": bc_date(row.get("dueDate")),
         "status": str(row.get("status") or ""),
         "total": row.get("totalAmountExcludingTax"),
         "balance": row.get("remainingAmount"),
@@ -231,8 +231,8 @@ def translate_purchase_invoice(row: dict[str, Any]) -> dict[str, Any]:
                            or "") or None,
         "vendor_id": (str(row["vendorId"]) if row.get("vendorId") else None),
         "vendor_name": str(row.get("vendorName") or ""),
-        "date": iso_date(row.get("invoiceDate")),
-        "due_date": iso_date(row.get("dueDate")),
+        "date": bc_date(row.get("invoiceDate")),
+        "due_date": bc_date(row.get("dueDate")),
         "status": str(row.get("status") or ""),
         "total": row.get("totalAmountExcludingTax"),
         "balance": row.get("remainingAmount"),
@@ -261,7 +261,8 @@ _BLANK_DATE = "0001-01-01"
 
 
 def bc_date(value: Any) -> Optional[str]:
-    """One Business Central date, with its blank sentinel read as absent."""
+    """One Business Central date, with its blank sentinel read as absent. Every
+    date this module translates comes through here."""
     out = iso_date(value)
     return None if out == _BLANK_DATE else out
 
@@ -325,8 +326,8 @@ def translate_sales_order(row: dict[str, Any]) -> dict[str, Any]:
         "salesorder_id": str(row.get("id")),
         "salesorder_number": str(row.get("number") or "") or None,
         "customer_id": (str(row["customerId"]) if row.get("customerId") else None),
-        "date": iso_date(row.get("orderDate")),
-        "shipment_date": iso_date(row.get("requestedDeliveryDate")),
+        "date": bc_date(row.get("orderDate")),
+        "shipment_date": bc_date(row.get("requestedDeliveryDate")),
         "status": str(row.get("status") or ""),
         "shipped_status": (None if shipped is None
                            else ("shipped" if shipped else "pending")),
@@ -342,8 +343,8 @@ def translate_purchase_order(row: dict[str, Any]) -> dict[str, Any]:
         "purchaseorder_id": str(row.get("id")),
         "purchaseorder_number": str(row.get("number") or "") or None,
         "vendor_id": (str(row["vendorId"]) if row.get("vendorId") else None),
-        "date": iso_date(row.get("orderDate")),
-        "expected_delivery_date": iso_date(row.get("requestedReceiptDate")) or "",
+        "date": bc_date(row.get("orderDate")),
+        "expected_delivery_date": bc_date(row.get("requestedReceiptDate")) or "",
         "status": str(row.get("status") or ""),
         "received_status": (None if received is None
                             else ("received" if received else "to_be_received")),

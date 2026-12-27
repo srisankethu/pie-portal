@@ -563,6 +563,38 @@ def test_two_files_agreeing_on_a_material_number_collide_across_the_paths(
     assert merged["duplicates"] == 1
 
 
+def test_two_workers_rebuilding_one_catalogue_at_start_up_both_finish(
+        tmp_path, monkeypatch):
+    """A container runs several web workers and each rebuilds what its new disk
+    is missing, so two write one catalogue at once and the build lock, which is
+    one process's, is no help. Written to a shared scratch name, the first to
+    finish moved the file away from the other."""
+    source = tmp_path / "0.jsonl"
+    source.write_text(json.dumps({"record_id": "MM1"}) + "\n", encoding="utf-8")
+    out = tmp_path / "out.jsonl"
+
+    def merge():
+        return catalog._merge_decoded([{"key": "a", "path": str(source)}], out,
+                                      tag="source_key", namespace="cx_sls")
+
+    monkeypatch.syspath_prepend(str(catalog.settings.PIE_PARSER_ROOT))
+    from identity import store as records
+    real, others = records.record_namespace, []
+
+    def another_worker_finishes_meanwhile(rec):
+        if not others:
+            others.append(None)
+            others[0] = merge()
+        return real(rec)
+
+    monkeypatch.setattr(records, "record_namespace",
+                        another_worker_finishes_meanwhile)
+    assert merge()["records"] == 1
+    assert others[0]["records"] == 1
+    assert len(out.read_text(encoding="utf-8").splitlines()) == 1
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["0.jsonl", "out.jsonl"]
+
+
 # ── run_decoder on its own ─────────────────────────────────────────────────
 
 def test_run_decoder_keeps_the_rows_it_could_not_read(client, tmp_path):

@@ -49,7 +49,7 @@ nowhere else, and `worker` serves nothing at all — it takes its work from the
 | File | What it is |
 |---|---|
 | `compose.yaml` | The stack. Also the place the backend's environment is defined, once, shared by `api` and `release`. |
-| `deploy/backend.Dockerfile` | API image: dependencies, the app, pie-parser, and the catalogue decoded at build time. |
+| `deploy/backend.Dockerfile` | API image: dependencies, the app and pie-parser. Each company's catalogue is decoded from the database as the API starts. |
 | `deploy/web.Dockerfile` | `npm ci && npm run build`, then the output copied into Caddy. |
 | `deploy/Caddyfile` | TLS, the `/api` proxy, SPA fallback, cache and security headers. |
 | `deploy/release.sh` | Migrations and seeding — the deliberate step. |

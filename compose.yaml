@@ -64,10 +64,12 @@ x-backend-env: &backend-env
   # page on any *other* origin gets nothing.
   CORS_ORIGINS: ""
 
-  # The catalogue was decoded into the image at build time, so a request should
-  # never trigger a corpus decode. docs/operations.md: "Set 0 in constrained
-  # deploys and build out of band."
-  AUTO_BUILD_CATALOG: "0"
+  # Each company's catalogue is decoded from the price lists in the database onto
+  # the container's own disk, and `deploy-up` replaces that disk. On, the API
+  # decodes whatever is missing as it starts, some ten seconds a company. Off,
+  # every deploy leaves quote lines with nothing to match until somebody builds
+  # each company from Setup.
+  AUTO_BUILD_CATALOG: ${AUTO_BUILD_CATALOG:-1}
   PIE_WARM: ${PIE_WARM:-1}
   UVICORN_WORKERS: ${UVICORN_WORKERS:-2}
 

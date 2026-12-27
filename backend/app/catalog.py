@@ -35,6 +35,7 @@ import re
 import sys
 import threading
 import time
+import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -50,6 +51,16 @@ log = logging.getLogger("pie_portal.catalog")
 #: second waits ~2s and rebuilds again, which is harmless because the output is
 #: deterministic.
 _build_lock = threading.Lock()
+
+
+def _scratch(path: Path) -> Path:
+    """Where to write ``path`` before moving it into place.
+
+    A name of its own each time. ``_build_lock`` covers one process, and a
+    container runs several web workers which all rebuild at the same start-up:
+    on a shared name the first to finish moves the file the other is writing.
+    """
+    return path.with_name(f"{path.name}.{uuid.uuid4().hex[:8]}.tmp")
 
 #: The provenance every emitted record carries (see pie-parser's ``StampInfo``).
 #: Uniform across a build — ``run_id`` derives from the input bytes plus the
@@ -1231,7 +1242,7 @@ def write_sidecar(connection_id: str, catalogue_key: str, row: Any) -> None:
     }
     path = _sidecar_path(connection_id, catalogue_key)
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".json.tmp")
+    tmp = _scratch(path)
     tmp.write_text(json.dumps(payload, sort_keys=True, indent=1), encoding="utf-8")
     os.replace(tmp, path)
 
@@ -1349,7 +1360,7 @@ def _merge_decoded(members: List[Dict[str, Any]], out: Path,
     catalog_collisions: Dict[str, str] = {}
     kept_per_member: List[int] = []
     out.parent.mkdir(parents=True, exist_ok=True)
-    tmp = out.with_suffix(out.suffix + ".tmp")
+    tmp = _scratch(out)
     with tmp.open("w", encoding="utf-8") as fh:
         for member in members:
             kept = 0
@@ -1542,7 +1553,7 @@ def _write_union(connection_id: str, members: List[Dict[str, Any]],
         "duplicate_examples": union.duplicate_examples,
         "catalogues": union.catalogues,
     }
-    mtmp = _union_manifest_path(connection_id).with_suffix(".json.tmp")
+    mtmp = _scratch(_union_manifest_path(connection_id))
     mtmp.write_text(json.dumps(manifest, indent=1), encoding="utf-8")
     os.replace(mtmp, _union_manifest_path(connection_id))
     log.info("union catalogue for connection %s: %d records from %d catalogue(s), "

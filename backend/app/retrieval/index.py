@@ -29,6 +29,7 @@ import json
 import logging
 import math
 import os
+import uuid
 from collections import defaultdict
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -210,7 +211,8 @@ class RetrievalIndex:
         """Write atomically: stamp line, ids line, idf line, postings line."""
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(path.suffix + ".tmp")
+        # Named per write: two web workers index the same catalogue at start-up.
+        tmp = path.with_name(f"{path.name}.{uuid.uuid4().hex[:8]}.tmp")
         with tmp.open("w", encoding="utf-8") as fh:
             fh.write(json.dumps(self.stamp.to_dict(), sort_keys=True) + "\n")
             fh.write(json.dumps(self.ids) + "\n")

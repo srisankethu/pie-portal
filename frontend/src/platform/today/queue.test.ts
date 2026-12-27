@@ -155,6 +155,12 @@ describe("what an approver is shown", () => {
     expect(item.cost).toBe("₹1,19,200");
   });
 
+  it("keeps the paise on the price of one", () => {
+    const cheap = approval();
+    cheap.subject = { ...cheap.subject, quoted_unit_price: 11.99, unit_cost: 12.49 };
+    expect(rows(cheap)).toMatchObject({ "Rate asked": "₹11.99", "Landed cost": "₹12.49" });
+  });
+
   it("says a cost is not known rather than dropping the row", () => {
     // Often the reason the request was raised: nobody has recorded one.
     const noCost = approval();

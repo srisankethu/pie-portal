@@ -34,7 +34,7 @@
  * **Nothing here computes money.** Every figure is a string the server already
  * rendered or a number it already computed; this file formats and orders.
  */
-import { money } from "../../money";
+import { exactMoney, money } from "../../money";
 import { formatDate, since } from "../../when";
 import { factLabel, factValue, isPrimaryFact, TYPE_LABEL } from "../format";
 import type { Tone } from "../kit";
@@ -125,15 +125,15 @@ export interface QueueItem {
 function subjectRows(req: ApprovalRequest): QueueRow[] {
   const s = (req.subject ?? {}) as Record<string, unknown>;
   const out: QueueRow[] = [];
-  const push = (label: string, v: unknown, as: "money" | "pct" | "plain") => {
+  const push = (label: string, v: unknown, as: "rate" | "pct" | "plain") => {
     if (v === undefined) return;
     if (v === null || v === "") {
       out.push({ label, value: "Not known" });
       return;
     }
     const n = typeof v === "string" ? Number(v) : v;
-    if (as === "money" && typeof n === "number" && Number.isFinite(n)) {
-      out.push({ label, value: money(n) });
+    if (as === "rate" && typeof n === "number" && Number.isFinite(n)) {
+      out.push({ label, value: exactMoney(n) });
     } else if (as === "pct" && typeof n === "number" && Number.isFinite(n)) {
       out.push({ label, value: `${(n * 100).toFixed(1)}%` });
     } else {
@@ -142,8 +142,8 @@ function subjectRows(req: ApprovalRequest): QueueRow[] {
   };
   push("Item", s.product_ref, "plain");
   push("Quantity", s.qty, "plain");
-  push("Rate asked", s.quoted_unit_price, "money");
-  push("Landed cost", s.unit_cost, "money");
+  push("Rate asked", s.quoted_unit_price, "rate");
+  push("Landed cost", s.unit_cost, "rate");
   push("Margin at that rate", s.margin, "pct");
   return out;
 }

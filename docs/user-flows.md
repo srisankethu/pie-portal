@@ -683,7 +683,8 @@ RESTRICTED types excluded.
    reason**, **Escalate to management**, and "Open the account →".
 5. The action modal requires a note for modify and dismiss; "Log decision" →
    `POST /api/v1/decisions/{decision_id}/action {ACT|OVERRIDE|DISMISS|ESCALATE}`.
-6. A snackbar offers **Undo for 9 seconds** → `REOPEN` (itself audited).
+6. A snackbar offers **Undo for 9 seconds** → `REOPEN` (itself audited). Undoing
+   an escalation also withdraws the approval request it raised.
 
 The same four answers are on every decision in Today's queue, which crosses an
 item off only once the server has recorded one: cancelling the note, or a

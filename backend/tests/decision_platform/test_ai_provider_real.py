@@ -250,6 +250,21 @@ def test_a_margin_movement_is_quoted_in_points_not_per_cent():
     assert "17.5%" not in out["explanation"]
 
 
+@pytest.mark.parametrize("label, value, written", [
+    ("signal.pct_change", -1.0, "pct change -100%"),
+    ("signal.pct_change", 1.5, "pct change 150%"),
+    ("signal.margin_drop_points", 1.0, "margin drop 100 points"),
+    ("signal.orders", 1, "orders 1"),
+])
+def test_the_mock_reads_the_unit_off_the_name_not_the_value(label, value, written):
+    """A complete fall is -1, a whole number like any count, and was written
+    "pct change -1"."""
+    bundle = make_bundle(facts=[(label, value)])
+    raw = MockProvider().complete(*_call(bundle))
+    assert written in json.loads(raw)["explanation"]
+    validate_output(raw, bundle)
+
+
 def test_the_mock_says_on_the_card_that_it_is_not_a_model():
     out = json.loads(MockProvider().complete(*_call(make_bundle())))
     assert "stand-in" in out["caveat"].lower()

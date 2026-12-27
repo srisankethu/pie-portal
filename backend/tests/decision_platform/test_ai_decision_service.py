@@ -419,6 +419,22 @@ def test_the_same_reader_on_unchanged_facts_still_costs_nothing(session):
     assert second["skipped"] >= first["created"] and second["refreshed"] == 0
 
 
+@pytest.mark.parametrize("status", ["VIEWED", "ESCALATED", "DISMISSED", "ACTIONED"])
+def test_a_card_somebody_has_touched_is_not_read_again_for_nothing(session, status):
+    """Opening or answering a card changes nothing the model is told, and cost
+    one call per card on every sync after it."""
+    _seed_readmodel(session)
+    run_detectors(session, ORG)
+    DecisionService(session, ORG, provider=MockProvider()).generate()
+    for d in session.query(models.Decision):
+        d.status = status
+    session.commit()
+    provider = MockProvider()
+    DecisionService(session, ORG, provider=provider).generate()
+    assert provider.calls == 0
+    assert {d.status for d in session.query(models.Decision)} == {status}
+
+
 def test_the_preflight_predicts_that_run_rather_than_the_old_one(session):
     """`preflight.estimate` prices the next run, and an owner reads it before
     pointing a live model at a real book. It applies the same reuse test the

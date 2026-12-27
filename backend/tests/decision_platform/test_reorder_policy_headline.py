@@ -134,6 +134,16 @@ def test_the_shelf_card_and_the_book_wide_count_are_different_questions():
     assert _card(built, "NO_REORDER_POINT")["value"] == 1
 
 
+def test_the_reorder_group_counts_what_is_left_after_open_orders():
+    """The stock screen and the reorder card answer the same question, so they
+    read the same figure."""
+    built = _build([_line("p1", on_hand=120.0, actual_available=20.0,
+                          reorder_level=100.0),
+                    _line("p2", on_hand=120.0, actual_available=None,
+                          reorder_level=100.0)])
+    assert [r["product_id"] for r in built["items"] if r["below_reorder"]] == ["p1"]
+
+
 def test_no_reorder_point_is_ever_invented_for_a_line_that_lacks_one():
     """The refusal this change must not have weakened.
 

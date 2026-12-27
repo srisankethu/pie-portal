@@ -876,3 +876,44 @@ def test_a_returned_escalation_goes_back_to_the_salespersons_queue(client):
     s = client.Maker()
     assert s.get(models.Decision, did).status == DecisionStatus.OPEN.value
     s.close()
+
+
+def _waiting(client):
+    return [r for r in client.get("/api/v1/approvals",
+                                  headers=_hdr(client, MANAGER)).json()["requests"]
+            if r["kind"] == "DECISION_ESCALATION" and r["status"] == "PENDING"]
+
+
+def test_undoing_an_escalation_takes_the_question_back_too(client):
+    """The card went back to the queue and the request stayed PENDING, asking a
+    manager about something nobody was asking any more."""
+    s = client.Maker()
+    did = _decision(s).decision_id
+    s.commit()
+    s.close()
+    act = f"/api/v1/decisions/{did}/action"
+    client.post(act, json={"action": "ESCALATE"}, headers=_hdr(client, SALES))
+    assert len(_waiting(client)) == 1
+
+    r = client.post(act, json={"action": "REOPEN", "note": "Undone by the user"},
+                    headers=_hdr(client, SALES))
+    assert r.status_code == 200 and r.json()["status"] == "OPEN"
+    assert _waiting(client) == []
+    s = client.Maker()
+    row = s.query(models.ApprovalRequest).filter_by(subject_id=did).one()
+    assert row.status == "WITHDRAWN"
+    s.close()
+
+
+def test_a_salesperson_cannot_take_back_a_managers_escalation(client):
+    s = client.Maker()
+    did = _decision(s).decision_id
+    s.commit()
+    s.close()
+    act = f"/api/v1/decisions/{did}/action"
+    client.post(act, json={"action": "ESCALATE"}, headers=_hdr(client, MANAGER))
+    r = client.post(act, json={"action": "REOPEN"}, headers=_hdr(client, SALES))
+    assert r.status_code == 403
+    s = client.Maker()
+    assert s.get(models.Decision, did).status == DecisionStatus.ESCALATED.value
+    s.close()

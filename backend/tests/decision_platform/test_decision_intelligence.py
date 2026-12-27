@@ -975,6 +975,30 @@ def test_one_sale_last_week_is_not_a_rate_to_call_stock_excess_by(session):
     assert _stock_cards(session, _stock_item(499, 499), 3) == {}
 
 
+@pytest.mark.parametrize("on_hand, actual, raised", [
+    (101, 101, False),
+    (100, 100, True),        # at the point, which is what a point is for
+    (99, 99, True),
+    (120, 20, True),         # above it on the shelf, below it once orders ship
+    (120, 110, False),
+])
+def test_the_reorder_card_is_raised_at_the_point_on_what_is_left(
+        session, on_hand, actual, raised):
+    cards = _stock_cards(session, _stock_item(on_hand, actual, reorder_level=100),
+                         5, qty=200)
+    assert (DecisionType.INV_BELOW_REORDER.value in cards) is raised
+    if raised:
+        d = cards[DecisionType.INV_BELOW_REORDER.value]
+        # The units the point keeps, at the price they sell for: 100 × 900.
+        assert Decimal(d.impact["financial"]) == Decimal("90000")
+        assert Decimal(d.impact["operational"]["shortfall"]) == 100 - actual
+
+
+def test_a_line_promised_past_its_shelf_gets_one_card_not_two(session):
+    cards = _stock_cards(session, _stock_item(50, -10, reorder_level=100), 5, qty=200)
+    assert set(cards) == {DecisionType.INV_OVERSOLD.value}
+
+
 def test_no_fold_means_no_decisions_rather_than_empty_ones(session):
     _seed(session)
     th = load_for_org(session, ORG)

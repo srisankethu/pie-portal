@@ -351,12 +351,16 @@ class ExcessCoverDetector:
 
 
 class BelowReorderDetector:
-    """At or below a reorder point somebody actually set.
+    """At or below a reorder point somebody actually set, counting what is left
+    after open orders.
 
     Only for items with a reorder level in Zoho. An item without one cannot be
     below a point that does not exist, and inventing a point here would be the
     platform making a stocking policy in a module whose purpose is not to.
     Those items get their own, much smaller, decision: set one.
+
+    An item promised beyond its shelf already has the oversold card, which says
+    the more urgent thing about the same line.
     """
 
     decision_type = DecisionType.INV_BELOW_REORDER.value
@@ -371,17 +375,21 @@ class BelowReorderDetector:
             on_hand = number(value, "on_hand")
             if reorder is None or reorder <= 0 or on_hand is None:
                 continue
-            if on_hand > reorder:
+            actual = number(value, "actual_available")
+            left = on_hand if actual is None else actual
+            if left > reorder or offtake.promised_beyond_shelf(on_hand, actual) > 0:
                 continue
             rate = number(value, "purchase_rate")
             sold = number(value, "units_sold") or Decimal(0)
             revenue = number(value, "revenue") or Decimal(0)
             # What a stockout costs is the revenue this item earns, not what it
             # cost to buy — so the impact is sized on the revenue per unit
-            # already recorded, over the units needed to get back to the point.
+            # already recorded, over the units the point is set to protect. Over
+            # the shortfall instead, an item exactly at its point is worth
+            # nothing and is never raised.
             per_unit = _revenue_per_unit(value)
-            shortfall = reorder - on_hand
-            at_risk = money(shortfall * per_unit) if per_unit is not None else None
+            shortfall = reorder - left
+            at_risk = money(reorder * per_unit) if per_unit is not None else None
             if at_risk is None or at_risk < policy.min_impact:
                 continue
             yield OpportunityDraft(
@@ -391,19 +399,26 @@ class BelowReorderDetector:
                 impact=Impact(
                     financial=at_risk,
                     basis=("Revenue this item has earned per unit, over the "
-                           "units needed to return to its reorder point"),
+                           "units its reorder point is set to keep"),
                     operational={
                         "on_hand": str(on_hand),
+                        "actual_available": str(left),
                         "reorder_level": str(reorder),
                         "shortfall": str(shortfall),
                     }),
                 rationale=(
-                    f"{on_hand} on hand against a reorder point of {reorder}, "
-                    f"so it is {shortfall} short. Sized at the price this item "
-                    f"has actually sold at across {sold} units."),
+                    f"{on_hand} on hand"
+                    + (f", {left} after open orders," if left != on_hand else "")
+                    + f" against a reorder point of {reorder}, "
+                    + (f"so it is {shortfall} short" if shortfall > 0
+                       else "so it is time to order")
+                    + ". Sized at the price this item has actually sold at "
+                      f"across {sold} units. Stock already on order is not "
+                      "counted: purchase orders are read without their items."),
                 evidence={
                     "state": INVENTORY, "key": product_id,
-                    "on_hand": str(on_hand), "reorder_level": str(reorder),
+                    "on_hand": str(on_hand), "actual_available": str(left),
+                    "reorder_level": str(reorder),
                     "units_sold": str(sold), "revenue": str(revenue),
                     "purchase_rate": str(rate) if rate is not None else None,
                 },

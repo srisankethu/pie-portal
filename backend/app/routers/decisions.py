@@ -644,6 +644,17 @@ def act_on_decision(
         action = HumanAction(body.action)
     except ValueError:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, f"Unknown action {body.action!r}")
+    # Undoing an escalation takes back the question as well as the card. Left
+    # waiting, it asks an approver about something nobody is asking any more.
+    if action is HumanAction.REOPEN:
+        waiting = approvals.open_request_for(
+            session, principal.organization_id, ApprovalKind.DECISION_ESCALATION,
+            d.decision_id)
+        if waiting is not None:
+            try:
+                approvals.withdraw(session, principal, waiting, body.note)
+            except approvals.NotAuthorized as e:
+                raise HTTPException(status.HTTP_403_FORBIDDEN, str(e))
     repo.record_human_action(d, action, actor_user_id=principal.user_id,
                              note=body.note, reason=body.reason)
 

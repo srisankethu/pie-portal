@@ -354,13 +354,6 @@ def test_the_browser_and_the_server_agree_what_an_own_book_candidate_is_called()
         f"sends {SELLABLE_LABEL!r}; every own-book candidate would go unmarked")
 
 
-# ── the send, the outcome, the worklist ──────────────────────────────────────
-# Three shapes the first version of this file did not check, each read by a
-# screen that would break in a browser and nowhere else: the send's reply is
-# what the summary bar's button becomes, the outcome is what the record dialog
-# closes on, and the worklist row is the whole unanswered-quotes screen.
-
-@pytest.mark.requires_pie
 def test_the_settings_form_knows_every_kind_of_setting_the_server_serves():
     """A kind the browser had not heard of fell to the rule for a plain ratio,
     which refuses an empty box — and the two settings that kind was made for are
@@ -374,6 +367,13 @@ def test_the_settings_form_knows_every_kind_of_setting_the_server_serves():
             == set(re.findall(r'"(\w+)"', declared.group(1))))
 
 
+# ── the send, the outcome, the worklist ──────────────────────────────────────
+# Three shapes the first version of this file did not check, each read by a
+# screen that would break in a browser and nowhere else: the send's reply is
+# what the summary bar's button becomes, the outcome is what the record dialog
+# closes on, and the worklist row is the whole unanswered-quotes screen.
+
+@pytest.mark.requires_pie
 def test_the_send_answers_the_estimate_result_the_summary_bar_reads(client, mgmt_hdr, types):
     qid = _clean_quote(client, mgmt_hdr)
     sent = client.post(f"/api/v1/quotes/{qid}/estimate", headers=mgmt_hdr)

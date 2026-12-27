@@ -2076,7 +2076,7 @@ shims, are mounted but are not flows and are not listed here.
 | POST | `/api/v1/identity/{kind}/unlink` | owner | Split a record onto its own fresh identity; record itself unchanged |
 | GET | `/api/v1/identity/{kind}/{identity_id}` | manager/owner | One identity with records and full action history; foreign/unknown → 404 |
 | PATCH | `/api/v1/identity/{kind}/{identity_id}` | owner | Rename (label) an identity; empty label reverts to the derived display name |
-| PUT | `/api/v1/insight/account-owners` | manager/owner | Assign an account to a salesperson (overrides the Zoho-invoice fallback) |
+| PUT | `/api/v1/insight/account-owners` | manager/owner | Assign an account to a salesperson (overrides the Zoho-invoice fallback); its live alerts go with it |
 | DELETE | `/api/v1/insight/account-owners/{customer_id}` | manager/owner | Withdraw an assignment (falls back to Zoho's salesperson) |
 | GET | `/api/v1/insight/bonds` | signed-in | Bond scores, five facets, monthly frames for playback, unscored reasons |
 | GET | `/api/v1/insight/cadence` | signed-in | Day-of-month order wheel + per-customer own-cycle overdue |

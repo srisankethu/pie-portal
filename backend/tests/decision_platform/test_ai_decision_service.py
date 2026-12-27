@@ -389,6 +389,23 @@ def test_switching_the_provider_re_infers_rather_than_keeping_the_mocks_words(se
         "openrouter"}
 
 
+def test_an_unchanged_card_follows_its_account_to_a_new_owner(session):
+    """The skip that saves a model call also skipped who the card is for, so
+    after a change of salesperson the previous one kept it."""
+    _seed_readmodel(session)
+    run_detectors(session, ORG)
+    DecisionService(session, ORG, provider=MockProvider()).generate()
+    session.commit()
+    card = _card(session, "CUSTOMER_DECLINE", "c_decline")
+    assert card.assigned_user_id == "usr_sales"
+
+    session.get(models.Customer, "c_decline").assigned_user_id = "usr_manager"
+    session.commit()
+    report = DecisionService(session, ORG, provider=MockProvider()).generate()
+    assert report["refreshed"] == 0 and report["skipped"] > 0
+    assert _card(session, "CUSTOMER_DECLINE", "c_decline").assigned_user_id == "usr_manager"
+
+
 def test_the_same_reader_on_unchanged_facts_still_costs_nothing(session):
     """The cost guard the above must not have broken: it is the *reader* that
     was added to the test, not a licence to re-infer on every run."""

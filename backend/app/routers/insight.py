@@ -52,6 +52,7 @@ from ..commercial.insight import (absence, adoption, bonds, cadence, capital,
                                   story, supply, terms as vendor_terms, wallet,
                                   weather, withholding)
 from ..db import get_session
+from ..decisions.service import follow_owner
 from ..domain import models
 from ..domain.enums import (LOSS_REASON_NOT_RECORDED,
                             DecisionStatus,
@@ -4252,6 +4253,7 @@ def set_account_owner(body: AccountOwnerIn,
     row.note = body.note
     row.set_by_user_id = principal.user_id
     session.flush()
+    follow_owner(session, customer)
     return {"customer_id": row.customer_id, "owner_user_id": row.user_id,
             "owner_name": user.name, "owner_source": ownership.TYPED,
             "synced_user_id": customer.assigned_user_id}
@@ -4279,6 +4281,8 @@ def clear_account_owner(customer_id: str,
     session.delete(row)
     session.flush()
     customer = session.get(models.Customer, customer_id)
+    if customer is not None:
+        follow_owner(session, customer)
     fell_back = ownership.effective(None,
                                     customer.assigned_user_id if customer else None)
     return {"customer_id": customer_id, "cleared": True,

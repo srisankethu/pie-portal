@@ -23,7 +23,7 @@ from __future__ import annotations
 import hashlib
 from typing import Optional
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from ..ai.interpret import interpret
@@ -35,6 +35,7 @@ from ..config import settings
 from ..context.assembler import assemble_from_signal
 from ..domain import models
 from ..domain.enums import (
+    CLOSED_DECISION_STATUSES,
     RESTRICTED_DECISION_TYPES,
     AiStatus,
     DecisionOrigin,
@@ -156,6 +157,27 @@ def _latest_signals(session: Session, org: str) -> list[models.Signal]:
     return list(latest.values())
 
 
+def follow_owner(session: Session, customer: models.Customer) -> None:
+    """Put an account's live alerts in front of whoever owns it now.
+
+    Called where an owner is typed, so a handover moves the work the same
+    moment it moves the account rather than at the next sync. A quote reading is
+    left where it is: it belongs to the person who asked for it.
+    """
+    owner = ownership.owner_of(session, customer)
+    session.execute(
+        update(models.Decision)
+        .where(models.Decision.organization_id == customer.organization_id,
+               models.Decision.origin == DecisionOrigin.SIGNAL.value,
+               models.Decision.decision_type != DecisionType.QUOTE_CONTEXT.value,
+               models.Decision.assigned_role == Role.SALESPERSON.value,
+               models.Decision.subject_entity_type == SubjectEntityType.CUSTOMER.value,
+               models.Decision.subject_entity_id == customer.customer_id,
+               models.Decision.status.notin_(
+                   sorted(s.value for s in CLOSED_DECISION_STATUSES)))
+        .values(assigned_user_id=owner.user_id if owner else None))
+
+
 class DecisionService:
     def __init__(self, session: Session, organization_id: str,
                  provider: Optional[AIProvider] = None,
@@ -251,6 +273,12 @@ class DecisionService:
             if (existing is not None and _is_news(existing, signal)
                     and existing.status == DecisionStatus.RESOLVED.value):
                 existing.status = DecisionStatus.OPEN.value
+
+            # Before the skip below: who the account belongs to can change while
+            # nothing about the situation has.
+            if (existing is not None
+                    and DecisionStatus(existing.status) not in CLOSED_DECISION_STATUSES):
+                existing.assigned_user_id = self._assigned_user(signal, role)
 
             # cost control: unchanged context *and* unchanged reader on an open
             # decision ⇒ no re-inference. See is_reusable for why the reader is

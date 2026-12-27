@@ -320,7 +320,10 @@ keeps working.
 **Branches.** Manager sees the notice without the button · already licensed or
 a request already open → 409 inline · unknown plan → 400 listing tiers ·
 entitlements fetch fails → the banner is silently absent · a second org
-connecting already-trialled books ends the trial early with a stated reason.
+connecting already-trialled books ends the trial early with a stated reason
+(books on a customer's own server are known by that server's address as well as
+the company code, since every Sage X3 calls its folder PROD) · a paid
+subscription → no notice, however long ago the trial ended.
 **Ends.** Absent · counting down · locked with a pending ask · request recorded.
 
 ### 3.13 First-run setup checklist (`#/` home)
@@ -637,15 +640,18 @@ approvals count for the nav badge.
 5. Every beat/tile/front names a destination the client resolves through
    `vizPath()` — unknown names land on home.
 
-**Branches.** Decision list fails (non-auth) → `LoadFailed` replaces the whole
-routed area ("a loading failure, not an empty queue") with Retry · any 401 →
+**Branches.** Decision list fails (non-auth) → the screens built on it (Today,
+the list, a decision, the decisions on an account) say so with Retry ("a loading
+failure, not an empty queue"); every other screen is unaffected · the plan
+refuses it (403, an ended trial) → those screens say decisions are not part of
+the plan, and Today still offers the approvals waiting · any 401 →
 auth-loss (§3.6) · SALESPERSON → Daily omitted entirely (not rendered-and-403'd)
 and margin-based beats are absent from the storyboard response, flagged
 `restricted_withheld` · daily fetch error → in-place alert, rest of home still
 renders · zero open decisions → "Nothing waiting" (a statement about evidence,
 not "all clear") · a beat carrying a `simulate` action adds "Model it" →
 `#/simulate?scenario=…`.
-**Ends.** Navigates onward via a beat/tile/drill · reads and stays · LoadFailed
+**Ends.** Navigates onward via a beat/tile/drill · reads and stays · load failure
 · empty queue with storyboard.
 
 ### 5.2 Decision queue → detail → act / dismiss / escalate / undo

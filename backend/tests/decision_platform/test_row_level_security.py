@@ -1072,6 +1072,35 @@ def test_an_ended_membership_stops_answering_for_the_switcher(migrated):
         engine.dispose()
 
 
+def test_books_another_tenant_has_trialled_end_the_trial_rather_than_failing(migrated):
+    """The claim that says these books have had their trial belongs to somebody
+    else, so the policy hides it and only the unique constraint can answer."""
+    from app import entitlements
+
+    books = "rls-books-1"
+    owner = sessionmaker(bind=migrated, future=True)
+    with owner() as session:
+        for org in (ORG_A, ORG_B):
+            if session.get(models.Organization, org) is None:
+                session.add(models.Organization(organization_id=org, name=org))
+        session.flush()
+        entitlements.start_trial(session, ORG_B)
+        entitlements.claim_books(session, ORG_A, books)
+        session.commit()
+
+    engine = create_engine(RLS_URL, future=True)
+    try:
+        with sessionmaker(bind=engine, future=True)() as session:
+            tenancy.set_tenant(session, ORG_B)
+            assert entitlements.claim_books(session, ORG_B, books) is None
+            # The transaction is still usable: a connection must not fail over this.
+            assert (entitlements.subscription_for(session, ORG_B).trial_ended_reason
+                    == entitlements.BOOKS_ALREADY_TRIALLED)
+            session.rollback()
+    finally:
+        engine.dispose()
+
+
 # ── the role itself, and the script that creates it ─────────────────────────
 #
 # Everything above proves that policies bind a role which does not bypass them.

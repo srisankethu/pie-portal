@@ -242,6 +242,23 @@ describe("TrialNotice", () => {
     expect(screen.getByRole("alert").className).toMatch(/Warning/);
   });
 
+  it.each(["intelligence", "platform"])(
+    "says nothing to an organization paying for %s", async (plan) => {
+      // The payload goes on describing the finished trial, so the trial being
+      // over is not evidence that anything is locked.
+      await show({
+        ...ended(), status: "ACTIVE", plan, effective_plan: plan,
+        features: { intelligence: true, multi_company: plan === "platform" },
+        locked: plan === "platform" ? [] : ["multi_company"],
+      });
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    });
+
+  it("speaks again once that subscription has ended", async () => {
+    await show({ ...ended(), status: "CANCELLED" });
+    expect(screen.getByRole("alert")).toBeInTheDocument();
+  });
+
   it("still says nothing to a salesperson after expiry", async () => {
     await show(ended(), "SALESPERSON");
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();

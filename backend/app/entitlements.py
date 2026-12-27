@@ -63,13 +63,16 @@ payment confirmation has, and the queue is what it will drain.
 """
 from __future__ import annotations
 
+import hashlib
 import logging
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Optional
+from urllib.parse import urlsplit
 
 from fastapi import Depends, HTTPException, status
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from . import clock
@@ -455,8 +458,24 @@ BOOKS_ALREADY_TRIALLED = (
     "under another organization.")
 
 
-def claim_books(session: Session, organization_id: str,
-                books_key: str) -> Optional[models.IntelligenceTrial]:
+def _server_key(books_key: str, server: str) -> str:
+    """The claim key for books that live on a server of the customer's own.
+
+    A digest rather than the address spelled out: the column holds 64
+    characters and an address and a company name together can pass that. What is
+    compared is the host, its port and its path, because one host can serve two
+    customers under two paths; the scheme and a trailing slash are how somebody
+    typed it.
+    """
+    url = urlsplit(server if "//" in server else f"//{server}")
+    address = f"{url.netloc}{url.path}".rstrip("/").lower()
+    connector = books_key.partition(":")[0]
+    digest = hashlib.sha256(f"{books_key}@{address}".encode()).hexdigest()
+    return f"{connector}@{digest[:40]}"
+
+
+def claim_books(session: Session, organization_id: str, books_key: str, *,
+                server: str = "") -> Optional[models.IntelligenceTrial]:
     """Record that these books belong to this organization's trial. **The
     duplicate-trial check, and the only anti-abuse mechanism there is.**
 
@@ -474,12 +493,24 @@ def claim_books(session: Session, organization_id: str,
     fingerprinting here, no identity graph and none is wanted — see the module
     docstring.
 
+    ``server`` is the address the books are read at, for a system the customer
+    runs themselves, whose company codes are only unique there. A claim written
+    before the address was part of the key names no server, so it is still this
+    organization's own if it holds it, and says nothing about anybody else's.
+
     Never raises. A connection must not fail because a trial bookkeeping write
     could not be made.
     """
     books_key = books_key.strip()
     if not books_key:
         return None
+    if server.strip():
+        unaddressed = session.scalar(select(models.IntelligenceTrial.trial_id).where(
+            models.IntelligenceTrial.zoho_organization_id == books_key,
+            models.IntelligenceTrial.organization_id == organization_id))
+        if unaddressed is not None:
+            return None
+        books_key = _server_key(books_key, server.strip())
     existing = session.scalar(select(models.IntelligenceTrial).where(
         models.IntelligenceTrial.zoho_organization_id == books_key))
     if existing is not None:
@@ -501,8 +532,16 @@ def claim_books(session: Session, organization_id: str,
         # answer to "when did these books first appear here".
         started_at=clock.aware(sub.trial_started_at) if sub is not None and sub.trial_started_at else now,
         ends_at=clock.aware(sub.trial_ends_at) if sub is not None and sub.trial_ends_at else now)
-    session.add(row)
-    session.flush()
+    try:
+        with session.begin_nested():
+            session.add(row)
+    except IntegrityError:
+        # Claimed by an organization whose row the tenant policy hides from this
+        # one, so the read above found nothing. The unique constraint sees past
+        # it, and it is the same answer.
+        log.info("books already trialled org=%s books=%s", organization_id, books_key)
+        end_trial(session, organization_id, reason=BOOKS_ALREADY_TRIALLED)
+        return None
     log.info("books claimed org=%s books=%s", organization_id, books_key)
     return row
 

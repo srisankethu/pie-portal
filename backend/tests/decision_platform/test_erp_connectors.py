@@ -1735,6 +1735,69 @@ def test_the_trial_key_carries_the_connector_so_id_collisions_cannot_spend_it(db
     assert [t.zoho_organization_id for t in trials] == ["netsuite:1234567"]
 
 
+def _x3(host: str, folder: str = "PROD") -> dict:
+    return {"base_url": f"https://{host}:8124", "username": "api",
+            "password": f"pw-{host}", "endpoint": folder}
+
+
+def _on_trial(db, org: str) -> bool:
+    from app import entitlements
+
+    if db.get(models.Organization, org) is None:
+        db.add(models.Organization(organization_id=org, name=org))
+        db.flush()
+    entitlements.start_trial(db, org)
+    return entitlements.resolve(db, org).on_trial
+
+
+def test_two_customers_naming_a_folder_the_same_way_are_two_sets_of_books(db):
+    """PROD is what most Sage X3 installs call it, and two servers each have one."""
+    from app import entitlements
+
+    assert _on_trial(db, ORG) and _on_trial(db, "org_other")
+    conn.connect_erp(db, ORG, connector="sagex3", values=_x3("x3.midwest.example"))
+    conn.connect_erp(db, "org_other", connector="sagex3",
+                     values=_x3("x3.carolina.example"))
+    assert entitlements.resolve(db, "org_other").on_trial
+    assert len(db.scalars(select(models.IntelligenceTrial)).all()) == 2
+
+
+def test_the_same_folder_on_the_same_server_has_still_had_its_trial(db):
+    """However the address was typed: a slash and a capital are not a new server."""
+    from app import entitlements
+
+    _on_trial(db, ORG), _on_trial(db, "org_other")
+    conn.connect_erp(db, ORG, connector="sagex3", values=_x3("x3.midwest.example"))
+    again = {**_x3("X3.Midwest.example"), "username": "second"}
+    again["base_url"] += "/"
+    conn.connect_erp(db, "org_other", connector="sagex3", values=again)
+    ent = entitlements.resolve(db, "org_other")
+    assert not ent.on_trial
+    assert ent.trial_ended_reason == entitlements.BOOKS_ALREADY_TRIALLED
+
+
+def test_a_claim_made_before_the_address_was_in_the_key_is_not_claimed_again(db):
+    """Removing a connection and adding it back is the same books, with the same
+    baseline. The older row names no server, so it speaks for its owner only."""
+    from app import entitlements
+
+    _on_trial(db, ORG), _on_trial(db, "org_other")
+    entitlements.claim_books(db, ORG, "sagex3:PROD")
+    conn.connect_erp(db, ORG, connector="sagex3", values=_x3("x3.midwest.example"))
+    assert len(db.scalars(select(models.IntelligenceTrial)).all()) == 1
+    conn.connect_erp(db, "org_other", connector="sagex3",
+                     values=_x3("x3.carolina.example"))
+    assert entitlements.resolve(db, "org_other").on_trial
+
+
+def test_a_claim_key_fits_its_column_whatever_the_address(db):
+    conn.connect_erp(db, ORG, connector="sagex3",
+                     values=_x3("sage-x3-production.eu-central.hosting.example",
+                                "PRODUCTION_FOLDER_2027"))
+    key = db.scalar(select(models.IntelligenceTrial.zoho_organization_id))
+    assert len(key) <= 64
+
+
 def test_rotation_replaces_the_whole_secret_document(db):
     row = conn.connect_erp(db, ORG, connector="netsuite", values=_NS_VALUES)
     conn.rotate_erp_credential(db, ORG, row.credential_id, values={

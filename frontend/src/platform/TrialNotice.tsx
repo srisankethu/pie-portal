@@ -119,6 +119,10 @@ export function TrialNotice({ session }: { session: PlatformSession }) {
   // the same reasoning `SetupChecklist` gives.
   if (!data?.trial) return null;
   if (session.role === "SALESPERSON") return null;
+  // Paying, so the trial is history. The server goes on describing it — that is
+  // how an ended one is told from never having had one — so its being over says
+  // nothing about what is locked today.
+  if (data.status === "ACTIVE") return null;
 
   const { days_remaining: days, ends_on: endsOn, active, ended_reason: endedReason } =
     data.trial;

@@ -103,8 +103,9 @@ class Prophet21Client(RestTransport):
             if filter_:
                 params["$filter"] = filter_
             body = self.request("GET", url, params=params)
-            rows = body.get("value") if isinstance(body, dict) else None
-            rows = rows if isinstance(rows, list) else []
+            rows = self.rows(
+                body.get("value") if isinstance(body, dict) else None,
+                f"{self._prefix}{name}")
             yield from rows
             if len(rows) < _PAGE:
                 return
@@ -347,16 +348,18 @@ class Prophet21Source:
 
     def list_sales_orders(self) -> Iterable[dict[str, Any]]:
         filter_ = self._date_filter("order_date")
-        return (p for p in (translate_sales_order(r) for r in
-                            self._client.view("oe_hdr", filter_=filter_))
-                if p["status"] != "cancelled"
-                and in_window(p.get("date"), self._since, self._until))
+        return self._tally.listing("salesorder", "salesorder_id", (
+            p for p in (translate_sales_order(r) for r in
+                        self._client.view("oe_hdr", filter_=filter_))
+            if p["status"] != "cancelled"
+            and in_window(p.get("date"), self._since, self._until)))
 
     def list_purchase_orders(self) -> Iterable[dict[str, Any]]:
         filter_ = self._date_filter("order_date")
-        return (p for p in (translate_purchase_order(r) for r in
-                            self._client.view("po_hdr", filter_=filter_))
-                if in_window(p.get("date"), self._since, self._until))
+        return self._tally.listing("purchaseorder", "purchaseorder_id", (
+            p for p in (translate_purchase_order(r) for r in
+                        self._client.view("po_hdr", filter_=filter_))
+            if in_window(p.get("date"), self._since, self._until)))
 
 
 def _build_source(material: CredentialMaterial,

@@ -646,6 +646,34 @@ def test_pagination_is_bounded(monkeypatch):
     assert len(list(_src(http=http).list_items())) == 3
 
 
+@pytest.mark.parametrize("path, key, listing, kind", [
+    ("/salesorders", "salesorders", "list_sales_orders", "salesorder"),
+    ("/purchaseorders", "purchaseorders", "list_purchase_orders", "purchaseorder"),
+    ("/customerpayments", "customerpayments", "list_customer_payments",
+     "customerpayment"),
+    ("/vendorpayments", "vendorpayments", "list_vendor_payments", "vendorpayment"),
+])
+def test_only_a_reply_that_is_a_list_says_what_is_absent(path, key, listing, kind):
+    """The deletion sweep removes what a finished listing did not mention, so
+    a reply with no list in it must never count as a finished empty one."""
+    src = _src(http=FakeHttp({path: {"code": 0, key: []}}))
+    assert list(getattr(src, listing)()) == []
+    assert src.listed[kind] == set() and kind in src.listing_complete
+
+    src = _src(http=FakeHttp({path: {"code": 0, "message": "success"}}))
+    assert list(getattr(src, listing)()) == []
+    assert kind not in src.listing_complete
+
+
+def test_a_void_order_reads_as_absent_and_an_unreadable_date_does_not():
+    src = _src(http=FakeHttp({"/salesorders": {"code": 0, "salesorders": [
+        {"salesorder_id": "OPEN", "date": _today(1), "status": "open"},
+        {"salesorder_id": "VOID", "date": _today(1), "status": "void"},
+        {"salesorder_id": "ODD", "date": "31/13/2026", "status": "open"}]}}))
+    assert [so["salesorder_id"] for so in src.list_sales_orders()] == ["OPEN"]
+    assert src.listed["salesorder"] == {"OPEN", "ODD"}
+
+
 def test_api_error_body_is_surfaced():
     http = FakeHttp({"/items": {"code": 1005, "message": "scope is not permitted"}})
     with pytest.raises(ZohoError) as e:

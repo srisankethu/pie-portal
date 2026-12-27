@@ -783,7 +783,9 @@ def add_connection(session: Session, organization_id: str, *, credential_id: str
 
     No secret is re-entered, so there is no second copy for a rotation to miss.
     A company already connected is updated rather than duplicated: two rows for
-    one company would sync it twice and double every figure.
+    one company would sync it twice and double every figure. One connected again
+    after being removed takes back the id it had, for the same reason — its rows
+    are still held under that id.
     """
     cred = get_credential(session, organization_id, credential_id)
     connector = getattr(cred, "connector", None) or ZOHO_CONNECTOR
@@ -815,6 +817,10 @@ def add_connection(session: Session, organization_id: str, *, credential_id: str
 
     row = existing or models.ZohoConnection(organization_id=organization_id)
     if existing is None:
+        former = _removed_ids(session, organization_id).get(
+            _company_key(connector, zoho_organization_id))
+        if former:
+            row.connection_id = former
         session.add(row)
 
     row.connector = connector
@@ -902,6 +908,35 @@ def record_check(session: Session, connection: models.ZohoConnection, *, ok: boo
     session.flush()
 
 
+#: ``Organization.config`` key: the id each removed connection had, by company.
+_REMOVED_KEY = "removed_connections"
+
+
+def _company_key(connector: str, external_id: str) -> str:
+    return f"{connector}:{external_id}"
+
+
+def _removed_ids(session: Session, organization_id: str) -> dict[str, str]:
+    org = session.get(models.Organization, organization_id)
+    return dict((org.config or {}).get(_REMOVED_KEY) or {}) if org else {}
+
+
+def _remove(session: Session, row: models.ZohoConnection) -> None:
+    """Delete one connection, keeping note of the id its rows are held under.
+
+    The synced rows stay, and every one names this id. Connecting the same
+    company again under a new id would import each document a second time beside
+    them. Kept off ``zoho_connections`` because everything that counts a
+    tenant's companies counts that table's rows.
+    """
+    org = session.get(models.Organization, row.organization_id)
+    if org is not None:
+        key = _company_key(row.connector or ZOHO_CONNECTOR, row.zoho_organization_id)
+        org.config = {**(org.config or {}), _REMOVED_KEY: {
+            **_removed_ids(session, row.organization_id), key: row.connection_id}}
+    session.delete(row)
+
+
 def delete_connection(session: Session, organization_id: str,
                       connection_id: str) -> models.ZohoConnection:
     """Remove one connection. Data already pulled through it is left alone.
@@ -912,7 +947,7 @@ def delete_connection(session: Session, organization_id: str,
     history. Purging that data is a separate, explicit choice.
     """
     row = get_connection(session, organization_id, connection_id)
-    session.delete(row)
+    _remove(session, row)
     session.flush()
     return row
 
@@ -1183,6 +1218,6 @@ def clear_zoho_connection(session: Session, organization_id: str) -> bool:
     """
     rows = list_connections(session, organization_id)
     for row in rows:
-        session.delete(row)
+        _remove(session, row)
     session.flush()
     return bool(rows)

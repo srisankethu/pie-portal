@@ -125,6 +125,25 @@ def test_recompute_is_idempotent(client):
     s.close()
 
 
+def test_a_relationship_with_no_sales_left_leaves_the_table(client):
+    """A voided invoice takes its sale lines with it. The pair is then not
+    computed at all, and its row went on reporting the withdrawn revenue."""
+    s = client.Maker()
+    s.query(models.SalesTxn).filter_by(customer_id="c1").delete()
+    s.commit()
+
+    recompute(s, ORG, customer_ids={"c2"}, as_of=AS_OF)
+    s.commit()
+    held = {r.customer_id for r in s.query(models.CustomerItemMetric)}
+    assert held == {"c1", "c2", "c3", "c4"}, "c1 was not in scope"
+
+    recompute(s, ORG, customer_ids={"c1"}, as_of=AS_OF)
+    s.commit()
+    held = {r.customer_id for r in s.query(models.CustomerItemMetric)}
+    assert held == {"c2", "c3", "c4"}
+    s.close()
+
+
 def test_recompute_never_touches_source_transactions(client):
     s = client.Maker()
     before = (s.query(models.SalesTxn).count(), s.query(models.CostRecord).count())

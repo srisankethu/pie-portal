@@ -249,6 +249,23 @@ def _upsert(session: Session, org: str, c: ComputedRelationship,
     return row
 
 
+def _drop_unsupported(session: Session, org: str, customer_ids: Optional[set[str]],
+                      computed: set[tuple[str, str]]) -> None:
+    """Delete the in-scope rows no remaining sale supports.
+
+    A relationship whose last sale was voided, or reassigned to another
+    customer, is not computed at all — so nothing overwrites its row, and it
+    would go on counting revenue the book has withdrawn.
+    """
+    m = models.CustomerItemMetric
+    held = select(m).where(m.organization_id == org)
+    if customer_ids is not None:
+        held = held.where(m.customer_id.in_(list(customer_ids)))
+    for row in session.scalars(held).all():
+        if (row.customer_id, row.product_id) not in computed:
+            session.delete(row)
+
+
 def recompute(session: Session, org: str, *, customer_ids: Optional[set[str]] = None,
               as_of: Optional[date] = None, emit_signals: bool = True,
               th: Optional[CommercialThresholds] = None) -> RecomputeReport:
@@ -293,6 +310,8 @@ def recompute(session: Session, org: str, *, customer_ids: Optional[set[str]] = 
                 "product_id": c.metrics.product_id,
                 "error": f"{type(e).__name__}: {e}"[:300],
             })
+    _drop_unsupported(session, org, customer_ids, {
+        (c.metrics.customer_id, c.metrics.product_id) for c in computed})
 
     session.flush()
     report.duration_seconds = time.monotonic() - started

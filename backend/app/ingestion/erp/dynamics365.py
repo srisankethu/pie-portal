@@ -119,7 +119,7 @@ class BusinessCentralClient(RestTransport):
         query: Optional[dict[str, Any]] = {"$top": 200, **(params or {})}
         while url:
             body = self.request("GET", url, params=query)
-            yield from body.get("value") or []
+            yield from self.rows(body.get("value"), path)
             # nextLink already carries every parameter, including $top.
             url, query = body.get("@odata.nextLink"), None
 
@@ -464,9 +464,10 @@ class BusinessCentralSource:
 
     def list_sales_orders(self) -> Iterable[dict[str, Any]]:
         params = self._window_filter("orderDate")
-        return (p for p in (translate_sales_order(r)
-                            for r in self._rows("salesOrders", params))
-                if _is_trade(p))
+        return self._tally.listing("salesorder", "salesorder_id", (
+            p for p in (translate_sales_order(r)
+                        for r in self._rows("salesOrders", params))
+            if _is_trade(p)))
 
     # ── writing ─────────────────────────────────────────────────────────────
     def create_sales_quotes(self, customer: str, lines: list[dict], *,
@@ -716,9 +717,10 @@ class BusinessCentralSource:
 
     def list_purchase_orders(self) -> Iterable[dict[str, Any]]:
         params = self._window_filter("orderDate")
-        return (p for p in (translate_purchase_order(r)
-                            for r in self._rows("purchaseOrders", params))
-                if _is_trade(p))
+        return self._tally.listing("purchaseorder", "purchaseorder_id", (
+            p for p in (translate_purchase_order(r)
+                        for r in self._rows("purchaseOrders", params))
+            if _is_trade(p)))
 
 
 def _client_from(material: CredentialMaterial) -> BusinessCentralClient:

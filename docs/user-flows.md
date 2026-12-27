@@ -436,7 +436,8 @@ sign-ins this organization owns that reach no company are listed below it with
 a **Remove** each (`DELETE /api/v1/data/credentials/{id}`, confirm dialog).
 Removing a company deliberately leaves its sign-in on file — so reconnecting
 does not mean re-entering a secret — and this is the way out of that retention
-rather than a reversal of it.
+rather than a reversal of it. The rows it synced stay too, and the same company
+connected again carries on with them rather than importing a second copy.
 **Branches.** Zoho rejects the credential → 502 inline · grant sees no
 companies → stated · remove a sign-in something still connects through → 409
 naming the count · remove one another organization owns → 403 · cancel on
@@ -1328,7 +1329,8 @@ sitting on the Unanswered worklist as a question nobody could answer. The
 deletion sweep covers quotes now, under the three guards it has always
 applied — only a listing that ran to its end, only inside the window the pull
 actually covered, and only this connected company's documents. The header goes
-and its lines with it.
+and its lines with it. Sales orders, purchase orders, payments both ways and
+credits follow the same rule, with whatever they had settled.
 
 **What a sync may never delete is the outcome a person recorded.** Why a quote
 was lost and who took it is a fact somebody entered, not something derived

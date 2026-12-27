@@ -139,10 +139,10 @@ REASONS: dict[str, dict[str, str]] = {
     LOSS_REASON_NOT_RECORDED: {
         "label": "Not recorded",
         "owner": "UNKNOWN",
-        "meaning": "Lost before a reason was asked for. Shown rather than "
-                   "hidden, because these quotes are in the win rate and their "
-                   "silence should be visible beside it. The API refuses new "
-                   "losses without a reason, so this bucket cannot grow.",
+        "meaning": "Declined in the books, which hold no reason, or lost before "
+                   "one was asked for here. Shown rather than hidden, because "
+                   "these quotes are in the win rate and their silence should "
+                   "be visible beside it.",
     },
 }
 
@@ -208,8 +208,8 @@ class DecidedQuote:
     #: can say how many of its losses have no reason because nobody was
     #: asked, as distinct from a person having answered "not recorded".
     source: str = "HUMAN"
-    #: What a person reads and can search for in their own book: the platform
-    #: quote's id when there is one, else the ERP document's own number. It is
+    #: What a person reads and can search for in their own book: the number the
+    #: quote goes by there or in the workspace, else its id. It is
     #: NOT an identifier — an ERP quote number is a per-company sequence, so two
     #: connected books both print ``EST-1041`` and this field is the same string
     #: for both. See ``row_id``.

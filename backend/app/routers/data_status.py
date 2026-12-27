@@ -76,6 +76,11 @@ def _coverage(session: Session, org: str) -> list[dict[str, Any]]:
     ]
 
 
+#: The skips whose ``party`` is a customer. On any other it is a supplier, or a
+#: kind nobody has said the answer for, and neither is named to a salesperson.
+_CUSTOMER_SKIPS = frozenset({"invoice", "sales_txn", "quote_document"})
+
+
 def _run_dict(r: Optional[models.SyncRun], *,
               costs_visible: bool = True) -> Optional[dict[str, Any]]:
     """The run row as the screens read it.
@@ -87,6 +92,8 @@ def _run_dict(r: Optional[models.SyncRun], *,
     have a unit cost, from a screen about data quality. The count of blocked
     lines and the name of what is missing are what the reader needs to act;
     the value only ranks the worklist, and ranking is a manager's job anyway.
+    Who the item was bought from goes with the money: every supplier view here
+    is management's.
     """
     if r is None:
         return None
@@ -94,8 +101,11 @@ def _run_dict(r: Optional[models.SyncRun], *,
     skipped_sample = list(r.skipped_sample or [])
     if not costs_visible:
         unresolved = [{**g, "value": None,
-                       "examples": [{**e, "value": None, "qty": None}
-                                    for e in (g.get("examples") or [])]}
+                       "examples": [
+                           {**e, "value": None, "qty": None,
+                            "party": (e.get("party")
+                                      if g.get("kind") in _CUSTOMER_SKIPS else None)}
+                           for e in (g.get("examples") or [])]}
                       for g in unresolved]
         # The context carries `line_value` and `qty` per row, which is the same
         # number one document at a time.
@@ -1080,7 +1090,12 @@ def phrase_aliases(
     session: Session = Depends(get_session),
 ) -> dict:
     """What the system remembers for this organization's customers: every
-    active phrase alias, newest first, with the customer it was quoted for.
+    confirmed code and every active phrase alias, newest first, with the
+    customer each belongs to.
+
+    One list, because to the person looking for the wrong one they are the same
+    question. ``kind`` says how much each does: a ``code`` resolves on its own,
+    a ``phrase`` is only offered.
 
     Managers may read it — it is the sales team's own vocabulary, and a
     manager needs to see what a salesperson taught. Retiring one is an
@@ -1091,19 +1106,24 @@ def phrase_aliases(
     labels = {row.identity_id: row.label for row in session.scalars(
         select(models.CustomerIdentity).where(
             models.CustomerIdentity.organization_id == principal.organization_id))}
-    rows = identity_service.active_phrase_aliases(session, principal.organization_id)
-    rows.sort(key=lambda r: (r.created_at, r.alias_id), reverse=True)
+    org = principal.organization_id
+    rows = [("phrase", r.alias_id, r.phrase, r.recorded_by_user_id, r)
+            for r in identity_service.active_phrase_aliases(session, org)]
+    rows += [("code", r.mapping_id, r.code, r.confirmed_by_user_id, r)
+             for r in identity_service.active_code_mappings(session, org)]
+    rows.sort(key=lambda row: (row[4].created_at, row[1]), reverse=True)
     return {
         "aliases": [{
-            "alias_id": r.alias_id,
+            "alias_id": alias_id,
+            "kind": kind,
             "identity_id": r.identity_id,
             "customer": labels.get(r.identity_id) or r.identity_id,
-            "phrase": r.phrase,
+            "phrase": written,
             "target_record_id": r.target_record_id,
             "source_ref": r.source_ref,
-            "recorded_by": r.recorded_by_user_id,
+            "recorded_by": by,
             "created_at": clock.iso(clock.aware(r.created_at)),
-        } for r in rows],
+        } for kind, alias_id, written, by, r in rows],
         "can_manage": principal.role is Role.OWNER,
     }
 
@@ -1114,16 +1134,19 @@ def retire_phrase_alias(
     principal: Principal = Depends(require_owner),
     session: Session = Depends(get_session),
 ) -> dict:
-    """Stop offering a remembered phrase. Deactivates; never deletes."""
+    """Forget a remembered phrase or a confirmed code. Deactivates; never
+    deletes."""
     from ..identity import service as identity_service
 
-    row = identity_service.retire_phrase_alias(
-        session, principal.organization_id, alias_id=alias_id,
-        user_id=principal.user_id)
+    org, by = principal.organization_id, principal.user_id
+    row = (identity_service.retire_phrase_alias(
+               session, org, alias_id=alias_id, user_id=by)
+           or identity_service.retire_code_mapping(
+               session, org, mapping_id=alias_id, user_id=by))
     if row is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND,
-                            "No such remembered phrase in this organization.")
-    return {"retired": row.alias_id}
+                            "Nothing remembered under that id in this organization.")
+    return {"retired": alias_id}
 
 
 @router.get("/catalog/retrieval-report")
@@ -1667,9 +1690,12 @@ def run_sync(
             f"pull cannot record its own progress. Run `{FIX}` against it and try "
             f"again. Nothing already synced is affected.")
 
-    run, started = jobs.start_sync(
-        session, org, since=since, full=req.full,
-        connection_id=req.connection_id, triggered_by=principal.user_id)
+    try:
+        run, started = jobs.start_sync(
+            session, org, since=since, full=req.full,
+            connection_id=req.connection_id, triggered_by=principal.user_id)
+    except jobs.OrganizationErased as e:
+        raise HTTPException(status.HTTP_409_CONFLICT, str(e)) from e
 
     return {
         **_sync_state(session, org),

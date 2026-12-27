@@ -767,6 +767,40 @@ def test_signup_can_still_tell_a_taken_address_from_a_free_one(migrated):
         engine.dispose()
 
 
+def test_adding_a_colleague_whose_address_another_tenant_holds_is_refused(migrated):
+    """The policy hides the other tenant's user, so the check passed and the
+    insert died on the unique index: a 500 where one database gives a 409."""
+    from fastapi import HTTPException
+
+    from app.authz import Principal
+    from app.domain.enums import Role
+    from app.routers import admin
+
+    _seed_two_tenants(migrated)
+    with sessionmaker(bind=migrated, future=True)() as session:
+        if session.get(models.User, "rls-taken") is None:
+            session.add(models.User(user_id="rls-taken", organization_id=ORG_A,
+                                    email="colleague@example.test", name="A",
+                                    role="SALESPERSON", active=True))
+            session.commit()
+
+    engine = create_engine(RLS_URL, future=True)
+    try:
+        with sessionmaker(bind=engine, future=True)() as session:
+            tenancy.set_tenant(session, ORG_B)
+            with pytest.raises(HTTPException) as refused:
+                admin.create_user(
+                    admin.CreateUser(email="Colleague@example.test", name="B",
+                                     role=Role.SALESPERSON),
+                    Principal(user_id="rls-owner", organization_id=ORG_B,
+                              role=Role.OWNER, name="B", email=None), session)
+            session.rollback()
+        assert refused.value.status_code == 409
+        assert refused.value.detail == "An account already exists with that email"
+    finally:
+        engine.dispose()
+
+
 def test_a_deactivated_account_still_holds_its_address(migrated):
     """`app_email_registered` deliberately does not filter on `active`, unlike
     `app_login_lookup`. The row seeded above is inactive; sign-up must still
@@ -1068,6 +1102,35 @@ def test_an_ended_membership_stops_answering_for_the_switcher(migrated):
     try:
         with Maker() as session:
             assert tenancy.user_memberships(session, "rls_gone") == []
+    finally:
+        engine.dispose()
+
+
+def test_books_another_tenant_has_trialled_end_the_trial_rather_than_failing(migrated):
+    """The claim that says these books have had their trial belongs to somebody
+    else, so the policy hides it and only the unique constraint can answer."""
+    from app import entitlements
+
+    books = "rls-books-1"
+    owner = sessionmaker(bind=migrated, future=True)
+    with owner() as session:
+        for org in (ORG_A, ORG_B):
+            if session.get(models.Organization, org) is None:
+                session.add(models.Organization(organization_id=org, name=org))
+        session.flush()
+        entitlements.start_trial(session, ORG_B)
+        entitlements.claim_books(session, ORG_A, books)
+        session.commit()
+
+    engine = create_engine(RLS_URL, future=True)
+    try:
+        with sessionmaker(bind=engine, future=True)() as session:
+            tenancy.set_tenant(session, ORG_B)
+            assert entitlements.claim_books(session, ORG_B, books) is None
+            # The transaction is still usable: a connection must not fail over this.
+            assert (entitlements.subscription_for(session, ORG_B).trial_ended_reason
+                    == entitlements.BOOKS_ALREADY_TRIALLED)
+            session.rollback()
     finally:
         engine.dispose()
 

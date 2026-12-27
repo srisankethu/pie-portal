@@ -238,7 +238,14 @@ class CommercialThresholds:
     )
     min_margin: float = 0.12            # hard floor — below this needs approval
     margin_floor: float = 0.15          # soft floor — below this is flagged
-    sales_discretion_band: float = 0.03  # ±band off recommended without approval
+    # Retired, and out of Settings: how far below the recommended price a
+    # salesperson was expected to stay. Nothing ever checked it — the two floors
+    # above decide what needs a signature. The field itself stays because it is
+    # inside the version hash: ``threshold_registry.rebuild`` refuses a recorded
+    # policy whose fields are not today's, so dropping it would leave every line
+    # judged before then with a policy nobody could replay. Nothing sets it and
+    # nothing reads it.
+    sales_discretion_band: float = 0.03
     # A recommended price is rounded to a multiple of this before it is shown,
     # because quoting ₹1,847.31 invites a conversation about the 31 paise. The
     # increment is currency-scaled, not universal: ₹5 is a sensible tick on a
@@ -390,21 +397,20 @@ class CommercialThresholds:
     # which of the two it means.
     dead_stock_days: int = 365
     slow_stock_days: int = 180
-    #: Has the carrying rate above been published anywhere a salesperson could
-    #: read it — a policy document, a training deck, an email?
+    #: Keep what a line costs to hold each month from salespeople? On unless an
+    #: owner turns it off — their decision, December 2026.
     #:
-    #: Off by default, because it is not. Turn it on and the Monthly Cash Drain
-    #: column and its two KPI cards come off the salesperson's stock screen
-    #: automatically: the drain is quantity x cost x rate / 12 and the quantity
-    #: is on the row, so a reader holding the rate recovers every purchase cost
-    #: in the catalogue. Unlike the floor markup, which varies by family and
-    #: takes many observations to unpick, this is one organization-wide
-    #: constant — disclosed once, disclosed permanently.
+    #: The drain is quantity x cost x rate / 12 and the quantity is on the row,
+    #: so a reader who learns the rate recovers every purchase cost in the
+    #: catalogue. Unlike the floor markup, which varies by family and takes many
+    #: observations to unpick, this is one organization-wide constant —
+    #: disclosed once, disclosed permanently. It used to be off until somebody
+    #: remembered to say the rate had got out, which is what the field's name
+    #: still says: saved policies and recorded versions hold it under that name.
     #:
-    #: A setting rather than a paragraph asking somebody to remember on the day
-    #: it happens. It is part of the thresholds version, so a screen rendered
-    #: before and after the change is distinguishable.
-    carrying_rate_is_published: bool = False
+    #: It is part of the thresholds version, so a screen rendered before and
+    #: after the change is distinguishable.
+    carrying_rate_is_published: bool = True
 
     # ── cost of capital ──────────────────────────────────────────────────────
     #
@@ -784,9 +790,10 @@ class CommercialThresholds:
                                         _default("carrying_cost_annual_pct")),
             dead_stock_days=_i("CI_DEAD_STOCK_DAYS", _default("dead_stock_days")),
             slow_stock_days=_i("CI_SLOW_STOCK_DAYS", _default("slow_stock_days")),
+            # Unset, or anything not understood, keeps the figure withheld.
             carrying_rate_is_published=(
                 os.environ.get("CI_CARRYING_RATE_IS_PUBLISHED", "").strip().lower()
-                in ("1", "true", "yes")),
+                not in ("0", "false", "no", "off")),
             # Unset stays unset, exactly as ``effective_tax_rate`` below.
             # ``_f`` would turn a missing variable into a number, and the whole
             # point of this one being ``None`` is that there is none to invent.
@@ -866,7 +873,6 @@ class CommercialThresholds:
             target_margin_by_family=_families(),
             min_margin=_f("CI_MIN_MARGIN", 0.12),
             margin_floor=_f("CI_MARGIN_FLOOR", 0.15),
-            sales_discretion_band=_f("CI_SALES_DISCRETION_BAND", 0.03),
             price_rounding_increment=_f("CI_PRICE_ROUNDING_INCREMENT", 5.0),
             quantity_band_edges=_edges(),
             min_band_transactions=_i("CI_MIN_BAND_TRANSACTIONS", 2),
@@ -949,6 +955,11 @@ class CommercialThresholds:
         that can spell an amount without being told twice.
         """
         from .money import money as _fmt
+        return _fmt(amount, self.currency, unknown=unknown)
+
+    def rate(self, amount, unknown: str = "unknown") -> str:
+        """The price of one, in this policy's currency — ``₹12.40``."""
+        from .money import rate as _fmt
         return _fmt(amount, self.currency, unknown=unknown)
 
     # ── incentive scheme ─────────────────────────────────────────────────────

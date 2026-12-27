@@ -30,6 +30,7 @@ from app.state.reducers.trade import CUSTOMER_ITEM_MONTH, CUSTOMER_MONTH
 #: day the pull ran — a fixed past date would silently exclude it and make the
 #: inventory assertions test nothing.
 TODAY = clock_today()
+pytestmark = pytest.mark.usefixtures("one_business_day")
 
 
 class _Source:

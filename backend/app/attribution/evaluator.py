@@ -40,7 +40,7 @@ from sqlalchemy.orm import Session
 from .. import clock
 from ..commercial import quote_service
 from ..commercial.config import CommercialThresholds
-from ..commercial.insight import periods
+from ..commercial.insight import periods, quote_book
 from ..commercial.policy import load_for_org
 from ..domain import models
 from ..domain.enums import QuoteOutcomeStatus, ValueClass, ValueEventType
@@ -408,7 +408,7 @@ def list_events(session: Session, org: str, *,
         # Named even when it is ``None``, so a client reads "unbounded" from the
         # payload rather than from the key being absent.
         "readable_until": clock.iso(readable_until) if readable_until else None,
-        "currency": "INR",
+        "currency": load_for_org(session, org).currency,
         "page_is_not_a_total": (
             "These are ledger rows, not a rollup. Summing them adds POTENTIAL "
             "to ATTRIBUTED — two statements about the same line — and would "
@@ -517,15 +517,17 @@ def _quote_outcomes(session: Session, org: str,
     # when. It used to be one GROUP BY on the human table, which is the
     # reading Won & lost and the replay each had their own copy of — and a
     # quote the ERP had marked accepted counted on the ERP tab, nowhere else.
-    # ``quote_service.decide`` is now the one answer, so the three agree.
+    # ``quote_service.decide`` is now the one answer, so the three agree — and
+    # the quotes raised and decided in the ERP, which have no row here, are read
+    # beside them, as Won & lost reads them.
     rows = list(session.scalars(
         select(models.QuoteOutcome).where(
             models.QuoteOutcome.organization_id == org)))
-    records = quote_service.records_for_rows(session, org, rows)
+    records = [*quote_service.records_for_rows(session, org, rows).values(),
+               *quote_book.decided_only_in_the_erp(session, org)]
     counts: dict[str, int] = {}
     sent_counts: dict[str, int] = {}
-    for row in rows:
-        rec = records[row.quote_outcome_id]
+    for rec in records:
         if not rec.decided or not _decided_within(rec, start, end):
             continue
         counts[rec.status.value] = counts.get(rec.status.value, 0) + 1
@@ -809,7 +811,7 @@ def value_summary(session: Session, org: str, *,
             "statements and must never be added together."),
         "by_event_type": by_type,
         "productivity": _productivity(session, org, started, until),
-        "currency": "INR",
+        "currency": load_for_org(session, org).currency,
         "evidence_gaps": gaps,
     }
 
@@ -988,7 +990,7 @@ def value_rollup(session: Session, org: str, *,
         "platform_cost": platform_cost,
         "roi": ratio,
         "roi_is_unknown": ratio is None,
-        "currency": "INR",
+        "currency": load_for_org(session, org).currency,
         "evidence_gaps": gaps,
     }
 

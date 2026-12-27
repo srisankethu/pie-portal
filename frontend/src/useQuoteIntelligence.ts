@@ -51,10 +51,16 @@ export function useQuoteIntelligence(quote: Quote | null, token: string): QuoteI
   const [gate, setGate] = useState<QuoteGate | null>(null);
 
   const lines = useMemo(() => assessLines(quote), [quote]);
-  // A stable key over exactly the inputs that change an assessment.
+  // A stable key over exactly the inputs that change an assessment. The cost
+  // somebody entered on the line is one of them and is never sent: the server
+  // reads its own copy. When it was entered is what tells this screen that it
+  // changed, because the figure itself is withheld from some of its readers.
   const key = useMemo(
-    () => JSON.stringify(lines.map((l) => [l.line_id, l.product, l.qty, l.proposed_price])),
-    [lines],
+    () => JSON.stringify([
+      lines.map((l) => [l.line_id, l.product, l.qty, l.proposed_price]),
+      (quote?.lines ?? []).map((l) => [l.customCostSet, l.customCostAt, l.customCost]),
+    ]),
+    [lines, quote],
   );
   const customer = quote?.customer ?? "";
   const quoteId = quote?.id;
@@ -120,7 +126,7 @@ export function useQuoteIntelligence(quote: Quote | null, token: string): QuoteI
         { ...line, override_reason_code: reasonCode, override_reason: reason },
       ]);
       await intelligence.requestApproval(token, {
-        quote_id: quoteId, customer, line_id: lineId, product: line.product,
+        quote_id: quoteId, line_id: lineId,
         qty: line.qty, proposed_price: line.proposed_price,
         reason, reason_code: reasonCode,
       });

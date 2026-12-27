@@ -195,6 +195,33 @@ def test_each_leg_divides_its_position_by_its_own_window(whole_book):
 
 
 # ── 1. inventory the platform never observed ────────────────────────────────
+@pytest.mark.parametrize("as_of", [date(2026, 6, 30), date(2026, 7, 2),
+                                   date(2026, 7, 20)])
+def test_a_steady_book_has_the_same_cycle_on_any_day_of_the_month(as_of):
+    """A thousand a day billed and collected after 45 days, bought at 600 and
+    paid after 30. Dividing two days of July by a whole month of it made every
+    leg half as long again, and the cycle recovered by itself by the 31st."""
+    start = date(2025, 6, 1)
+    days = [start + timedelta(days=i) for i in range((as_of - start).days + 1)]
+    result = _build(
+        as_of=as_of, months=2,
+        invoices=[cycle.Document(book=SLS, date=d, ref=f"i{d}",
+                                 total=Decimal(1000)) for d in days],
+        receipts=[cycle.Applied(book=SLS, on=d + timedelta(days=45),
+                                document_ref=f"i{d}", amount=Decimal(1000))
+                  for d in days],
+        bills=[cycle.Document(book=SLS, date=d, ref=f"b{d}",
+                              total=Decimal(600)) for d in days],
+        bill_payments=[cycle.Applied(book=SLS, on=d + timedelta(days=30),
+                                     document_ref=f"b{d}", amount=Decimal(600))
+                       for d in days],
+        sold=[_sold(SLS, d, "1000", "600") for d in days],
+        held=[_held(SLS, as_of, units="40", unit_cost="600")])
+    latest = _entity(result, SLS)["latest"]
+    assert (latest["dio"], latest["dso"], latest["dpo"]) == (40.0, 45.0, 30.0)
+    assert latest["window"]["end"] == as_of.isoformat()
+
+
 def test_a_month_with_no_stock_observation_has_no_dio_and_no_ccc(whole_book):
     """The claim the whole module is bounded by.
 

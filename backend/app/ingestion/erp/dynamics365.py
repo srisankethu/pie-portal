@@ -39,6 +39,8 @@ SYSTEM = "dynamics365"
 #: Sales-document statuses that are not trade.
 _EXCLUDED_STATUS = {"draft", "in review", "canceled", "cancelled"}
 
+_PAGE = 200
+
 
 class BusinessCentralClient(RestTransport):
     """Token-caching OData against one tenant + environment."""
@@ -113,14 +115,20 @@ class BusinessCentralClient(RestTransport):
     def pages(self, path: str, *, company_id: Optional[str] = None,
               params: Optional[dict[str, Any]] = None
               ) -> Iterator[dict[str, Any]]:
-        """Every record under one entity set, following @odata.nextLink."""
+        """Every record under one entity set, following @odata.nextLink.
+
+        The page size is a preference and never ``$top``, which bounds the whole
+        answer: the server returns that many records and no next link, and a
+        listing cut there reads as complete to the deletion sweep.
+        """
         prefix = f"/companies({company_id})" if company_id else ""
         url: Optional[str] = f"{self._api}{prefix}/{path.lstrip('/')}"
-        query: Optional[dict[str, Any]] = {"$top": 200, **(params or {})}
+        query: Optional[dict[str, Any]] = params
         while url:
-            body = self.request("GET", url, params=query)
-            yield from body.get("value") or []
-            # nextLink already carries every parameter, including $top.
+            body = self.request("GET", url, params=query, headers={
+                "Prefer": f"odata.maxpagesize={_PAGE}"})
+            yield from self.rows(body.get("value"), path)
+            # nextLink already carries every parameter.
             url, query = body.get("@odata.nextLink"), None
 
     def companies(self) -> list[dict[str, Any]]:
@@ -204,8 +212,8 @@ def translate_sales_invoice(row: dict[str, Any]) -> dict[str, Any]:
         "invoice_number": str(row.get("number") or "") or None,
         "customer_id": (str(row["customerId"]) if row.get("customerId") else None),
         "customer_name": str(row.get("customerName") or ""),
-        "date": iso_date(row.get("invoiceDate")),
-        "due_date": iso_date(row.get("dueDate")),
+        "date": bc_date(row.get("invoiceDate")),
+        "due_date": bc_date(row.get("dueDate")),
         "status": str(row.get("status") or ""),
         "total": row.get("totalAmountExcludingTax"),
         "balance": row.get("remainingAmount"),
@@ -223,8 +231,8 @@ def translate_purchase_invoice(row: dict[str, Any]) -> dict[str, Any]:
                            or "") or None,
         "vendor_id": (str(row["vendorId"]) if row.get("vendorId") else None),
         "vendor_name": str(row.get("vendorName") or ""),
-        "date": iso_date(row.get("invoiceDate")),
-        "due_date": iso_date(row.get("dueDate")),
+        "date": bc_date(row.get("invoiceDate")),
+        "due_date": bc_date(row.get("dueDate")),
         "status": str(row.get("status") or ""),
         "total": row.get("totalAmountExcludingTax"),
         "balance": row.get("remainingAmount"),
@@ -253,7 +261,8 @@ _BLANK_DATE = "0001-01-01"
 
 
 def bc_date(value: Any) -> Optional[str]:
-    """One Business Central date, with its blank sentinel read as absent."""
+    """One Business Central date, with its blank sentinel read as absent. Every
+    date this module translates comes through here."""
     out = iso_date(value)
     return None if out == _BLANK_DATE else out
 
@@ -317,8 +326,8 @@ def translate_sales_order(row: dict[str, Any]) -> dict[str, Any]:
         "salesorder_id": str(row.get("id")),
         "salesorder_number": str(row.get("number") or "") or None,
         "customer_id": (str(row["customerId"]) if row.get("customerId") else None),
-        "date": iso_date(row.get("orderDate")),
-        "shipment_date": iso_date(row.get("requestedDeliveryDate")),
+        "date": bc_date(row.get("orderDate")),
+        "shipment_date": bc_date(row.get("requestedDeliveryDate")),
         "status": str(row.get("status") or ""),
         "shipped_status": (None if shipped is None
                            else ("shipped" if shipped else "pending")),
@@ -334,12 +343,14 @@ def translate_purchase_order(row: dict[str, Any]) -> dict[str, Any]:
         "purchaseorder_id": str(row.get("id")),
         "purchaseorder_number": str(row.get("number") or "") or None,
         "vendor_id": (str(row["vendorId"]) if row.get("vendorId") else None),
-        "date": iso_date(row.get("orderDate")),
-        "expected_delivery_date": iso_date(row.get("requestedReceiptDate")) or "",
+        "date": bc_date(row.get("orderDate")),
+        "expected_delivery_date": bc_date(row.get("requestedReceiptDate")) or "",
         "status": str(row.get("status") or ""),
         "received_status": (None if received is None
                             else ("received" if received else "to_be_received")),
         "total": row.get("totalAmountExcludingTax"),
+        "currency_code": (str(row.get("currencyCode")).upper()
+                          if row.get("currencyCode") else None),
         "receives": [],
     }
 
@@ -464,9 +475,10 @@ class BusinessCentralSource:
 
     def list_sales_orders(self) -> Iterable[dict[str, Any]]:
         params = self._window_filter("orderDate")
-        return (p for p in (translate_sales_order(r)
-                            for r in self._rows("salesOrders", params))
-                if _is_trade(p))
+        return self._tally.listing("salesorder", "salesorder_id", (
+            p for p in (translate_sales_order(r)
+                        for r in self._rows("salesOrders", params))
+            if _is_trade(p)))
 
     # ── writing ─────────────────────────────────────────────────────────────
     def create_sales_quotes(self, customer: str, lines: list[dict], *,
@@ -716,9 +728,10 @@ class BusinessCentralSource:
 
     def list_purchase_orders(self) -> Iterable[dict[str, Any]]:
         params = self._window_filter("orderDate")
-        return (p for p in (translate_purchase_order(r)
-                            for r in self._rows("purchaseOrders", params))
-                if _is_trade(p))
+        return self._tally.listing("purchaseorder", "purchaseorder_id", (
+            p for p in (translate_purchase_order(r)
+                        for r in self._rows("purchaseOrders", params))
+            if _is_trade(p)))
 
 
 def _client_from(material: CredentialMaterial) -> BusinessCentralClient:

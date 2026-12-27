@@ -84,8 +84,16 @@ into two containers instead.
    DEFAULT_CURRENCY=INR
    UVICORN_WORKERS=1
    PIE_WARM=1
-   AUTO_BUILD_CATALOG=0
    ```
+
+   `AUTH_SECRET` needs 32 characters or more, and the backend does not start on a
+   value printed in this repository. A service already running on one stops
+   starting at its next deploy; see
+   [the runbook](operations.md#auth_secret-is-refused-after-an-upgrade).
+
+   Add `ZOHO_QUOTE_SERVICE=live` once a company is connected and you want the
+   Quote Builder to read its prices and create quotes there. Until then quotes
+   are priced by hand and marked as sent, and the screen says so.
 
    Add one more once you have run step 4, and it is the difference between
    row-level security being on and being decorative:
@@ -107,12 +115,13 @@ into two containers instead.
    worker holds its own copy of every company catalogue it has answered from —
    ~13 MB each, up to three resident.
 
-   `AUTO_BUILD_CATALOG=0` above is why the first quote will report NOT BUILT
-   rather than pausing: with it off, nothing is decoded at start-up and an
-   owner builds each company from **Setup → Decoded catalogue** when they are
-   ready. On a container this small that is the right trade — a build is ~2
-   seconds of CPU per company and a boot that does several is a boot the
-   health check may time out.
+   Leave `AUTO_BUILD_CATALOG` out, which means on. Every deploy gives the
+   service an empty disk, and at start-up it decodes each company's price lists
+   again from the database, some ten seconds a company against the ten minutes
+   `railway.json` allows the health check. This guide used to set it to `0`. A
+   service that still does loses part matching at **every** deploy, until an
+   owner builds each company from **Setup → Decoded catalogue**: delete the
+   variable.
 
    **Put the Railway service in the same region as the Neon project.** This is
    not a tuning nicety. Every DDL statement and every query is a round trip, so

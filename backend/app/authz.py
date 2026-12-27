@@ -570,6 +570,9 @@ def can_view_decision(principal: Principal, decision: models.Decision) -> bool:
 LOGIN_THROTTLE_THRESHOLD = 5
 #: Base backoff delay in seconds (doubles for each failure past threshold).
 LOGIN_THROTTLE_BASE_DELAY_SECONDS = 30
+#: Where the doubling stops. Anybody who knows an address can run the count up,
+#: so without a ceiling they decide how long its owner stays out.
+LOGIN_THROTTLE_MAX_DELAY_SECONDS = 15 * 60
 
 
 def is_login_throttled(user: models.User) -> Optional[int]:
@@ -579,7 +582,7 @@ def is_login_throttled(user: models.User) -> Optional[int]:
     The delay is 30s * 2^(failures - threshold), so:
     - 5 failures: 30s
     - 6 failures: 60s
-    - 7 failures: 120s, etc.
+    - 7 failures: 120s, etc., up to 15 minutes
 
     Returns None if the account is not throttled.
     """
@@ -590,7 +593,8 @@ def is_login_throttled(user: models.User) -> Optional[int]:
 
     now = datetime.now(timezone.utc)
     failures_since_threshold = user.login_failures_count - LOGIN_THROTTLE_THRESHOLD
-    delay_seconds = LOGIN_THROTTLE_BASE_DELAY_SECONDS * (2 ** failures_since_threshold)
+    delay_seconds = min(LOGIN_THROTTLE_MAX_DELAY_SECONDS,
+                        LOGIN_THROTTLE_BASE_DELAY_SECONDS * (2 ** failures_since_threshold))
     # `clock.aware`, not the bare column: SQLite hands `login_failures_last_at`
     # back tz-naive, and adding a timedelta then comparing against the tz-aware
     # `now` raises "can't compare offset-naive and offset-aware datetimes" — a
@@ -610,6 +614,6 @@ def record_login_failure(user: models.User) -> None:
 
 
 def reset_login_failures(user: models.User) -> None:
-    """Clear failure count on successful login."""
+    """Clear failure count on successful login, or on a password reset."""
     user.login_failures_count = 0
     user.login_failures_last_at = None

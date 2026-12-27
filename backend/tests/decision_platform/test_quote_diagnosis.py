@@ -1152,9 +1152,10 @@ def test_an_assessed_reading_reaches_the_card_as_money_and_days():
 def test_the_money_on_the_card_is_the_readings_own_figures_spelled():
     """Nothing is recomputed between the engine and the card.
 
-    Asserted against ``th.money`` of the reading's own fields rather than
-    against literals, so a renderer that started doing arithmetic of its own
-    would fail here rather than agreeing by coincidence.
+    Asserted against ``th.money`` of the reading's own fields, and ``th.rate``
+    of the ones that are the price of one, rather than against literals, so a
+    renderer that started doing arithmetic of its own would fail here rather
+    than agreeing by coincidence.
     """
     th = _with_rate()
     out = _funded_line()
@@ -1165,10 +1166,10 @@ def test_the_money_on_the_card_is_the_readings_own_figures_spelled():
 
     assert figures["Capital at risk"] == (
         f"{th.money(capital.capital_at_risk)} "
-        f"({th.money(capital.capital_per_unit)} per unit)")
+        f"({th.rate(capital.capital_per_unit)} per unit)")
     assert figures["Funding charge"] == (
         f"{th.money(capital.line_charge)} "
-        f"({th.money(capital.charge_per_unit)} per unit)")
+        f"({th.rate(capital.charge_per_unit)} per unit)")
     assert th.money(capital.line_charge) in view.headline
 
 

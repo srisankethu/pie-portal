@@ -112,6 +112,10 @@ class SignUpRequest(BaseModel):
     email: str = Field(min_length=3, max_length=255)
     password: str = Field(min_length=1, max_length=1024)
     currency: str = Field(default="INR", max_length=8)
+    #: Where the company's day starts and ends, as an IANA name. Asked because
+    #: most ERPs do not report one, and a company that has none runs on the
+    #: deployment's.
+    timezone: Optional[str] = Field(default=None, max_length=64)
     #: Which plan this business wants. Optional, constrained to the ladder by
     #: ``onboarding.parse_requested_plan``, and **granted by nothing** — every
     #: sign-up lands on ``onboarding.SIGNUP_PLAN``. It is a field on a form, not
@@ -167,7 +171,8 @@ def sign_up(body: SignUpRequest, request: Request, response: Response,
         org_id, owner = onboarding.sign_up(
             session, company=body.company, owner_name=body.name,
             owner_email=body.email, password=body.password,
-            currency=body.currency, wants_plan=body.plan)
+            currency=body.currency, timezone=body.timezone,
+            wants_plan=body.plan)
     except onboarding.SignupDisabled as e:            # pragma: no cover — guarded above
         raise HTTPException(status.HTTP_404_NOT_FOUND, str(e)) from e
     except onboarding.SignupRefused as e:

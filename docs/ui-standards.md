@@ -367,6 +367,12 @@ that scrolls sideways, a box whose content is cut off, and a control under
 Keyboard navigation, visible focus, ARIA labels where the markup does not
 already carry the meaning, sufficient contrast, and descriptive tooltips.
 
+**A shortcut yields to whatever has focus.** `Enter` on a button is that button
+being pressed. Today's shortcut listened on the window, took the key first and
+ran the item's first action, so tabbing to *Refuse* and pressing Enter approved
+the price. A window-level key handler ignores anything typed into, chosen from or
+pressed by the key itself, and ignores `repeat` where the key answers something.
+
 A chart carries a text summary and a table fallback. **`viz/Panel.tsx`'s
 `Panel` + `Figure` is what does that**, not `ChartContainer` — this sentence
 named `ChartContainer` in the present tense while §10, in this same file,

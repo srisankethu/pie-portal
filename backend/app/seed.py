@@ -132,6 +132,7 @@ def _org_exists(session: Session, organization_id: str) -> bool:
 
 def provision_organization(session: Session, *, name: str, owner_email: str,
                            owner_name: str, currency: str = "INR",
+                           timezone: Optional[str] = None,
                            org_id: Optional[str] = None,
                            password: Optional[str] = None,
                            must_change_password: bool = True,
@@ -197,7 +198,8 @@ def provision_organization(session: Session, *, name: str, owner_email: str,
     tenancy.set_tenant(session, org_id)
     session.add(models.Organization(
         organization_id=org_id, name=name,
-        currency=currency.strip().upper() or "INR", plan=plan, config={}))
+        currency=currency.strip().upper() or "INR", timezone=timezone,
+        plan=plan, config={}))
     owner = models.User(
         organization_id=org_id, email=owner_email, name=owner_name.strip(),
         role=Role.OWNER.value, active=True,

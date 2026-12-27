@@ -38,6 +38,7 @@ from .. import clock
 from ..config import settings
 from ..identity.matchers import normalize_sku
 from ..zoho import (
+    QuoteDetails,
     ZohoEstimate,
     ZohoItem,
     ZohoUnavailable,
@@ -397,9 +398,12 @@ class ZohoBooksService(ZohoTransport):
             raise ZohoWriteRefused("The estimate was not created — it has no lines.")
         return out
 
+    carries_details = True
+
     def create_sales_quotes(self, customer: str, lines: List[dict], *,
                         customer_ref: Optional[str] = None,
-                        reference: Optional[str] = None) -> ZohoEstimate:
+                        reference: Optional[str] = None,
+                        details: Optional[QuoteDetails] = None) -> ZohoEstimate:
         if not customer_ref:
             raise ZohoWriteRefused(
                 "This quote's customer could not be tied to a contact in these "
@@ -422,6 +426,14 @@ class ZohoBooksService(ZohoTransport):
             "reference_number": reference,
             "line_items": self._estimate_lines(lines),
         }
+        # Only what was filled in: an empty key would blank what the books
+        # themselves put on every estimate. All the words go in ``notes`` and
+        # none in ``terms``, which is where an organization keeps its standing
+        # terms and conditions.
+        if details is not None and details.valid_until:
+            payload["expiry_date"] = details.valid_until
+        if details is not None and details.note:
+            payload["notes"] = details.note
         try:
             body = self._request("POST", "estimates", json=payload)
         except ZohoWriteUncertain as e:

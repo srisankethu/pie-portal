@@ -91,6 +91,22 @@ def test_raising_the_floor_gates_the_lines_between_the_two_margins(session):
     assert report.no_longer_requires_approval == []
 
 
+def test_a_line_assessed_more_than_once_is_one_line(session):
+    """A snapshot is written each time a line is judged — re-priced, noted, sent
+    — so one line quoted once had been counted, and its revenue added up, as many
+    times as somebody had looked at it."""
+    _decision(session, quote_id="q1", line_id="l1", price="112", cost="100")
+    _decision(session, quote_id="q1", line_id="l1", price="114", cost="100")
+    last = _decision(session, quote_id="q1", line_id="l1", price="115", cost="100")
+
+    report = backtest.run(session, ORG, min_margin=0.14)
+
+    assert report.lines_examined == 1
+    (changed,) = report.newly_requires_approval
+    assert changed.quoted_unit_price == last.quoted_unit_price, "the last is what went out"
+    assert report.revenue_newly_gated == Decimal("1150")
+
+
 def test_lowering_the_floor_releases_lines_in_the_other_direction(session):
     # 10.71% margin: needs approval under the 12% default, not under 10%.
     # The margin has to straddle the *baseline* policy the harness actually
@@ -462,3 +478,20 @@ def test_every_line_that_fell_back_to_today_is_counted_not_just_the_first(sessio
     assert (report.lines_on_recorded_baseline
             + sum(report.unresolvable_stamps.values())
             + report.unjudgeable) == report.lines_examined
+
+
+def test_a_line_held_for_having_no_cost_on_record_is_not_the_floors_to_release(session):
+    """Its cost is one the desk typed, so it needed a signature at any margin.
+    Judged on the cost alone it read as one the floor had caught, or let go."""
+    held = _decision(session, quote_id="q1", line_id="l1", price="112", cost="100",
+                     requires_approval=True)
+    held.exceptions = [{"code": "NO_COST_BASIS", "requires_approval": True}]
+    fine = _decision(session, quote_id="q2", line_id="l2", price="200", cost="100",
+                     requires_approval=True)
+    fine.exceptions = [{"code": "NO_COST_BASIS", "requires_approval": True}]
+    session.flush()
+
+    report = backtest.run(session, ORG, min_margin=0.10)
+
+    assert report.no_longer_requires_approval == []
+    assert report.baseline_disagreements == 0

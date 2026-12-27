@@ -17,7 +17,9 @@
  */
 import { describe, expect, it } from "vitest";
 
-import { blockersFor, coverage, problemsFor } from "./lineProblems";
+import type { QuoteGate } from "../intelligence";
+import { approvalRequestFor, approvalStanding, blockersFor, coverage, problemsFor }
+  from "./lineProblems";
 import type { Candidate, Line, LineIntelligence, Quote, QuoteException } from "../types";
 
 function line(over: Partial<Line> = {}): Line {
@@ -135,9 +137,34 @@ describe("what a line says is wrong with it", () => {
     const problems = problemsFor(
       line({ quoted: 298, recommended: 361 }),
       intel({ exceptions: [exception()], blocking: true, requires_approval: true }),
-      { ...OPTS, approvalPending: true });
+      { ...OPTS, approval: "waiting" });
     expect(problems[0].detail).toContain("Asked for");
     expect(problems[0].fixes.map((f) => f.label)).toEqual(["Use the recommended rate"]);
+  });
+
+  const noCost = exception({
+    code: "NO_COST_BASIS", severity: "WARNING", title: "No purchase cost on record",
+  });
+
+  it("offers a cost, and not a price, where nobody knows what the item costs", () => {
+    // A higher rate settles nothing here: the margin at any rate is unknown.
+    const judged = intel({ exceptions: [noCost], requires_approval: true });
+    const [problem] = problemsFor(
+      line({ costBasis: null, quoted: 298, recommended: 361 }), judged, OPTS);
+    expect(problem.blocking).toBe(true);
+    expect(problem.fixes.map((f) => f.label)).toEqual(["Ask for approval", "Enter the cost"]);
+    // The desk has typed one, so what is left is to have it signed.
+    const [typed] = problemsFor(
+      line({ costBasis: "CUSTOM", customCostSet: true }), judged, OPTS);
+    expect(typed.fixes.map((f) => f.label)).toEqual(["Ask for approval"]);
+  });
+
+  it("asks which item a line is before asking what it costs", () => {
+    const problems = problemsFor(
+      line({ supplyCode: null, costBasis: null }),
+      intel({ exceptions: [noCost], requires_approval: true }),
+      { ...OPTS, approval: "none" });
+    expect(problems.map((p) => p.title)).toEqual(["Which item is this?"]);
   });
 
   it("mentions a shortfall without holding the quote up for it", () => {
@@ -167,12 +194,93 @@ function quote(over: Partial<Quote> = {}): Quote {
     lines: [line()], summary: { subtotal: 10000, tax: 1800, taxLabel: "GST",
       taxRate: 0.18, taxBasis: { known: 1, assumed: 0, defaultRate: 0.18 },
       grand: 11800, total: 1, unpriced: 0, atListPrice: 0 },
-    filterCounts: {}, missingFields: [], canEdit: true,
+    filterCounts: {}, missingFields: [], canEdit: true, closed: null,
     system: "zoho", systemLabel: "Zoho Books", systemShort: "Zoho",
     documentTerm: "estimate", booksLive: true,
     ...over,
   } as Quote;
 }
+
+type Request = QuoteGate["requests"][number];
+
+function gate(over: Partial<QuoteGate> = {}): QuoteGate {
+  return {
+    quote_id: "q1", can_submit: true, blocked_reason: null, unsigned_line_ids: [],
+    waiting_line_ids: [],
+    outcome: "DRAFT", requests: [], policy: { require_approval_for_quotes: true },
+    ...over,
+  };
+}
+
+function request(status: string, over: Partial<Request> = {}): Request {
+  return {
+    approval_request_id: `r-${status}`, subject_line_id: "l1", status,
+    required_authority: "MANAGER", decision_note: null, requested_by: "R. Nair",
+    requested_at: "2026-12-01T09:00:00Z", decided_by: null, decided_at: null,
+    ...over,
+  };
+}
+
+// The screen worked out what needed signing from the assessment, which knows a
+// price is one that needs a signature and not that it has one. So a manager
+// approved a line, and the line stayed red, the bar still said "1 price needs
+// signing off", and the button beside it asked for the same approval again.
+describe("a line that has been signed", () => {
+  const thin = intel({ exceptions: [exception()], blocking: true, requires_approval: true });
+  const signed = gate({ requests: [request("APPROVED")] });
+
+  it("stops being counted as something to settle", () => {
+    expect(blockersFor(quote(), { l1: thin }, signed)).toEqual([]);
+  });
+
+  it("says so on its row, and does not offer to ask for it again", () => {
+    const [problem] = problemsFor(line({ quoted: 298, recommended: 361 }), thin,
+      { ...OPTS, approval: approvalStanding("l1", thin, signed) });
+    expect(problem.blocking).toBe(false);
+    expect(problem.detail).toContain("Approved at this rate");
+    expect(problem.fixes.map((f) => f.label)).toEqual(["Use the recommended rate"]);
+  });
+
+  it("goes back to needing it when the price moves under the signature", () => {
+    // The server's list, not the request's status: the request still says
+    // APPROVED, and it was approved at another price.
+    const moved = gate({ requests: [request("APPROVED")], can_submit: false,
+                         blocked_reason: "1 line(s) need approval", unsigned_line_ids: ["l1"] });
+    expect(approvalStanding("l1", thin, moved)).toBe("needed");
+    expect(blockersFor(quote(), { l1: thin }, moved).map((b) => b.key)).toEqual(["approval"]);
+  });
+
+  it("reads the last request on the line, not the first one ever raised", () => {
+    const both = gate({ unsigned_line_ids: ["l1"], waiting_line_ids: ["l1"], can_submit: false,
+                        requests: [request("REJECTED"), request("PENDING")] });
+    expect(approvalRequestFor("l1", both)?.status).toBe("PENDING");
+    expect(approvalStanding("l1", thin, both)).toBe("waiting");
+    expect(approvalRequestFor("l2", both)).toBeNull();
+  });
+
+  // The answer on its way is about the line as it was. "Waiting" took the button
+  // to ask again away, and no answer to that request could have released it.
+  it("offers to ask again when the line changed after it was asked about", () => {
+    const stale = gate({ unsigned_line_ids: ["l1"], can_submit: false,
+                         requests: [request("PENDING")] });
+    const approval = approvalStanding("l1", thin, stale);
+    expect(approval).toBe("needed");
+    const [problem] = problemsFor(line({ quoted: 298, recommended: 361 }), thin, { ...OPTS, approval });
+    expect(problem.fixes.map((f) => f.label)).toContain("Ask for approval");
+  });
+
+  it("asks for nothing where the company does not ask for signatures", () => {
+    const off = gate({ policy: { require_approval_for_quotes: false } });
+    expect(approvalStanding("l1", thin, off)).toBe("none");
+    const [problem] = problemsFor(line(), thin, { ...OPTS, approval: "none" });
+    expect(problem.fixes.map((f) => f.label)).not.toContain("Ask for approval");
+  });
+
+  it("does not read a gate that has not arrived as nothing to sign", () => {
+    expect(approvalStanding("l1", thin, null)).toBe("needed");
+    expect(blockersFor(quote(), { l1: thin }, null).map((b) => b.key)).toEqual(["approval"]);
+  });
+});
 
 describe("what is still stopping the send", () => {
   it("counts nothing on a quote that is ready", () => {
@@ -214,13 +322,16 @@ describe("what is still stopping the send", () => {
   });
 
   it("takes the gate's own sentence when the lines do not account for it", () => {
-    const blockers = blockersFor(quote(), {}, "A manager must approve this quote.");
+    const blockers = blockersFor(quote(), {},
+      gate({ can_submit: false, blocked_reason: "A manager must approve this quote." }));
     expect(blockers).toEqual([{ key: "gate", text: "A manager must approve this quote." }]);
   });
 
   it("does not say the same thing twice when the lines already carry it", () => {
     const blockers = blockersFor(
-      quote(), { l1: intel({ blocking: true }) }, "One line needs approval.");
+      quote(), { l1: intel({ blocking: true, requires_approval: true }) },
+      gate({ can_submit: false, blocked_reason: "One line needs approval.",
+             unsigned_line_ids: ["l1"] }));
     expect(blockers.map((b) => b.key)).toEqual(["approval"]);
   });
 });

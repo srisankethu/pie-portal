@@ -68,7 +68,8 @@ import type { Line, Quote, QuoteFieldDefinition, QuoteOwner } from "./types";
 import { IntakeModal } from "./components/IntakeModal";
 import { SupplyDrawer } from "./components/SupplyDrawer";
 import { LineGrid } from "./components/LineGrid";
-import { blockersFor, coverage, type Fix } from "./components/lineProblems";
+import { approvalRequestFor, approvalStanding, blockersFor, coverage, type Fix }
+  from "./components/lineProblems";
 import { NARROW_BREAKPOINT } from "./platform/DataGrid";
 import { QuoteOutcomeBar } from "./components/QuoteOutcomeBar";
 import { SummaryBar } from "./components/SummaryBar";
@@ -175,6 +176,19 @@ function passesFilter(l: Line, f: string, flagged: Set<string>): boolean {
   }
 }
 
+/** Which of two answers about a quote is the one to show.
+ *
+ *  Every change answers with the whole quote, and two changes made together can
+ *  answer in the other order: a price is quick and a product waits for the
+ *  books. Shown as they arrive, the older one takes the newer one's edit back off
+ *  the screen — still saved, and looking lost. An answer about a *different*
+ *  quote is somebody's last click before they opened this one. */
+export function laterAnswer(shown: Quote, next: Quote): Quote {
+  if (next.id !== shown.id) return shown;
+  const at = (q: Quote) => (q.changedAt ? Date.parse(q.changedAt) : NaN);
+  return at(next) < at(shown) ? shown : next;
+}
+
 export default function QuoteBuilder({ session }: { session: PlatformSession }) {
   const t = session.token;
   // Mirrors the server, which omits cost and margin for a salesperson rather
@@ -186,7 +200,11 @@ export default function QuoteBuilder({ session }: { session: PlatformSession }) 
   // whichever desk follows the link — there is no other source.
   const { id } = useParams<{ id: string }>();
 
-  const [quote, setQuote] = useState<Quote | null>(null);
+  // `openQuote` puts a quote on the screen; `setQuote` is for what comes back
+  // from a change to it, which may not be the latest word — see `laterAnswer`.
+  const [quote, openQuote] = useState<Quote | null>(null);
+  const setQuote = useCallback((next: Quote) =>
+    openQuote((shown) => (shown ? laterAnswer(shown, next) : next)), []);
   // Why the draft could not be opened: it was removed, or it is not this
   // organization's, or the request failed. Held so the screen can say so
   // and offer the way back, rather than sitting on skeletons.
@@ -259,10 +277,10 @@ export default function QuoteBuilder({ session }: { session: PlatformSession }) 
       return;
     }
     let cancelled = false;
-    setQuote(null);
+    openQuote(null);
     setLoadError(null);
     api.getQuote(t, id)
-      .then((q) => { if (!cancelled) setQuote(q); })
+      .then((q) => { if (!cancelled) openQuote(q); })
       .catch((e) => { if (!cancelled) setLoadError((e as Error).message); });
     return () => { cancelled = true; };
   }, [id, t, navigate]);
@@ -368,7 +386,7 @@ export default function QuoteBuilder({ session }: { session: PlatformSession }) 
   const doSaveQuote = () =>
     guard(async () => {
       const q = await api.saveQuote(t, quote!.id);
-      setQuote(q);
+      openQuote(q);
       navigate(pathFor("quotes", q.id), { replace: true });
       flash(`Saved as ${q.number}`, "success");
     });
@@ -417,22 +435,6 @@ export default function QuoteBuilder({ session }: { session: PlatformSession }) 
   const visibleIds = useMemo(() => new Set(visible.map((l) => l.id)), [visible]);
   const selection = useMemo(
     () => selectedIds.filter((id) => visibleIds.has(id)), [selectedIds, visibleIds]);
-
-  /** Whether a line already has an approval waiting, so a strip offers to ask
-   *  once rather than every time it is drawn.
-   *
-   *  Up here with the other hooks, and it has to be: it sat below the
-   *  `if (!quote)` return further down, so the render that opened a draft ran
-   *  one hook more than the render before it and React threw "Rendered more
-   *  hooks than during the previous render" the instant the quote landed.
-   *  Nothing in this app catches that, so the whole tree unmounted and the
-   *  Quote Builder was a white page on every device. `quote` is null on the
-   *  first render of every visit, so the fault fired on every visit. */
-  const approvalPendingFor = useCallback(
-    (lineId: string) =>
-      (ci.gate?.requests ?? []).some(
-        (r) => r.subject_line_id === lineId && r.status === "PENDING"),
-    [ci.gate]);
 
   // Keyboard: `/` to search and Escape to close, both of which belong to the
   // page. Everything *inside* the grid — ↑↓, Enter to open a line, Space to
@@ -536,6 +538,16 @@ export default function QuoteBuilder({ session }: { session: PlatformSession }) 
       return await fn();
     } catch (e) {
       flash((e as Error).message);
+      // Refused because the quote had moved on: "check it as it stands now" is
+      // only an instruction somebody can follow if that is what is on screen.
+      if ((e as { status?: number }).status === 409) {
+        await api.getQuote(t, quote!.id).then(setQuote, () => {});
+      }
+      // And whatever the reason, a rate or a quantity that was not saved must not
+      // stay in its cell looking as if it had been. New line objects are what
+      // the grid and the cards redraw from.
+      openQuote((shown) => shown && ({
+        ...shown, lines: shown.lines.map((l) => ({ ...l })) }));
     } finally {
       setBusy(false);
     }
@@ -619,6 +631,9 @@ export default function QuoteBuilder({ session }: { session: PlatformSession }) 
       const q = await api.selectSupply(t, quote!.id, drawerLineId!, drawerLine!.reqCode, false);
       setQuote(q);
     });
+
+  const doSetQuantity = (id: string, quantity: number) =>
+    guard(async () => setQuote(await api.setQuantity(t, quote!.id, id, quantity)));
 
   const doSetPrice = (id: string, price: number | null) =>
     guard(async () => setQuote(await api.setPrice(t, quote!.id, id, price)));
@@ -754,7 +769,7 @@ export default function QuoteBuilder({ session }: { session: PlatformSession }) 
   // problems the grid draws on the rows, counted once per kind. Computed here
   // rather than inside the bar so the bar cannot disagree with the grid about
   // what is wrong: one model, two renderings.
-  const blockers = blockersFor(quote, ci.byLineId, gateBlockedReason);
+  const blockers = blockersFor(quote, ci.byLineId, ci.gate);
   // Empty is the default, and the header treats it as a question still open.
   const hasCustomer = quote.customer.trim().length > 0;
   // The server's answer to "may this person change it" — the same rule every
@@ -1083,10 +1098,13 @@ export default function QuoteBuilder({ session }: { session: PlatformSession }) 
         </Alert>
       )}
 
-      {/* Whose quote this is, when it is not the reader's to change. An
-          `Alert` rather than a disabled screen with no explanation: every
-          control below is greyed for a reason, and this is the reason. */}
-      {readOnly && (
+      {/* Why this quote cannot be changed: it was won, or it is somebody
+          else's. An `Alert` rather than a disabled screen with no explanation:
+          every control below is greyed for a reason, and this is the reason. */}
+      {quote.closed && (
+        <Alert severity="info" sx={{ mb: 2 }}>{quote.closed}</Alert>
+      )}
+      {readOnly && !quote.closed && (
         <Alert severity="info" sx={{ mb: 2 }}>
           <AlertTitle>This quote belongs to {ownerName}</AlertTitle>
           You can read it. Only {ownerName}
@@ -1120,14 +1138,24 @@ export default function QuoteBuilder({ session }: { session: PlatformSession }) 
           stock and list price from a hash of the code, so a line reading
           "NOT IN BOOKS" under this organization's real system name is
           telling somebody something about nothing. §1 asks for the absence
-          to be stated rather than to read as a pass. */}
-      {hasLines && !quote.booksLive && quote.system && (
+          to be stated rather than to read as a pass.
+          With or without a connected system: the figures are just as invented
+          for a company that has connected nothing, which is every new one. */}
+      {hasLines && !quote.booksLive && (
         <Alert severity="warning" sx={{ mb: 2 }}>
-          <AlertTitle>These lines were not checked against {quote.systemLabel}</AlertTitle>
-          The platform is running against its offline stand-in, so stock, list
-          price and “in the books” on every line below are stand-in figures
-          rather than the ones {quote.systemLabel} holds. Set
-          <code> ZOHO_QUOTE_SERVICE=live </code> to read the real ledger.
+          <AlertTitle>
+            {quote.booksOff
+              ? "Quoting is not connected to your books"
+              : `These lines were not checked against ${quote.systemLabel}`}
+          </AlertTitle>
+          {quote.booksOff ?? (
+            <>
+              The platform is running against its offline stand-in, so stock, list
+              price and “in the books” on every line below are stand-in figures,
+              not real ones. Set
+              <code> ZOHO_QUOTE_SERVICE=live </code> to read the real ledger.
+            </>
+          )}
         </Alert>
       )}
 
@@ -1211,11 +1239,12 @@ export default function QuoteBuilder({ session }: { session: PlatformSession }) 
             readOnly={readOnly}
             systemShort={quote.systemShort}
             intel={ci.byLineId}
-            approvalPendingFor={approvalPendingFor}
+            gate={ci.gate}
             selectedIds={selection}
             onSelectionChange={setSelectedIds}
             onOpen={setDrawerLineId}
             onSetPrice={doSetPrice}
+            onSetQuantity={doSetQuantity}
             onDeleteLine={doDeleteLine}
             onFix={doFix}
           />
@@ -1244,7 +1273,7 @@ export default function QuoteBuilder({ session }: { session: PlatformSession }) 
               <span className="kbd">Space</span> select
             </span>
             <span>
-              <span className="kbd">F2</span> edit the rate
+              <span className="kbd">F2</span> edit the rate or quantity
             </span>
             <span>
               <span className="kbd">/</span> search
@@ -1312,9 +1341,8 @@ export default function QuoteBuilder({ session }: { session: PlatformSession }) 
           intelError={ci.error}
           onRecordOverride={ci.recordOverride}
           onRequestApproval={ci.requestApproval}
-          approvalStatus={
-            ci.gate?.requests.find((r) => r.subject_line_id === drawerLine.id) ?? null
-          }
+          approvalStatus={approvalRequestFor(drawerLine.id, ci.gate)}
+          approval={approvalStanding(drawerLine.id, ci.byLineId[drawerLine.id], ci.gate)}
           // A real navigation now: the drawer's "open the analysis" link lands
           // on a platform URL in the same shell, rather than swapping the app.
           onOpenPlatform={(path) => navigate(path)}

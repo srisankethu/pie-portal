@@ -81,7 +81,9 @@ async function req<T>(path: string, opts: RequestInit = {}, token?: string): Pro
       if (e instanceof CompanyRequired) throw e;
       /* an unparseable body leaves the status text */
     }
-    throw new Error(detail);
+    // The code travels with the sentence, as it does from ``platform/api``: a
+    // 409 means the quote on screen is not the quote any more.
+    throw Object.assign(new Error(detail), { status: res.status });
   }
   return (await res.json()) as T;
 }
@@ -259,6 +261,13 @@ export const api = {
     req<Quote>(
       `/api/v1/quotes/${id}/lines/${lineId}/supply`,
       { method: "POST", body: JSON.stringify({ code, manual }) },
+      t,
+    ),
+
+  setQuantity: (t: string, id: string, lineId: string, quantity: number) =>
+    req<Quote>(
+      `/api/v1/quotes/${id}/lines/${lineId}/quantity`,
+      { method: "POST", body: JSON.stringify({ quantity }) },
       t,
     ),
 

@@ -1294,6 +1294,9 @@ export function StockScreen({ session }: { session: PlatformSession }) {
   // A manager or owner gets the value behind the drain; a salesperson does
   // not, and the presence of the field is how the screen knows which it is.
   const seesValue = items.some((r) => "inventory_value" in r);
+  // Its own question: an owner decides whether a salesperson is shown what a
+  // line costs to keep, and unless they do the server leaves the field out.
+  const seesDrain = items.some((r) => "monthly_holding_cost" in r);
   // Below two connected companies every badge says the same thing, and a
   // column of identical badges is width spent on decoration. The server
   // decides, because it is the only side that knows how many books there are.
@@ -1342,7 +1345,9 @@ export function StockScreen({ session }: { session: PlatformSession }) {
   return (
     <Panel
       title="Stock"
-      question="What is on the shelf, what it costs to keep, and what to do about it"
+      question={seesDrain
+        ? "What is on the shelf, what it costs to keep, and what to do about it"
+        : "What is on the shelf, how long it has sat, and what to do about it"}
       state={stateOf(loading, error, data?.empty_reason as string)}
       error={error} emptyReason={data?.empty_reason as string} onRetry={reload} wide
     >
@@ -1414,7 +1419,8 @@ export function StockScreen({ session }: { session: PlatformSession }) {
         {shown.length === items.length
           ? `${items.length} lines on the shelf`
           : `${shown.length} of ${items.length} lines`}
-        {" "}· ranked by what each costs to keep for a month
+        {seesDrain ? " · ranked by what each costs to keep for a month"
+          : " · longest without a sale first"}
         {counts.value_unpriced_items ? (
           <> · {counts.value_unpriced_items} have no purchase cost recorded, so
             their drain is unknown rather than zero</>
@@ -1480,13 +1486,15 @@ export function StockScreen({ session }: { session: PlatformSession }) {
               p.value == null ? "never sold"
                 : `${Number(p.value).toLocaleString("en-IN")} d`,
           },
-          {
+          // Left out with the field. A column of "unknown" would say nobody has
+          // costed the shelf, which is not what a withheld figure means.
+          ...(seesDrain ? [{
             field: "monthly_holding_cost",
             // Named for the reader. A manager is deciding where to put the
             // team; a salesperson is being told what their shelf costs them,
             // and "holding cost" is an accountant's word for it.
             headerName: seesValue ? "Costs per month" : "Monthly cash drain",
-            width: 190, flex: 0, sort: "desc",
+            width: 190, flex: 0, sort: "desc" as const,
             type: "numericColumn", cellClass: "ag-num",
             filter: "agNumberColumnFilter",
             headerTooltip: "What keeping this line costs for a month at the "
@@ -1508,7 +1516,7 @@ export function StockScreen({ session }: { session: PlatformSession }) {
                 </span>
               );
             },
-          },
+          }] : []),
           {
             field: "health", headerName: "State", width: 120, flex: 0,
             filter: "agTextColumnFilter",

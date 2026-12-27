@@ -49,6 +49,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from ...domain import models
+from ...domain.enums import QuoteDocOutcome
 from ...domain.origin import Companies
 from ...ingestion.normalize import ZOHO
 from .. import quote_service
@@ -143,8 +144,13 @@ class BookQuote:
     #: can act on.
     source_attributes: dict[str, Any]
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self, *, fields: Optional[frozenset[str]] = frozenset()
+                ) -> dict[str, Any]:
         """Snake_case keys and a ``float`` value, both matching ``unrecorded``.
+
+        ``fields`` is which of the source's own fields this reader may be sent
+        (``erp_fields.readable_by``), and ``None`` is all of them. A caller that
+        does not say sends none: a business may keep its cost in one.
 
         Deliberately not this repository's camelCase screen convention: these
         two endpoints list *the same table* and sit on the same router, and one
@@ -178,7 +184,9 @@ class BookQuote:
             # so renaming it here would be a silent break of a working screen.
             # It moves with its consumer or not at all — the same reasoning
             # this method's docstring already applies to its key convention.
-            "attributes": dict(self.source_attributes),
+            "attributes": {key: value
+                           for key, value in self.source_attributes.items()
+                           if fields is None or key in fields},
         }
 
 
@@ -251,6 +259,39 @@ def build(session: Session, org: str, *, customer_names: dict[str, str],
     rows.sort(key=lambda q: (q.raised_on, q.number or "",
                              q.quote_document_ref), reverse=True)
     return rows
+
+
+def decided_only_in_the_erp(session: Session, org: str, *,
+                            customer_ids: Optional[frozenset[str]] = None,
+                            ) -> list[quote_service.OutcomeOfRecord]:
+    """The outcome of record for each quote the ERP decided and no row here
+    speaks for — the half of a win rate the human table cannot supply.
+
+    ``quote_service.records_for_rows`` answers for every quote somebody here
+    sent or recorded. A quote raised in the ERP and accepted there has no such
+    row and never will: nobody needs to record a win the books already hold, and
+    the Unanswered list asks only about the silent ones. A rate over the human
+    table alone therefore gained every recorded loss and none of those wins.
+
+    A document is left out where a row here already speaks for its deal, so one
+    deal counts once: a platform quote wrote it (any of its documents, not only
+    the newest), or a person recorded an outcome against it.
+
+    ``customer_ids`` is the caller's scope and means what it means in ``build``.
+    """
+    stmt = select(models.QuoteDoc).where(
+        models.QuoteDoc.organization_id == org,
+        models.QuoteDoc.outcome.in_((QuoteDocOutcome.WON.value,
+                                     QuoteDocOutcome.LOST.value)),
+        models.QuoteDoc.decided_on.is_not(None))
+    if customer_ids is not None:
+        stmt = stmt.where(models.QuoteDoc.customer_id.in_(customer_ids))
+    docs = list(session.scalars(stmt.order_by(models.QuoteDoc.quote_document_id)))
+    written = _platform_quotes(session, org, docs)
+    records = quote_service.erp_outcomes_of_record(session, org, docs)
+    return [records[d.quote_document_id] for d in docs
+            if d.quote_document_id not in written
+            and records[d.quote_document_id].human is None]
 
 
 def _recorded(row: Optional[models.QuoteOutcome]) -> Optional[dict[str, Any]]:

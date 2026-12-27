@@ -34,6 +34,7 @@ import LinearProgress from "@mui/material/LinearProgress";
 import MenuItem from "@mui/material/MenuItem";
 import Paper from "@mui/material/Paper";
 import Stack from "@mui/material/Stack";
+import TextField from "@mui/material/TextField";
 import Typography from "@mui/material/Typography";
 import { Link as RouterLink } from "react-router-dom";
 
@@ -71,8 +72,18 @@ interface Settled {
  *  half cannot be reached at all. */
 const RAIL_MAX = "calc(100vh - 88px)";
 
+/** Where a keystroke belongs to the thing being typed into or chosen from. A
+ *  dialog is on the list because everything behind it is out of reach. */
+const TAKES_EVERY_KEY = "input, textarea, select, [contenteditable='true'], "
+  + "[role='combobox'], [role='listbox'], [role='menu'], [role='dialog']";
+
+/** What `Enter` presses by itself, so a shortcut must not press something else. */
+const PRESSED_BY_ENTER = "button, a[href], summary, [role='button'], [role='link'], "
+  + "[role='tab'], [role='switch'], [role='checkbox']";
+
 export default function TodayScreen({
-  session, decisions, loading, error, onReload, onDecisionAction, onUndoDecision, flash,
+  session, decisions, loading, error, decisionsRefused = false, onReload,
+  onDecisionAction, onUndoDecision, flash,
 }: {
   session: PlatformSession;
   /** The open decisions, with detail, in the server's ranked order. Loaded by
@@ -81,13 +92,18 @@ export default function TodayScreen({
   decisions: DecisionDetail[];
   loading: boolean;
   error: string | null;
+  /** The plan does not include decisions, so none were read. The approvals are
+   *  still here to work; what must not be said is that no decision is open. */
+  decisionsRefused?: boolean;
   onReload: () => void;
   /** Record a decision action. The shell owns the vocabulary and the modal
-   *  where an action needs a reason written down. */
-  onDecisionAction: (id: string, actionKey: string) => void;
+   *  where an action needs a reason written down. Resolves to whether it was
+   *  recorded: a modal can be cancelled and a request refused, and neither is
+   *  an answer. */
+  onDecisionAction: (id: string, actionKey: string) => Promise<boolean>;
   /** Put a decision back in the queue — the one action here the server can
-   *  genuinely reverse. */
-  onUndoDecision: (id: string) => void;
+   *  genuinely reverse. Resolves to whether it did. */
+  onUndoDecision: (id: string) => Promise<boolean>;
   flash: (message: string, undo?: () => void) => void;
 }) {
   const approvals = useInsight(
@@ -101,6 +117,9 @@ export default function TodayScreen({
   const [cursor, setCursor] = useState(0);
   const [asking, setAsking] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  /** A decision is with the shell. A ref rather than `busy`, which disables the
+   *  buttons: a cancelled modal hands focus back to the one that opened it. */
+  const recording = useRef(false);
   /** Which type of thing is being worked. Empty is every type, which is the
    *  morning as the server ranked it and is what this opens on. */
   const [type, setType] = useState("");
@@ -199,28 +218,41 @@ export default function TodayScreen({
     }
   }, [session.token, unanswered, settle, flash]);
 
-  const act = useCallback(async (item: QueueItem, action: QueueAction) => {
+  const act = useCallback(async (item: QueueItem, action: QueueAction, note?: string) => {
     if (busy) return;
     const [, id] = item.id.split(/:(.+)/);
 
     if (item.kind === "decision") {
       // The shell records it — including the modal where the action has to say
       // why — so the note rule lives in one place. Undo is the server's
-      // `reopen`, offered because it exists.
-      onDecisionAction(id, action.key);
-      settle(item, action.label.toLowerCase(), () => onUndoDecision(id));
+      // `reopen`, offered because it exists, and the item comes back with it.
+      if (recording.current) return;
+      recording.current = true;
+      try {
+        if (!await onDecisionAction(id, action.key)) return;
+      } finally {
+        recording.current = false;
+      }
+      settle(item, action.label.toLowerCase(), () => {
+        void onUndoDecision(id).then((back) => {
+          if (back) setSettled(({ [item.id]: _undone, ...rest }) => rest);
+        });
+      });
       return;
     }
 
     if (item.kind === "approval") {
+      if (action.key === "APPROVED" && item.reasonPrompt && !note) {
+        setAsking(item.id);
+        return;
+      }
       setBusy(true);
       try {
-        await papi.decideApproval(session.token, id, action.key);
+        await papi.decideApproval(session.token, id, action.key, note);
         approvals.reload();
         settle(item, action.label.toLowerCase());
       } catch (e) {
-        // The server's own sentence: a below-cost approval refused for want of
-        // a rationale says so, and it names the field.
+        // The server's own sentence. What was typed is still in the box.
         flash((e as Error).message);
       } finally {
         setBusy(false);
@@ -257,15 +289,24 @@ export default function TodayScreen({
       ?.scrollIntoView?.({ block: "nearest" });
   }, [current?.id]);
 
-  // J/K/Enter/U, and only while this screen is the one being read. A key that
+  // J/K/Enter, and only while this screen is the one being read. A key that
   // acts is not bound while focus is in a field, and `Enter` takes the first
   // action because that is the one the item is named after — *Approve*,
   // *Accept and act*, *Won*.
+  //
+  // **A shortcut yields to whatever has focus.** `Enter` on a button is that
+  // button being pressed, and this listener is on the window: it took the key,
+  // stopped the press, and ran the first action instead. So somebody who tabbed
+  // to *Refuse* and pressed Enter approved the price — recorded, and with no
+  // way to take it back.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      const tag = (e.target as HTMLElement | null)?.tagName;
-      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
-      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey) return;
+      const at = e.target instanceof Element ? e.target : null;
+      if (at?.closest(TAKES_EVERY_KEY)) return;
+      // A key held down repeats, and the queue advances under it: one long
+      // press would answer the next item, and the one after that.
+      if (e.key === "Enter" && (e.repeat || at?.closest(PRESSED_BY_ENTER))) return;
       const k = e.key.toLowerCase();
       if (k === "j") { e.preventDefault(); move(1); }
       else if (k === "k") { e.preventDefault(); move(-1); }
@@ -335,8 +376,12 @@ export default function TodayScreen({
 
       {items.length === 0 ? (
         <EmptyState
-          title="Nothing needs you this morning"
-          reason={unanswered.data?.empty_reason
+          title={decisionsRefused ? "No approval is waiting"
+            : "Nothing needs you this morning"}
+          reason={decisionsRefused
+            ? "Decisions and unanswered quotes are not part of your plan, so "
+              + "neither was read."
+            : unanswered.data?.empty_reason
             ?? "No approval is waiting, no decision is open, and every quote the "
              + "ERP raised has an outcome recorded against it."}
           action={<Button component={RouterLink} to={PATH.evidence}>Look at the evidence instead</Button>}
@@ -463,6 +508,8 @@ export default function TodayScreen({
                 asking={asking === current.id}
                 onAct={(a) => void act(current, a)}
                 onReason={(code) => void recordOutcome(current, "LOST", code)}
+                onNote={(note) => void act(current, current.actions[0], note)}
+                onCancel={() => setAsking(null)}
                 onSkip={() => move(1)}
               />
             ) : openItems.length ? (
@@ -494,17 +541,17 @@ function doneOutcomes(settled: Record<string, Settled>): number {
 }
 
 function ItemPanel({
-  item, busy, asking, onAct, onReason, onSkip,
+  item, busy, asking, onAct, onReason, onNote, onCancel, onSkip,
 }: {
   item: QueueItem;
   busy: boolean;
   asking: boolean;
   onAct: (a: QueueAction) => void;
   onReason: (code: QuoteLossReason) => void;
+  onNote: (note: string) => void;
+  onCancel: () => void;
   onSkip: () => void;
 }) {
-  const withheld = item.rows.some((r) => r.restricted);
-
   return (
     <Paper variant="outlined">
       <Box sx={{ height: 3, bgcolor: item.tone === "bad" ? "error.main"
@@ -532,13 +579,19 @@ function ItemPanel({
                 rows={item.rows.map((r) => [r.label, r.value])}
               />
             ) : (
-              <Meta>No figures came back with this one.</Meta>
-            )}
-            {withheld && (
-              <Meta sx={{ mt: 1 }}>
-                Cost and margin are not part of your role. They are absent from
-                this response, not hidden in your browser.
+              <Meta>
+                {item.withheld
+                  ? "Cost and margin are not part of your role. They are absent "
+                    + "from this response, not hidden in your browser."
+                  : "No figures came back with this one."}
               </Meta>
+            )}
+
+            {item.reason && (
+              <Box sx={{ mt: 2 }}>
+                <PanelMark mark="accent">Their reason</PanelMark>
+                <Typography variant="body2" sx={{ maxWidth: "74ch" }}>{item.reason}</Typography>
+              </Box>
             )}
 
             {item.interpretation ? (
@@ -570,7 +623,8 @@ function ItemPanel({
             <MetricCard
               label={item.costLabel}
               value={item.cost}
-              unknown={item.cost ? undefined : "Not shown for your role"}
+              unknown={item.cost ? undefined
+                : item.withheld ? "Not shown for your role" : "Not known"}
               sub={item.costNote}
             />
             <Box>
@@ -625,7 +679,12 @@ function ItemPanel({
         )}
       </Box>
 
-      {asking && (
+      {asking && item.kind === "approval" && (
+        <ReasonNote prompt={item.reasonPrompt} busy={busy}
+                    onNote={onNote} onCancel={onCancel} />
+      )}
+
+      {asking && item.kind === "outcome" && (
         <Box sx={{ borderTop: "1px solid var(--color-divider)", p: 2,
                    bgcolor: "var(--color-accent-100)" }}>
           <Typography variant="subtitle2" sx={{ mb: 1 }}>{item.reasonPrompt}</Typography>
@@ -647,6 +706,40 @@ function ItemPanel({
         </Box>
       )}
     </Paper>
+  );
+}
+
+/** Why a price below cost is being signed, asked where it was signed.
+ *
+ *  A multi-line field, so `Enter` in it is a new line and never the answer. */
+function ReasonNote({ prompt, busy, onNote, onCancel }: {
+  prompt?: string;
+  busy: boolean;
+  onNote: (note: string) => void;
+  onCancel: () => void;
+}) {
+  const [note, setNote] = useState("");
+  return (
+    <Box sx={{ borderTop: "1px solid var(--color-divider)", p: 2,
+               bgcolor: "var(--color-accent-100)" }}>
+      <Typography variant="subtitle2" sx={{ mb: 1 }}>{prompt}</Typography>
+      <TextField
+        label="Reason, kept on the record"
+        multiline minRows={2} fullWidth autoFocus required
+        value={note}
+        onChange={(e) => setNote(e.target.value)}
+        slotProps={{ htmlInput: { maxLength: 2000 } }}
+      />
+      <Stack direction="row" spacing={1.5} sx={{ mt: 1.5 }}>
+        <Button variant="contained" disabled={busy || !note.trim()}
+                onClick={() => onNote(note.trim())} sx={{ minHeight: TOUCH.minHeight }}>
+          Approve with this reason
+        </Button>
+        <Button color="inherit" onClick={onCancel} sx={{ minHeight: TOUCH.minHeight }}>
+          Cancel
+        </Button>
+      </Stack>
+    </Box>
   );
 }
 

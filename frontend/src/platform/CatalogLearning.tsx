@@ -1,9 +1,11 @@
 // What the system has learned from quoting, and how the suggestion layers are
 // doing — two panels beneath the catalogues on the Decoded catalogue screen.
 //
-// "What the system remembers" is every remembered phrase for this
-// organization's customers, with a Retire action for an owner: the eraser for a
-// memory that was wrong. A retired phrase is deactivated, never deleted — the
+// "What the system remembers" is every confirmed code and remembered phrase for
+// this organization's customers, with a Retire action for an owner: the eraser
+// for a memory that was wrong. One list, with a column for how much each does,
+// because a wrong code is the worse of the two — it resolves on its own — and
+// was the one with no way back. Retired is deactivated, never deleted: the
 // quote it came from still cites it.
 //
 // "Suggestions at work" is the report the next investment decisions rest on,
@@ -24,7 +26,7 @@ import Stack from "@mui/material/Stack";
 import { papi } from "./api";
 import type { ColDef } from "./DataGrid";
 import { DataGrid } from "./DataGrid";
-import { EmptyState } from "./kit";
+import { EmptyState, StatusChip } from "./kit";
 import type { PhraseAlias, PhraseAliases, PlatformSession, RetrievalReport } from "./types";
 import { Bp, Labelled } from "./ui";
 import { formatDateTime } from "../when";
@@ -35,6 +37,15 @@ import { pct as fmtPct } from "./format";
  *  formatter with `digits: 0`, rather than a sixth copy of the arithmetic. */
 function pct(v: number | null): string {
   return fmtPct(v, 0);
+}
+
+/** What a remembered thing does the next time the customer writes it. */
+function Does({ kind }: { kind: PhraseAlias["kind"] }) {
+  return kind === "code"
+    ? <StatusChip label="Resolves on its own" tone="info" dense
+                  tip="Somebody confirmed that this customer's code means this product. It is put on the line without asking." />
+    : <StatusChip label="Suggested" tone="neutral" dense
+                  tip="Offered beneath the ranking when they ask for something close. Never chosen for you." />;
 }
 
 export function CatalogLearning({ session }: { session: PlatformSession }) {
@@ -81,6 +92,10 @@ export function CatalogLearning({ session }: { session: PlatformSession }) {
     { field: "phrase", headerName: "They asked for", flex: 2, minWidth: 200 },
     { field: "target_record_id", headerName: "Quoted as", minWidth: 120 },
     {
+      field: "kind", headerName: "Next time", minWidth: 170,
+      cellRenderer: (p: { data: PhraseAlias }) => <Does kind={p.data.kind} />,
+    },
+    {
       field: "created_at", headerName: "Remembered", minWidth: 150,
       valueFormatter: (p: { value: string }) => formatDateTime(p.value),
     },
@@ -89,7 +104,7 @@ export function CatalogLearning({ session }: { session: PlatformSession }) {
       field: "alias_id", headerName: "", width: 96, sortable: false, filter: false,
       cellRenderer: (p: { data: PhraseAlias }) => (
         <Button size="small" onClick={() => setRetiring(p.data)}
-                title="Stop offering this remembered phrase">
+                title="Forget this, so it is no longer used">
           Retire
         </Button>
       ),
@@ -102,9 +117,10 @@ export function CatalogLearning({ session }: { session: PlatformSession }) {
       <p className="st-help">
         Every time a product is put on a quote for a linked customer, the words
         they asked for are remembered and offered back — as a suggestion,
-        never a selection — the next time they ask for something close.
+        never a selection — the next time they ask for something close. A code
+        somebody confirmed goes further: it resolves on its own.
         {aliases?.can_manage
-          ? " Retire one that was wrong; choosing again for the same words also replaces it."
+          ? " Retire one that was wrong; a code is then asked about again."
           : " Retiring one is an owner action."}
       </p>
       {error && <Alert severity="error" sx={{ mb: 1 }}>{error}</Alert>}
@@ -117,7 +133,7 @@ export function CatalogLearning({ session }: { session: PlatformSession }) {
           getRowId={(r) => r.alias_id}
           pageSize={10}
           filters={aliases.aliases.length > 10}
-          ariaLabel="Remembered phrases"
+          ariaLabel="Remembered codes and phrases"
           empty={<EmptyState
             title="Nothing remembered yet"
             reason="Phrases are remembered as people select supply on quotes for linked customers. Past quotes can be replayed with the backfill command."
@@ -126,6 +142,7 @@ export function CatalogLearning({ session }: { session: PlatformSession }) {
             <Stack spacing={0.5} sx={{ p: 1.5 }}>
               <b>{r.customer}</b>
               <span>“{r.phrase}” → {r.target_record_id}</span>
+              <span><Does kind={r.kind} /></span>
               <span className="fsrc">{formatDateTime(r.created_at)} · {r.source_ref}</span>
               {aliases.can_manage && (
                 <Button size="small" onClick={() => setRetiring(r)}>Retire</Button>
@@ -198,12 +215,19 @@ export function CatalogLearning({ session }: { session: PlatformSession }) {
       )}
 
       <Dialog open={retiring !== null} onClose={() => !busy && setRetiring(null)}>
-        <DialogTitle>Stop offering this?</DialogTitle>
+        <DialogTitle>
+          {retiring?.kind === "code" ? "Remove this code?" : "Stop offering this?"}
+        </DialogTitle>
         <DialogContent>
           <DialogContentText>
-            “{retiring?.phrase}” will no longer suggest {retiring?.target_record_id} for
-            {" "}{retiring?.customer}. The quote it came from is unchanged, and the
-            memory is kept on record as retired.
+            {retiring?.kind === "code" ? (
+              <>“{retiring.phrase}” will no longer be read as {retiring.target_record_id} for
+              {" "}{retiring.customer}. The next quote with it asks which product is meant.</>
+            ) : (
+              <>“{retiring?.phrase}” will no longer suggest {retiring?.target_record_id} for
+              {" "}{retiring?.customer}.</>
+            )}
+            {" "}Quotes already made are unchanged, and the memory is kept on record as retired.
           </DialogContentText>
         </DialogContent>
         <DialogActions>

@@ -47,7 +47,7 @@ from ..source import SkipPredicate
 from ..write_settle import settle_by_read
 from .base import (EXTERNAL_REF_MAX, ConnectorSpec, CredentialMaterial,
                    DocumentTally, Field, Permission, WrittenDocument,
-                   first, group_lines, iso_date, money, quote_literal,
+                   closed_if, first, group_lines, iso_date, money, quote_literal,
                    register)
 from .transport import RestTransport
 
@@ -59,6 +59,9 @@ _PAGE = 1000
 #: Transaction statuses that are not trade. NetSuite spells these as display
 #: names through BUILTIN.DF; a voided invoice never was revenue.
 _EXCLUDED_STATUS = {"voided"}
+#: Orders with nothing left to ship or to arrive. "Pending Billing" and "Pending
+#: Bill" are left out: neither is invoiced yet, so both still count as open.
+_FINISHED_ORDER = {"billed", "fully billed", "received", "closed"}
 
 
 def _percent(value: str) -> str:
@@ -132,7 +135,7 @@ class NetSuiteClient(RestTransport):
             }
             body = self.request("POST", url, params=params, json={"q": query},
                                 headers=headers, replayable=True)
-            for row in body.get("items") or []:
+            for row in self.rows(body.get("items"), "a query"):
                 row.pop("links", None)
                 yield row
             if not body.get("hasMore"):
@@ -326,34 +329,50 @@ def translate_payment(row: dict[str, Any]) -> dict[str, Any]:
         "date": iso_date(row.get("trandate")),
         # A customer payment's foreigntotal carries the GL's negative sign.
         "amount": _negate_for_sale(row.get("foreigntotal"), True),
+        "currency_code": (str(row.get("currency_code")).upper()
+                          if row.get("currency_code") else None),
         "last_modified_time": row.get("lastmodified") or "",
         "created_time": row.get("createdtime") or None,
         "invoices": [],
     }
 
 
+def _order_status(row: dict[str, Any]) -> str:
+    """The status word alone. ``BUILTIN.DF`` can lead with the record's own type,
+    as in ``Sales Order : Billed``."""
+    return str(row.get("status") or "").rpartition(":")[2].strip()
+
+
 def translate_purchase_order(row: dict[str, Any]) -> dict[str, Any]:
+    status = _order_status(row)
     return {
         "purchaseorder_id": str(row.get("id")),
         "purchaseorder_number": str(row.get("tranid") or "") or None,
         "vendor_id": (str(row["entity"]) if row.get("entity") else None),
         "date": iso_date(row.get("trandate")),
         "expected_delivery_date": iso_date(row.get("duedate")) or "",
-        "status": str(row.get("status") or ""),
+        "status": status,
+        "received_status": closed_if(status, _FINISHED_ORDER),
         "total": row.get("foreigntotal"),
+        "currency_code": (str(row.get("currency_code")).upper()
+                          if row.get("currency_code") else None),
         "receives": [],
     }
 
 
 def translate_sales_order(row: dict[str, Any]) -> dict[str, Any]:
+    status = _order_status(row)
     return {
         "salesorder_id": str(row.get("id")),
         "salesorder_number": str(row.get("tranid") or "") or None,
         "customer_id": (str(row["entity"]) if row.get("entity") else None),
         "date": iso_date(row.get("trandate")),
         "shipment_date": iso_date(row.get("shipdate")),
-        "status": str(row.get("status") or ""),
+        "status": status,
+        "invoiced_status": closed_if(status, _FINISHED_ORDER),
         "total": _negate_for_sale(row.get("foreigntotal"), True),
+        "currency_code": (str(row.get("currency_code")).upper()
+                          if row.get("currency_code") else None),
     }
 
 
@@ -674,21 +693,24 @@ class NetSuiteSource:
     def list_customer_payments(self, skip: Optional[SkipPredicate] = None
                                ) -> Iterable[dict[str, Any]]:
         where = "t.type = 'CustPymt'" + self._window_clause()
-        return (translate_payment(r) for r in self._client.suiteql(
-            "SELECT t.id, TO_CHAR(t.trandate, 'YYYY-MM-DD') AS trandate, "
-            "t.entity, t.foreigntotal, "
-            "TO_CHAR(t.lastmodifieddate, 'YYYY-MM-DD\"T\"HH24:MI:SS') "
-            "AS lastmodified, "
-            "TO_CHAR(t.createddate, 'YYYY-MM-DD\"T\"HH24:MI:SS') "
-            "AS createdtime "
-            f"FROM transaction t WHERE {where} ORDER BY t.id"))
+        return self._tally.listing("customerpayment", "payment_id", (
+            translate_payment(r) for r in self._client.suiteql(
+                "SELECT t.id, TO_CHAR(t.trandate, 'YYYY-MM-DD') AS trandate, "
+                "t.entity, t.foreigntotal, c.symbol AS currency_code, "
+                "TO_CHAR(t.lastmodifieddate, 'YYYY-MM-DD\"T\"HH24:MI:SS') "
+                "AS lastmodified, "
+                "TO_CHAR(t.createddate, 'YYYY-MM-DD\"T\"HH24:MI:SS') "
+                "AS createdtime "
+                "FROM transaction t LEFT JOIN currency c ON c.id = t.currency "
+                f"WHERE {where} ORDER BY t.id")))
 
     def list_purchase_orders(self) -> Iterable[dict[str, Any]]:
         where = "t.type = 'PurchOrd'" + self._window_clause()
-        return (translate_purchase_order(r) for r in self._client.suiteql(
-            f"SELECT {self._HEADER_COLUMNS} "
-            "FROM transaction t LEFT JOIN currency c ON c.id = t.currency "
-            f"WHERE {where} ORDER BY t.id"))
+        return self._tally.listing("purchaseorder", "purchaseorder_id", (
+            translate_purchase_order(r) for r in self._client.suiteql(
+                f"SELECT {self._HEADER_COLUMNS} "
+                "FROM transaction t LEFT JOIN currency c ON c.id = t.currency "
+                f"WHERE {where} ORDER BY t.id")))
 
     def list_quotes(self, skip: Optional[SkipPredicate] = None
                     ) -> Iterable[dict[str, Any]]:
@@ -707,11 +729,14 @@ class NetSuiteSource:
 
     def list_sales_orders(self) -> Iterable[dict[str, Any]]:
         where = "t.type = 'SalesOrd'" + self._window_clause()
-        return (translate_sales_order(r) for r in self._client.suiteql(
-            "SELECT t.id, t.tranid, TO_CHAR(t.trandate, 'YYYY-MM-DD') "
-            "AS trandate, TO_CHAR(t.shipdate, 'YYYY-MM-DD') AS shipdate, "
-            "t.entity, BUILTIN.DF(t.status) AS status, t.foreigntotal "
-            f"FROM transaction t WHERE {where} ORDER BY t.id"))
+        return self._tally.listing("salesorder", "salesorder_id", (
+            translate_sales_order(r) for r in self._client.suiteql(
+                "SELECT t.id, t.tranid, TO_CHAR(t.trandate, 'YYYY-MM-DD') "
+                "AS trandate, TO_CHAR(t.shipdate, 'YYYY-MM-DD') AS shipdate, "
+                "t.entity, BUILTIN.DF(t.status) AS status, t.foreigntotal, "
+                "c.symbol AS currency_code "
+                "FROM transaction t LEFT JOIN currency c ON c.id = t.currency "
+                f"WHERE {where} ORDER BY t.id")))
 
 
 def _build_source(material: CredentialMaterial,

@@ -164,8 +164,11 @@ export interface QuoteSummary {
    *  about a document the customer receives. */
   taxRate: number | null;
   /** How that tax was arrived at: how many priced lines carried a rate from the
-   *  books, and how many fell back to the configured default. */
-  taxBasis: { known: number; assumed: number; defaultRate: number };
+   *  books, and how many fell back to the configured default.
+   *
+   *  `defaultRate` is `null` where this company has not said what it charges.
+   *  The `assumed` lines are then in the total with no tax on them. */
+  taxBasis: { known: number; assumed: number; defaultRate: number | null };
   grand: number;
   total: number;
   /** Lines with no rate at all — they contribute nothing to the total above. */
@@ -522,6 +525,9 @@ export interface Quote {
    *  through before it is answered, so this is also "when it was last
    *  changed" — there is no separate save. */
   savedAt: string | null;
+  /** When its row last changed, saved quote or open form alike. What orders two
+   *  answers about one quote that arrived the other way round. */
+  changedAt?: string | null;
   /** Which system this quote is bound to, in that system's own words —
    *  `system` is the connector key, `systemLabel` its full name ("Zoho Books",
    *  "Dynamics 365 Business Central"), `systemShort` the same at the width a
@@ -542,6 +548,10 @@ export interface Quote {
    *  price from a hash of the code, so "NOT IN BOOKS" beside the company's
    *  real system name is a sentence about nothing unless this is true. */
   booksLive: boolean;
+  /** Set where this installation reads no books at all — production without live
+   *  quoting — in the server's own sentence. The lines then carry no figures
+   *  rather than invented ones, which is a different thing to tell somebody. */
+  booksOff?: string | null;
   /** Whoever started the quote, until it is handed over. Only the owner
    *  changes a quote, plus managers where the policy allows. */
   ownerId: string | null;
@@ -550,6 +560,9 @@ export interface Quote {
    *  mutation with a 403 naming the owner otherwise; the screen disables the
    *  same controls so the refusal is never the first thing somebody sees. */
   canEdit: boolean;
+  /** Why nobody can change this quote any more, in the server's words, or null
+   *  when somebody can. `canEdit` is false whenever this is filled. */
+  closed: string | null;
   /** Quote-level details, keyed by the organization's field definitions. */
   fields: Record<string, string | number>;
   /** Labels of the mandatory details this quote has not answered. The send
@@ -621,6 +634,11 @@ export interface QuoteException {
 
 export interface QuoteLineEconomics {
   unit_cost: number | null;
+  /** A cost a salesperson entered that is lower than the one on record, so was
+   *  not used. Null when there is none; management only, like the rest here. */
+  cost_set_aside?: number | null;
+  /** The cost above is one a salesperson typed, with nothing on record behind it. */
+  cost_desk_only?: boolean;
   quoted_unit_price: number | null;
   qty: number;
   line_revenue: number | null;

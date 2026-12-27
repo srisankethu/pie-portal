@@ -66,6 +66,7 @@ _SEVERITY_RANK = {CRITICAL: 0, WARNING: 1, INFO: 2}
 
 # Stable codes — persisted in quote decision snapshots.
 NEGATIVE_MARGIN = "NEGATIVE_MARGIN"
+NO_CHARGE = "NO_CHARGE"
 BELOW_MIN_MARGIN = "BELOW_MIN_MARGIN"
 BELOW_MARGIN_FLOOR = "BELOW_MARGIN_FLOOR"
 BELOW_LAST_PRICE = "BELOW_LAST_PRICE"
@@ -78,6 +79,11 @@ NO_COST_BASIS = "NO_COST_BASIS"
 NO_PRICE_SET = "NO_PRICE_SET"
 NEW_RELATIONSHIP = "NEW_RELATIONSHIP"
 THIN_HISTORY = "THIN_HISTORY"
+
+#: The rules that mean the price does not cover what the item costs. Read by
+#: ``approvals.authority_for`` through ``below_cost``: selling at a loss is the
+#: owner's decision, and giving an item away is a loss whatever it cost.
+BELOW_COST_CODES = frozenset({NEGATIVE_MARGIN, NO_CHARGE})
 
 #: Substituted for the cost-derived rules when the recipient may not see cost.
 #: Not a rule anything here evaluates — see ``quote_service.project``.
@@ -165,8 +171,28 @@ def evaluate(
     metrics: Optional[RelationshipMetrics],
     benchmark: Optional[ItemBenchmark],
     th: CommercialThresholds,
+    review_needs_approval: bool = False,
+    cost_desk_only: bool = False,
+    cost_since_last_sale_pct: Optional[float] = None,
 ) -> list[QuoteException]:
-    """Run every rule, then rank. Pure; identical inputs give an identical list."""
+    """Run every rule, then rank. Pure; identical inputs give an identical list.
+
+    ``cost_since_last_sale_pct`` is how far the item's cost on record has moved
+    since this customer last bought it. From the books alone, never from a cost
+    typed onto the line: a caller who could vary it would find the old cost at
+    the value where the rule reading it starts to fire.
+
+    ``review_needs_approval`` is ``OrgPolicy.require_approval_below_review_floor``
+    — whether a line under the *review* floor needs a signature or only a
+    second look. It arrives as an argument rather than inside ``th`` because it
+    is not a threshold: adding it to the dataclass would move every stamp this
+    platform has ever written to say something about none of them. The exception
+    it changes records the answer in its own ``inputs``, so a snapshot still
+    explains itself.
+
+    ``cost_desk_only`` is ``approval_rule.JudgedCost.desk_only``: ``unit_cost``
+    is a figure the desk typed and nothing on record supports it.
+    """
     refs = by_code(references)
     found: list[QuoteException] = []
     tol = Decimal(str(th.quote_price_tolerance_pct))
@@ -192,18 +218,31 @@ def evaluate(
                     f"{f' — {reasons}' if reasons else ''}. Individual past "
                     f"prices below are still exactly what was invoiced.")))
 
-    if unit_cost is None:
+    if unit_cost is None or cost_desk_only:
+        # A priced line nobody can check needs a signature. It used to be a
+        # note: every rule that could object sits behind "is there a cost", so
+        # an item with none on record cleared all of them at any price, and one
+        # whose only cost was typed by the person quoting cleared them on that
+        # person's word. Missing evidence is not a pass.
+        #
         # Empty ``boundary_refs`` on purpose. This states that we hold no cost
         # for the item, which is a fact about our own master rather than a
         # boundary — it is the same at every price, and ``references_withheld``
         # tells the same reader the same thing. It stays visible because a
         # salesperson pricing an item nobody has costed needs to know that.
+        priced = proposed_price is not None
+        if unit_cost is None:
+            detail = ("No purchase cost is recorded for this item as of today, "
+                      "so nobody can check what this line earns.")
+        else:
+            detail = ("No purchase cost is recorded for this item as of today, "
+                      "so the only cost for this line is the one typed on it.")
         found.append(QuoteException(
-            code=NO_COST_BASIS, severity=INFO,
+            code=NO_COST_BASIS, severity=WARNING if priced else INFO,
             title="No purchase cost on record",
-            detail=("No purchase cost is recorded for this item as of today, so "
-                    "profitability cannot be checked on this line. The price "
-                    "comparisons below are unaffected.")))
+            detail=(detail + " It needs approval before it can go out."
+                    if priced else detail),
+            requires_approval=priced, policy=True))
 
     if proposed_price is None:
         found.append(QuoteException(
@@ -214,11 +253,27 @@ def evaluate(
     price = proposed_price
     line_value = price * qty
 
+    if price <= _ZERO:
+        # Before the cost rules, and instead of them. They sit behind "is there
+        # a cost", so an item nobody has costed went out at ₹0 with nothing
+        # said — the guard was wrapped around the objection rather than around
+        # the arithmetic. No cost is needed to know that nothing is not enough.
+        #
+        # ``boundary_refs`` is empty because the boundary is zero for every
+        # item: there is nothing for a caller to find by walking to it.
+        found.append(QuoteException(
+            code=NO_CHARGE, severity=CRITICAL,
+            title="This line is priced at nothing",
+            detail=("At this price the goods are given away. It needs approval "
+                    "before it can go out."),
+            impact_data_class=RESTRICTED, requires_approval=True, policy=True,
+            inputs={"quoted": float(price), "qty": float(qty)}))
+
     # ── cost-based rules ────────────────────────────────────────────────────
     # Valid regardless of how thin the sales history is: they depend on today's
     # cost and today's price, not on a trend.
-    if unit_cost is not None and unit_cost > _ZERO:
-        margin = float((price - unit_cost) / price) if price > _ZERO else None
+    elif unit_cost is not None and unit_cost > _ZERO:
+        margin = float((price - unit_cost) / price)
         floor_ref = refs.get(MIN_MARGIN_PRICE)
         to_floor = (_shortfall(floor_ref.value, price, qty)
                     if floor_ref is not None else None)
@@ -229,8 +284,8 @@ def evaluate(
                 title="This price does not cover what the item costs us",
                 detail=("At this price the line loses money on every unit. It "
                         "needs approval before it can go out."),
-                manager_detail=(f"Quoted {th.money(price)} against an effective "
-                                f"unit cost of {th.money(unit_cost)} — "
+                manager_detail=(f"Quoted {th.rate(price)} against an effective "
+                                f"unit cost of {th.rate(unit_cost)} — "
                                 f"{_pct(margin)} margin on {_qty(qty)} units."),
                 impact_amount=to_floor, impact_data_class=RESTRICTED,
                 reference_code=MIN_MARGIN_PRICE, requires_approval=True,
@@ -241,7 +296,7 @@ def evaluate(
                 # needs no knowledge of any policy parameter to interpret.
                 boundary_refs=frozenset({COST_BASIS}),
                 inputs={"quoted": float(price), "qty": float(qty)}))
-        elif margin is not None and margin < th.min_margin:
+        elif margin < th.min_margin:
             found.append(QuoteException(
                 code=BELOW_MIN_MARGIN, severity=CRITICAL,
                 title="Below the approval floor for this item",
@@ -256,7 +311,7 @@ def evaluate(
                 policy=True,
                 boundary_refs=frozenset({COST_BASIS, MIN_MARGIN_PRICE}),
                 inputs={"quoted": float(price), "qty": float(qty)}))
-        elif margin is not None and margin < th.margin_floor:
+        elif margin < th.margin_floor:
             # Measured against the *review* floor, not the approval floor —
             # against the latter the gap is zero by construction (the price
             # already clears it), and the exception would be suppressed as
@@ -268,15 +323,20 @@ def evaluate(
                 code=BELOW_MARGIN_FLOOR, severity=WARNING,
                 title="Thin on this line",
                 detail=("This price is below the level the business normally "
-                        "reviews. It can go out, but it will be looked at."),
+                        "reviews. "
+                        + ("It needs approval before it can go out."
+                           if review_needs_approval else
+                           "It can go out, but it will be looked at.")),
                 manager_detail=(f"Margin {_pct(margin)} against a "
                                 f"{_pct(th.margin_floor)} review floor on a "
                                 f"{th.money(line_value)} line — "
                                 f"{th.money(to_review)} short."),
                 impact_amount=to_review, impact_data_class=RESTRICTED,
-                reference_code=MARGIN_FLOOR_PRICE, policy=True,
+                reference_code=MARGIN_FLOOR_PRICE,
+                requires_approval=review_needs_approval, policy=True,
                 boundary_refs=frozenset({COST_BASIS, MARGIN_FLOOR_PRICE}),
-                inputs={"quoted": float(price), "qty": float(qty)}))
+                inputs={"quoted": float(price), "qty": float(qty),
+                        "review_needs_approval": review_needs_approval}))
 
     # ── this customer's own past prices ─────────────────────────────────────
     last = refs.get(LAST_PRICE_PAID)
@@ -285,9 +345,9 @@ def evaluate(
         found.append(QuoteException(
             code=BELOW_LAST_PRICE, severity=WARNING,
             title="Below what this customer last paid",
-            detail=(f"They paid {th.money(last.value)} on "
+            detail=(f"They paid {th.rate(last.value)} on "
                     f"{last.as_of.isoformat() if last.as_of else 'the last order'}. "
-                    f"At {th.money(price)} you are giving back "
+                    f"At {th.rate(price)} you are giving back "
                     f"{th.money(gap)} across {_qty(qty)} units — deliberate is "
                     f"fine, accidental is not."),
             impact_amount=gap, impact_data_class=OPERATIONAL,
@@ -303,7 +363,7 @@ def evaluate(
             code=BELOW_BAND_PRICE, severity=WARNING,
             title=f"Below their usual price at {band.qty_band} units",
             detail=(f"Across {band.txn_count} past orders of this size they have "
-                    f"paid about {th.money(band.value)}. This quote is "
+                    f"paid about {th.rate(band.value)}. This quote is "
                     f"{th.money(gap)} below that on the line."),
             impact_amount=gap, impact_data_class=OPERATIONAL,
             reference_code=BAND_PRICE,
@@ -323,7 +383,7 @@ def evaluate(
                         "right for this account — volume, terms and freight "
                         "differ — but it is worth knowing before you send it."),
                 manager_detail=(f"Median across {peer.txn_count} other customers "
-                                f"is {th.money(peer.value)}; this quote is "
+                                f"is {th.rate(peer.value)}; this quote is "
                                 f"{th.money(gap)} below it on the line."),
                 impact_amount=gap, impact_data_class=RESTRICTED,
                 reference_code=PEER_MEDIAN_PRICE,
@@ -345,7 +405,7 @@ def evaluate(
                         "item. Defensible on service or terms — but expect it "
                         "to be challenged."),
                 manager_detail=(f"Median across {peer.txn_count} other customers "
-                                f"is {th.money(peer.value)}; this quote is "
+                                f"is {th.rate(peer.value)}; this quote is "
                                 f"{th.money(over)} above it on the line."),
                 impact_amount=over, impact_data_class=RESTRICTED,
                 reference_code=PEER_MEDIAN_PRICE,
@@ -355,21 +415,34 @@ def evaluate(
 
     # ── trend rules ─────────────────────────────────────────────────────────
     if trends_usable and metrics is not None:
-        cost_up = (metrics.cost_change_pct is not None
-                   and metrics.cost_change_pct >= th.meaningful_cost_increase_pct)
-        if cost_up and last is not None and price <= last.value * (Decimal("1") + tol):
+        # The last price is behind the cost in one of two ways: the cost has
+        # risen since they paid it, or it rose earlier and their price never
+        # followed (and the cost has not since come back down). A last price
+        # that already absorbed the rise is not behind, and repeating it is a
+        # correct quote.
+        moved = cost_since_last_sale_pct
+        material = th.meaningful_cost_increase_pct
+        rose_since = moved is not None and moved >= material
+        never_followed = (metrics.erosion_kind in (COST_DRIVEN, MIXED)
+                          and moved is not None and moved > -material)
+        if ((rose_since or never_followed) and last is not None
+                and price <= last.value * (Decimal("1") + tol)):
             found.append(QuoteException(
                 code=COST_INCREASE_NOT_PASSED, severity=WARNING,
-                title="What we pay for this has gone up — this price has not",
-                detail=("Our buying price for this item has risen since these "
-                        "orders were placed, and this quote holds the old level. "
-                        "If that is intentional, say so; if not, this is where "
-                        "margin leaves quietly."),
-                manager_detail=(f"Effective unit cost up "
-                                f"{_pct(metrics.cost_change_pct)} while the "
-                                f"selling price moved "
-                                f"{_pct(metrics.price_change_pct)} "
-                                f"({metrics.erosion_kind})."),
+                title="What we pay for this has gone up — this price has not kept up",
+                detail=("Our buying price for this item has risen by more than "
+                        "the price this customer pays, and this quote holds that "
+                        "price. If that is intentional, say so; if not, this is "
+                        "where margin leaves quietly."),
+                manager_detail=(
+                    f"Unit cost up {_pct(moved)} since their last order, and "
+                    f"this quote is at or below what they paid then."
+                    if rose_since else
+                    f"Effective unit cost up "
+                    f"{_pct(metrics.cost_change_pct)} while the "
+                    f"selling price moved "
+                    f"{_pct(metrics.price_change_pct)} "
+                    f"({metrics.erosion_kind})."),
                 reference_code=LAST_PRICE_PAID,
                 # ``LAST_PRICE_PAID`` and deliberately not ``COST_BASIS``. The
                 # cost movement decides whether this rule is armed; it does not
@@ -379,7 +452,8 @@ def evaluate(
                 # tells a salesperson our buying price moved and theirs did not
                 # — blunting the desk to protect nothing.
                 boundary_refs=frozenset({LAST_PRICE_PAID}),
-                inputs={"cost_change_pct": metrics.cost_change_pct,
+                inputs={"cost_since_last_sale_pct": moved,
+                        "cost_change_pct": metrics.cost_change_pct,
                         "price_change_pct": metrics.price_change_pct}))
 
         if (metrics.margin_change_pp is not None

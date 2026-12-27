@@ -152,7 +152,7 @@ function retiredTotal(s: SyncRun): number {
 function retiredNote(s: SyncRun): string | undefined {
   const byKind = Object.entries(s.notes?.retired ?? {});
   if (byKind.length === 0) return undefined;
-  return byKind.map(([kind, n]) => `${count(n)} ${kind}`).join(" · ");
+  return byKind.map(([kind, n]) => `${count(n)} ${kind.replace(/_/g, " ")}`).join(" · ");
 }
 
 function factGroups(s: SyncRun): { title: string; rows: FactRow[] }[] {

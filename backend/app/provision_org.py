@@ -23,6 +23,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from . import entitlements, memberships
+from .company import clean_timezone
 from .config import settings
 from .domain import models
 from .domain.enums import Role
@@ -38,6 +39,7 @@ provisioned_password: dict[str, str] = {}
 def provision_organization(
     session: Session, *, organization_id: str, name: str,
     owner_email: str, owner_name: str, currency: str = "INR",
+    timezone: Optional[str] = None,
     owner_password: Optional[str] = None,
 ) -> models.Organization:
     """Create the organization and its first (owner) user, idempotently.
@@ -61,7 +63,7 @@ def provision_organization(
     org = session.get(models.Organization, organization_id)
     if org is None:
         org = models.Organization(organization_id=organization_id, name=name,
-                                  currency=currency, config={})
+                                  currency=currency, timezone=timezone, config={})
         session.add(org)
 
     if existing_email is None:
@@ -135,6 +137,8 @@ def main() -> None:
     parser.add_argument("--owner-email", required=True)
     parser.add_argument("--owner-name", required=True)
     parser.add_argument("--currency", default="INR")
+    parser.add_argument("--timezone", help="Where the company's day starts and "
+                        "ends, e.g. America/Chicago. An owner can set it later")
     args = parser.parse_args()
 
     from .db import SessionLocal
@@ -144,7 +148,7 @@ def main() -> None:
         org = provision_organization(
             session, organization_id=args.org_id, name=args.name,
             owner_email=args.owner_email, owner_name=args.owner_name,
-            currency=args.currency)
+            currency=args.currency, timezone=clean_timezone(args.timezone))
         session.commit()
         email = args.owner_email.strip().lower()
         password = provisioned_password.get(email)

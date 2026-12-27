@@ -49,7 +49,7 @@ nowhere else, and `worker` serves nothing at all — it takes its work from the
 | File | What it is |
 |---|---|
 | `compose.yaml` | The stack. Also the place the backend's environment is defined, once, shared by `api` and `release`. |
-| `deploy/backend.Dockerfile` | API image: dependencies, the app, pie-parser, and the catalogue decoded at build time. |
+| `deploy/backend.Dockerfile` | API image: dependencies, the app and pie-parser. Each company's catalogue is decoded from the database as the API starts. |
 | `deploy/web.Dockerfile` | `npm ci && npm run build`, then the output copied into Caddy. |
 | `deploy/Caddyfile` | TLS, the `/api` proxy, SPA fallback, cache and security headers. |
 | `deploy/release.sh` | Migrations and seeding — the deliberate step. |
@@ -367,22 +367,33 @@ cron mail you the night Zoho rate-limited the run.
 ### Two cadences, and why it is two
 
 The nightly pull is **incremental**: it asks Zoho for the most recently modified
-documents first and stops as soon as it reaches something it already holds. The
-resume cursor already avoided re-*fetching* an unchanged document; this avoids
-re-*listing* it too, which is the rest of the bill — two years of history is one
-list call per 200 documents, every night, almost all of it spent discovering
-that nothing moved.
+documents first and stops as soon as it reaches something the last finished pull
+had already seen. The resume cursor already avoided re-*fetching* an unchanged
+document; this avoids re-*listing* it too, which is the rest of the bill — two
+years of history is one list call per 200 documents, every night, almost all of
+it spent discovering that nothing moved.
 
 What that buys costs one thing, and it is worth understanding rather than
 discovering: a listing that stopped early has not seen the whole book, so it
-cannot tell you about a document that was **deleted or voided** in Zoho. The
-code refuses to guess — an early-stopped listing is not marked complete, and the
-deletion sweep declines to run against it. Nothing is silently pruned; the
-mirror simply lags on deletions until a full listing happens.
+cannot tell you about an invoice or a bill that was **deleted or voided** in
+Zoho. (Orders, quotes, payments and credits are listed whole on every pull, so
+one deleted there leaves on the next.) The code refuses to guess — an
+early-stopped listing is not marked complete, and the deletion sweep declines to
+run against it. Nothing is silently pruned; the mirror simply lags on deletions
+until a full listing happens.
 
 That is what `--reconcile` is for. It lists everything while still skipping
 unchanged documents, so it costs list calls only — minutes, not the original
-hour — and it is the only mode that notices a deletion.
+hour — and short of a full re-read it is the only mode that notices a deleted
+invoice or bill.
+
+The current month is looked after without it. No pull looks past its own day, so
+the first one of each day lists the month it is in whole: a document raised
+earlier and dated today is under the mark already and would never be reached.
+
+What neither mode does is re-read a document whose modified stamp has not moved.
+A document edited in Zoho replaces the lines it had; one imported wrongly by an
+earlier version and not edited since is only corrected by `--full`.
 
 ```bash
 # Nightly at 01:30 — incremental. Minutes.
@@ -392,18 +403,25 @@ hour — and it is the only mode that notices a deletion.
 (crontab -l 2>/dev/null; echo '30 2 * * 0 cd ~/pie-portal && docker compose --env-file .env.production exec -T api python -m app.sync_all --reconcile >> ~/sync.log 2>&1') | crontab -
 ```
 
-| Mode | Detail calls | List calls | Sees deletions | Use |
+| Mode | Detail calls | List calls | Sees deleted invoices and bills | Use |
 |---|---|---|---|---|
 | default | changed only | stops at the mark | no | nightly |
 | `--reconcile` | changed only | whole window | **yes** | weekly |
 | `--full` | **every document** | whole window | yes | a read model you no longer trust |
+
+The mark is where the last *finished* pull had read up to. A run that came back
+`PARTIAL` or `FAILED` keeps what it read and does not move it, so the next pull
+goes back to the last run that did finish and reads whatever was missed. Runs
+recorded before each one said what it had listed are not relied on either: the
+first pull after that upgrade lists every window whole, once, at the cost of a
+`--reconcile`, and picks up any document an earlier pull had skipped.
 
 ### The enquiry alert
 
 The public site's demo-request form writes to `contact_requests`, and until this
 job existed the only thing standing between a buyer and silence was somebody
 remembering to run `python -m app.contact list`. This is the job that says an
-enquiry arrived.
+enquiry arrived, or that an owner has asked for a plan from inside the product.
 
 Set one variable in `.env.production`:
 
@@ -528,6 +546,19 @@ move.
 `compose.yaml` fired. Compose names the variable; the generator command for it
 is beside it in `deploy/production.env.example`.
 
+**A setting in `.env.production` seems to do nothing.** Only the names listed in
+`compose.yaml` reach the containers. Every one in
+`deploy/production.env.example` is listed. One you took from
+[operations.md](operations.md) may not be: add it to the `x-backend-env` block,
+then `make deploy-up`. `docker compose --env-file .env.production config` prints
+what each container will receive, secrets included.
+
+**`AUTH_SECRET is …, which a production environment does not start with`.** The
+value is empty, printed in this repository or under 32 characters. An
+installation that ran on one before an upgrade stops here too:
+[operations.md](operations.md#auth_secret-is-refused-after-an-upgrade) says what
+changing it costs, which is one sign-in each.
+
 **`release` exits with "SEED_PASSWORD is unset, or still the default".**
 Working as intended — see the gates below.
 
@@ -582,3 +613,8 @@ Until gate 2 is closed, run with `ZOHO_SOURCE=fixture`. It is deterministic
 offline data, and it is also what stops a fabricated customer from ever
 appearing beside a real one: the demo seed is ignored outright in production and
 whenever the source is live.
+
+`ZOHO_QUOTE_SERVICE=live` is a separate switch, and it is the one that lets the
+Quote Builder read prices from the connected books and create quotes in them.
+Without it a production deployment does neither and says so on every quote; it
+never falls back to the development stand-in, whose prices are invented.

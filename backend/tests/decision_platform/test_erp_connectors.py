@@ -25,11 +25,12 @@ import hashlib
 import hmac
 import json
 import re
-from datetime import date
+from datetime import date, timedelta
 from decimal import Decimal
 from urllib.parse import quote, unquote
 
 import dataclasses
+from types import SimpleNamespace
 
 import pytest
 from fastapi import FastAPI
@@ -40,6 +41,7 @@ from sqlalchemy.orm import sessionmaker
 import time
 
 import dbsupport
+from app import clock
 from app.db import get_session
 from app.domain import models
 from app.domain.origin import CONNECTORS
@@ -53,10 +55,13 @@ from app.ingestion.errors import (IngestionError, SourceAuthError,
                                   SourceWriteUnknown)
 from app.ingestion.erp.transport import RestTransport
 from app.ingestion.normalize import (normalize_bill, normalize_invoice,
-                                     normalize_quote_document)
+                                     normalize_purchase_order,
+                                     normalize_quote_document, normalize_sales_order)
 from app.ingestion.sync import SyncService
 from app.repositories import ReadModelRepository
 from app.routers import connections as connections_router, platform_auth
+from app.state import events as ev
+from app.state.reducers.commitments import CommitmentsReducer
 from app.seed import SEED_PASSWORD, ensure_org_and_users
 
 ORG = "org_pie"
@@ -615,6 +620,298 @@ class _Quiet(RestTransport):
     def _sleep(self, seconds):
         if seconds > 0:
             self.slept.append(seconds)
+
+
+# ── what a listing may say is absent ────────────────────────────────────────
+def _source_over(rows, connector):
+    """One connector's source, its client answering every listing with ``rows``."""
+    def answer(*_a, **_k):
+        return iter([dict(r) for r in rows])
+
+    return {
+        "dynamics365": lambda: dynamics365.BusinessCentralSource(
+            SimpleNamespace(pages=answer), "co"),
+        "netsuite": lambda: netsuite.NetSuiteSource(SimpleNamespace(suiteql=answer)),
+        "acumatica": lambda: acumatica.AcumaticaSource(
+            SimpleNamespace(entities=answer)),
+        "prophet21": lambda: prophet21.Prophet21Source(SimpleNamespace(view=answer)),
+        "sage_x3": lambda: sage.SageX3Source(SimpleNamespace(query=answer)),
+        "sage100": lambda: sage.Sage100Source(SimpleNamespace(resources=answer)),
+    }[connector]()
+
+
+#: One order under each connector's own id field, for both directions.
+_ORDER_IDS = {
+    "dynamics365": ("id", "id"), "netsuite": ("id", "id"),
+    "acumatica": ("OrderNbr", "OrderNbr"), "prophet21": ("order_no", "po_no"),
+    "sage_x3": ("NUM", "NUM"), "sage100": ("SalesOrderNo", "PurchaseOrderNo"),
+}
+
+
+@pytest.mark.parametrize("connector", sorted(_ORDER_IDS))
+def test_every_connector_says_which_orders_its_listing_held(connector):
+    """Without this the deletion sweep never runs for orders, and one deleted in
+    the ERP counts as open for ever. Not complete until the last row is taken:
+    an order the listing never reached is not one that is gone."""
+    for method, kind, id_field in zip(
+            ("list_sales_orders", "list_purchase_orders"),
+            ("salesorder", "purchaseorder"), _ORDER_IDS[connector]):
+        src = _source_over([{id_field: "1"}, {id_field: "2"}], connector)
+        rows = iter(getattr(src, method)())
+        next(rows)
+        assert kind not in src.listing_complete
+        list(rows)
+        assert src.listed[kind] == {"1", "2"}
+        assert kind in src.listing_complete
+
+
+@pytest.mark.parametrize("connector, field, listings", [
+    ("dynamics365", "currencyCode", ("list_sales_orders", "list_purchase_orders")),
+    ("netsuite", "currency_code", ("list_sales_orders", "list_purchase_orders",
+                                   "list_customer_payments")),
+    ("acumatica", "CurrencyID", ("list_sales_orders", "list_purchase_orders",
+                                 "list_customer_payments")),
+    ("sage_x3", "CUR", ("list_sales_orders", "list_purchase_orders")),
+])
+def test_an_order_or_payment_says_which_currency_it_is_in(connector, field, listings):
+    """The sync refuses a foreign one, and can only refuse what it is told."""
+    for listing in listings:
+        src = _source_over([{field: "eur"}], connector)
+        assert [r["currency_code"] for r in getattr(src, listing)()] == ["EUR"], listing
+
+
+def test_netsuite_asks_for_the_currency_of_what_it_reads():
+    asked = []
+    src = netsuite.NetSuiteSource(
+        SimpleNamespace(suiteql=lambda q: iter(asked.append(q) or ())))
+    for listing in (src.list_sales_orders, src.list_purchase_orders,
+                    src.list_customer_payments):
+        list(listing())
+    assert len(asked) == 3
+    assert all("AS currency_code" in q and "LEFT JOIN currency c" in q for q in asked)
+
+
+@pytest.mark.parametrize("client, read", [
+    (dynamics365.BusinessCentralClient(tenant_id="t", client_id="c", client_secret="s"),
+     lambda c: c.pages("salesInvoices", company_id="co")),
+    (netsuite.NetSuiteClient(account_id="1", consumer_key="k", consumer_secret="s",
+                             token_id="t", token_secret="s"),
+     lambda c: c.suiteql("SELECT id FROM transaction")),
+    (acumatica.AcumaticaClient(base_url="https://erp.example", username="u",
+                               password="p", tenant="T"),
+     lambda c: c.entities("SalesInvoice")),
+    (prophet21.Prophet21Client(base_url="https://erp.example", username="u",
+                               password="p"),
+     lambda c: c.view("invoice_hdr")),
+    (sage.SageX3Client(base_url="https://erp.example", username="u", password="p",
+                       endpoint="PROD"),
+     lambda c: c.query("SINVOICE")),
+], ids=lambda v: getattr(v, "system", ""))
+def test_a_reply_with_no_list_in_it_is_not_an_empty_book(client, read, monkeypatch):
+    """Read as one, the listing would finish having seen nothing and the sweep
+    would remove every document held."""
+    monkeypatch.setattr(client, "request", lambda *a, **k: {"message": "try later"})
+    with pytest.raises(IngestionError, match="without a list"):
+        list(read(client))
+
+
+class _PagedOData:
+    """Answers one listing the way each server documents: ``$top`` bounds the
+    whole answer and earns no next link, a preferred page size does."""
+
+    def __init__(self, count, *, cap=10_000, key="id"):
+        self._rows = [{key: str(n)} for n in range(count)]
+        self._cap = cap
+        self.calls = 0
+
+    def request(self, method, url, *, params=None, headers=None, **_k):
+        self.calls += 1
+        params = dict(params or {})
+        start = int(url.partition("#")[2] or params.get("$skip") or 0)
+        prefer = re.search(r"odata\.maxpagesize=(\d+)", (headers or {}).get("Prefer", ""))
+        size = min(int(params.get("$top") or self._cap), self._cap,
+                   int(prefer[1]) if prefer else self._cap)
+        body = {"value": self._rows[start:start + size]}
+        if start + size < len(self._rows) and (prefer or size == self._cap):
+            body["@odata.nextLink"] = f"{url.partition('#')[0]}#{start + size}"
+        return body
+
+
+def test_business_central_reads_past_its_first_page(monkeypatch):
+    """Cut at one page, the listing still ended as complete, and the sweep then
+    removed every live invoice it had not reached."""
+    server = _PagedOData(450)
+    client = dynamics365.BusinessCentralClient(tenant_id="t", client_id="c",
+                                               client_secret="s")
+    monkeypatch.setattr(client, "request", server.request)
+
+    src = dynamics365.BusinessCentralSource(client, "co")
+    assert len(list(src.list_invoices())) == 450
+    assert len(src.listed["invoice"]) == 450
+    assert server.calls == 3
+
+
+def test_prophet_21_reads_on_when_the_server_caps_a_page(monkeypatch):
+    client = prophet21.Prophet21Client(base_url="https://erp.example", username="u",
+                                       password="p")
+    monkeypatch.setattr(client, "request", _PagedOData(250, cap=100).request)
+    assert len(list(client.view("customer"))) == 250
+
+
+@pytest.mark.parametrize("connector, sale, purchase, still_open", [
+    ("netsuite", {"id": "1", "entity": "p1", "status": "Billed"},
+     {"id": "1", "entity": "p1", "status": "Fully Billed"},
+     {"status": "Pending Billing"}),
+    ("netsuite", {"id": "1", "entity": "p1", "status": "Sales Order : Closed"},
+     {"id": "1", "entity": "p1", "status": "Purchase Order : Closed"},
+     {"status": "Sales Order : Pending Fulfillment"}),
+    ("acumatica", {"OrderNbr": "1", "CustomerID": "p1", "Status": "Completed"},
+     {"OrderNbr": "1", "VendorID": "p1", "Status": "Closed"},
+     {"Status": "Invoiced"}),
+    ("prophet21", {"order_no": "1", "customer_id": "p1", "completed": "Y"},
+     {"po_no": "1", "supplier_id": "p1", "complete": "Y"},
+     {"completed": "N", "complete": "N"}),
+])
+def test_a_finished_order_is_not_counted_as_open(
+        connector, sale, purchase, still_open):
+    """Each system says it in its own words, and none of them was read: every
+    order in the window looked outstanding."""
+    def open_orders(so, po):
+        found = 0
+        for listing, row, normal, kind in (
+                ("list_sales_orders", so, normalize_sales_order, ev.SALES_ORDER_PLACED),
+                ("list_purchase_orders", po, normalize_purchase_order,
+                 ev.PURCHASE_ORDER_PLACED)):
+            [raw] = list(getattr(_source_over([row], connector), listing)())
+            doc = normal({**raw, "date": "2026-06-01"})
+            event = SimpleNamespace(
+                event_type=kind, occurred_on=date(2026, 6, 1), payload={
+                    "customer_external_id": "p1", "vendor_external_id": "p1",
+                    "status": doc.status, "total": "100",
+                    "invoiced_status": getattr(doc, "invoiced_status", None),
+                    "received_status": getattr(doc, "received_status", None)})
+            masters = SimpleNamespace(customer=lambda *_: "p1", vendor=lambda *_: "p1")
+            [delta] = CommitmentsReducer().apply(event, masters, date(2026, 7, 1))
+            found += sum(1 for _op, name, _v in delta.changes
+                         if name in ("open_sales_orders", "open_purchase_orders"))
+        return found
+
+    assert open_orders(sale, purchase) == 0
+    assert open_orders({**sale, **still_open}, {**purchase, **still_open}) == 2
+
+
+def test_no_business_central_document_keeps_the_blank_date():
+    """Stored, it is an order due in the year 1 and a bill nobody ever paid."""
+    blank = dict.fromkeys(("invoiceDate", "dueDate", "orderDate", "documentDate",
+                           "requestedDeliveryDate", "requestedReceiptDate",
+                           "validUntilDate"), "0001-01-01")
+    for translate in (dynamics365.translate_sales_invoice,
+                      dynamics365.translate_purchase_invoice,
+                      dynamics365.translate_sales_order,
+                      dynamics365.translate_purchase_order,
+                      dynamics365.translate_sales_quote):
+        assert "0001-01-01" not in translate({"id": "1", **blank}).values()
+
+
+# ── Prophet 21: one database, several companies ─────────────────────────────
+def _p21(company, **views):
+    """A source over these views, with the probe's filter honoured."""
+    def view(name, *, filter_="", **_k):
+        rows = views.get(name, [])
+        wanted = re.search(r"company_id eq '(.+)'", filter_)
+        return iter([r for r in rows
+                     if not wanted or r.get("company_id") == wanted[1]])
+
+    return prophet21.Prophet21Source(SimpleNamespace(view=view), company=company)
+
+
+_P21_TWO = {
+    "customer": [{"customer_id": "1", "company_id": "01"},
+                 {"customer_id": "2", "company_id": "02"},
+                 {"customer_id": "3", "company_id": "03"}],
+    "invoice_hdr": [{"invoice_no": "100", "company_no": "01"},
+                    {"invoice_no": "200", "company_no": "02"}],
+    "apinv_hdr": [{"invoice_no": "A1", "company_no": "01"},
+                  {"invoice_no": "A2", "company_no": "02"}],
+    "oe_hdr": [{"order_no": "S1", "company_id": "01"},
+               {"order_no": "S2", "company_id": "02"}],
+    "po_hdr": [{"po_no": "P1", "company_no": "01"},
+               {"po_no": "P2", "company_no": "02"}]}
+
+
+def _p21_ids(source):
+    return [[r[key] for r in getattr(source, listing)()] for listing, key in (
+        ("list_contacts", "contact_id"), ("list_invoices", "invoice_id"),
+        ("list_bills", "bill_id"), ("list_sales_orders", "salesorder_id"),
+        ("list_purchase_orders", "purchaseorder_id"))]
+
+
+def test_a_prophet_21_connection_reads_only_the_company_it_names():
+    """Connected once for each company, every document was counted twice."""
+    assert _p21_ids(_p21("01", **_P21_TWO)) == [["1"], ["100"], ["A1"], ["S1"], ["P1"]]
+    assert _p21_ids(_p21("02", **_P21_TWO)) == [["2"], ["200"], ["A2"], ["S2"], ["P2"]]
+    # A company with nothing in the window is quiet, not mistyped.
+    assert _p21_ids(_p21("03", **_P21_TWO)) == [["3"], [], [], [], []]
+
+
+def test_a_prophet_21_code_that_names_no_company_is_refused_only_when_it_matters():
+    """The field used to be a label, so a site with one company may hold any
+    text there. That keeps reading; with two there is no telling which."""
+    one = {name: rows[:1] for name, rows in _P21_TWO.items()}
+    assert _p21_ids(_p21("Head office", **one)) == [
+        ["1"], ["100"], ["A1"], ["S1"], ["P1"]]
+    with pytest.raises(IngestionError, match="01, 02, 03"):
+        list(_p21("Head office", **_P21_TWO).list_contacts())
+
+
+def test_the_company_code_entered_on_the_form_reaches_the_prophet_21_source():
+    source = prophet21._build_source(erp.CredentialMaterial(
+        connector="prophet21", secrets={"password": "p"},
+        config={"base_url": "https://erp.example", "username": "u"},
+        connection_config={"company_id": "02"}, external_org_id="02"))
+    assert source._company == "02"
+
+
+# ── Sage X3: a stamp with no time on it ─────────────────────────────────────
+def test_a_second_edit_on_the_same_day_is_read_from_sage_x3(db, us_org):
+    """`UPDDAT` is a day. Read at 09:00 and edited again at 15:00, the invoice
+    carried the stamp already held and was skipped from then on."""
+    today = clock.today()
+    record = {"NUM": "SI1", "BPR": "C1", "INVDAT": today.isoformat(),
+              "UPDDAT": today.isoformat(), "CUR": "USD"}
+    fetched = []
+
+    def read(amount, **stamp):
+        record.update(stamp, AMTNOT=amount, LIN=[
+            {"SIDLIN": 1, "ITMREF": "CNMG", "QTY": 1, "NETPRI": amount,
+             "AMTNOTLIN": amount}])
+        rows = {"BPCUSTOMER": [{"BPCNUM": "C1", "BPCNAM": "Vaya"}],
+                "ITMMASTER": [{"ITMREF": "CNMG", "ITMDES1": "CNMG"}],
+                "SINVOICE": [{k: v for k, v in record.items() if k != "LIN"}]}
+        source = sage.SageX3Source(SimpleNamespace(
+            query=lambda entity: iter(rows.get(entity, [])),
+            details=lambda *_: fetched.append(1) or dict(record)))
+        SyncService(db, source, us_org, connector="sagex3", connection_id="x3").run()
+        db.commit()
+        return db.scalars(select(models.SalesTxn.line_revenue)).one()
+
+    assert read(100) == 100
+    assert read(5000) == 5000
+
+    # Once that day is over the stamp settles, and nothing is fetched again.
+    record["UPDDAT"] = (today - timedelta(days=3)).isoformat()
+    read(5000)
+    del fetched[:]
+    read(5000)
+    assert fetched == []
+
+    # Where the representation states the time, that tells them apart.
+    record["UPDDAT"] = today.isoformat()
+    read(5000, UPDTIM="09:00")
+    del fetched[:]
+    read(5000)
+    assert fetched == []
+    assert read(700, UPDTIM="15:00") == 700
 
 
 # ── the Business Central quote write ────────────────────────────────────────
@@ -1733,6 +2030,69 @@ def test_the_trial_key_carries_the_connector_so_id_collisions_cannot_spend_it(db
     conn.connect_erp(db, ORG, connector="netsuite", values=_NS_VALUES)
     trials = db.scalars(select(models.IntelligenceTrial)).all()
     assert [t.zoho_organization_id for t in trials] == ["netsuite:1234567"]
+
+
+def _x3(host: str, folder: str = "PROD") -> dict:
+    return {"base_url": f"https://{host}:8124", "username": "api",
+            "password": f"pw-{host}", "endpoint": folder}
+
+
+def _on_trial(db, org: str) -> bool:
+    from app import entitlements
+
+    if db.get(models.Organization, org) is None:
+        db.add(models.Organization(organization_id=org, name=org))
+        db.flush()
+    entitlements.start_trial(db, org)
+    return entitlements.resolve(db, org).on_trial
+
+
+def test_two_customers_naming_a_folder_the_same_way_are_two_sets_of_books(db):
+    """PROD is what most Sage X3 installs call it, and two servers each have one."""
+    from app import entitlements
+
+    assert _on_trial(db, ORG) and _on_trial(db, "org_other")
+    conn.connect_erp(db, ORG, connector="sagex3", values=_x3("x3.midwest.example"))
+    conn.connect_erp(db, "org_other", connector="sagex3",
+                     values=_x3("x3.carolina.example"))
+    assert entitlements.resolve(db, "org_other").on_trial
+    assert len(db.scalars(select(models.IntelligenceTrial)).all()) == 2
+
+
+def test_the_same_folder_on_the_same_server_has_still_had_its_trial(db):
+    """However the address was typed: a slash and a capital are not a new server."""
+    from app import entitlements
+
+    _on_trial(db, ORG), _on_trial(db, "org_other")
+    conn.connect_erp(db, ORG, connector="sagex3", values=_x3("x3.midwest.example"))
+    again = {**_x3("X3.Midwest.example"), "username": "second"}
+    again["base_url"] += "/"
+    conn.connect_erp(db, "org_other", connector="sagex3", values=again)
+    ent = entitlements.resolve(db, "org_other")
+    assert not ent.on_trial
+    assert ent.trial_ended_reason == entitlements.BOOKS_ALREADY_TRIALLED
+
+
+def test_a_claim_made_before_the_address_was_in_the_key_is_not_claimed_again(db):
+    """Removing a connection and adding it back is the same books, with the same
+    baseline. The older row names no server, so it speaks for its owner only."""
+    from app import entitlements
+
+    _on_trial(db, ORG), _on_trial(db, "org_other")
+    entitlements.claim_books(db, ORG, "sagex3:PROD")
+    conn.connect_erp(db, ORG, connector="sagex3", values=_x3("x3.midwest.example"))
+    assert len(db.scalars(select(models.IntelligenceTrial)).all()) == 1
+    conn.connect_erp(db, "org_other", connector="sagex3",
+                     values=_x3("x3.carolina.example"))
+    assert entitlements.resolve(db, "org_other").on_trial
+
+
+def test_a_claim_key_fits_its_column_whatever_the_address(db):
+    conn.connect_erp(db, ORG, connector="sagex3",
+                     values=_x3("sage-x3-production.eu-central.hosting.example",
+                                "PRODUCTION_FOLDER_2027"))
+    key = db.scalar(select(models.IntelligenceTrial.zoho_organization_id))
+    assert len(key) <= 64
 
 
 def test_rotation_replaces_the_whole_secret_document(db):

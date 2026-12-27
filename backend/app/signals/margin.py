@@ -65,7 +65,9 @@ def examine(snapshot: Snapshot, th: SignalThresholds, as_of: date) -> Coverage:
         recent_cost_row = agg.cost_basis_asof(costs, recent_w[1])
         prior_cost_row = agg.cost_basis_asof(costs, prior_w[1])
         if recent_cost_row is None or prior_cost_row is None:
-            out.withhold(pid, Withholding.NO_COST_BASIS_IN_PERIOD)
+            out.withhold(pid, Withholding.COST_NOT_RELIABLE if any(
+                agg.only_placeholder_costs(costs, w[1]) for w in (recent_w, prior_w))
+                else Withholding.NO_COST_BASIS_IN_PERIOD)
             continue
 
         # reliability of BOTH costs we compute the two margins from. A placeholder
@@ -85,7 +87,8 @@ def examine(snapshot: Snapshot, th: SignalThresholds, as_of: date) -> Coverage:
             continue
         drop = baseline_margin - current_margin
         if drop <= th.margin_drop_points:
-            continue  # judged, and not a material deterioration
+            out.cleared.append(pid)  # judged, and not a material deterioration
+            continue
 
         price_change = float((recent_price - prior_price) / prior_price) if prior_price else None
         cost_change = (float((recent_cost_row.unit_cost - prior_cost_row.unit_cost)

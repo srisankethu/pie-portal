@@ -25,7 +25,7 @@ from app.commercial.policy import load_for_org
 from app.db import get_session
 from app.domain import models
 from app.ingestion.sync import SyncService
-from app.routers import insight, platform_auth
+from app.routers import admin, insight, platform_auth
 from app.seed import SEED_PASSWORD, ensure_org_and_users
 from app.signals.aggregates import label_for, load_snapshot
 from app.state import engine as state_engine
@@ -33,6 +33,7 @@ from app.state.reducers.inventory import INVENTORY
 
 ORG = "org_pie"
 OWNER = "s.menon@pie.example"
+MANAGER = "m.rao@pie.example"
 SALESPERSON = "r.nair@pie.example"
 
 
@@ -102,6 +103,7 @@ def client():
 
     app = FastAPI()
     app.include_router(platform_auth.router)
+    app.include_router(admin.router)
     app.include_router(insight.router)
 
     def _override():
@@ -283,12 +285,6 @@ def test_a_salesperson_s_rows_have_no_cost_to_leak(client):
         assert "purchase_rate" not in row
         assert "inventory_value" not in row
         assert "last_purchased" not in row
-    # But the number this screen exists for is there *and is a real figure*.
-    # Withholding the purchase rate from the line object rather than from the
-    # response silently zeroed this, and a presence-only assertion missed it.
-    drains = [r["monthly_holding_cost"] for r in rows]
-    assert all(d is not None for d in drains)
-    assert sum(drains) > 0, "Monthly cash drain must survive the role filter"
     assert body["kpis"]
 
 
@@ -343,66 +339,80 @@ def _stock_body(client, email: str) -> dict:
     return client.get("/api/v1/insight/stock", headers=_hdr(client, email)).json()
 
 
-def _publish_the_rate(monkeypatch) -> None:
-    """Mark the carrying rate as published, the way an owner would.
-
-    Wraps the loader rather than poking the frozen dataclass: `dataclasses
-    .replace` is how the rest of this codebase varies a threshold, and it keeps
-    the version hash honest so the last test here means something."""
-    import dataclasses
-
-    from app.routers import insight as insight_router
-
-    original = insight_router.policy.load_for_org
-    monkeypatch.setattr(
-        insight_router.policy, "load_for_org",
-        lambda session, org: dataclasses.replace(
-            original(session, org), carrying_rate_is_published=True))
+def _show_the_drain(client) -> None:
+    """The owner's switch, turned off in Settings."""
+    r = client.patch("/api/v1/admin/margin-policy", headers=_hdr(client, OWNER),
+                     json={"carrying_rate_is_published": False})
+    assert r.status_code == 200, r.text
 
 
-def test_the_drain_is_on_a_salespersons_screen_while_the_rate_is_secret(client):
-    """The default, and the reason the column exists at all."""
-    _build_state(client)
-    body = _stock_body(client, SALESPERSON)
-    assert body["items"]
-    assert all("monthly_holding_cost" in r for r in body["items"])
-    assert any(c["key"] == "MONTHLY_DRAIN" for c in body["kpis"])
-
-
-def test_publishing_the_rate_takes_the_drain_off_that_screen(client, monkeypatch):
-    """Not a reminder — a coupling. Flip the setting and the column, both KPI
-    cards derived from it, and nothing else, disappear."""
-    _publish_the_rate(monkeypatch)
+def test_a_salesperson_is_not_shown_what_a_line_costs_to_keep(client):
+    """The owner's decision, and the default. The column, both cards summed from
+    it, the filter that picks the costliest tenth, and nothing else."""
     _build_state(client)
     body = _stock_body(client, SALESPERSON)
 
     assert body["items"], "the rest of the screen must survive"
-    assert all("monthly_holding_cost" not in r for r in body["items"])
+    drains = {r["monthly_holding_cost"] for r in _stock_body(client, OWNER)["items"]}
+    assert drains and None not in drains
+    for row in body["items"]:
+        # Absent rather than zero, which would read as "this costs nothing to
+        # keep" — and under no other name. `priority` is the same figure, and
+        # it stayed on every row while the column beside it was withheld.
+        assert "monthly_holding_cost" not in row
+        assert not drains & {v for v in row.values() if isinstance(v, float)}, row
     assert not any(c["key"] in ("MONTHLY_DRAIN", "DEAD_DRAIN") for c in body["kpis"])
+    assert not any(f["field"] == "monthly_holding_cost" for f in body["filters"])
     # Named, not silently blank: a column that vanishes with no explanation
     # reads as a bug, and somebody will put it back.
     withheld = next(u for u in body["unavailable"]
                     if u["series"] == "monthly_cash_drain")
-    assert "carrying rate" in withheld["reason"]
+    assert "management information" in withheld["reason"]
+    # And no other note on the screen says the figure is there.
+    assert not any("number this screen is for" in u["reason"]
+                   for u in body["unavailable"])
 
 
-def test_an_owner_keeps_the_drain_even_once_the_rate_is_public(client, monkeypatch):
+@pytest.mark.parametrize("email", [OWNER, MANAGER])
+def test_management_keeps_the_drain(client, email):
     """A reader who can already see cost can compute the drain anyway.
     Withholding it from them would be theatre."""
-    _publish_the_rate(monkeypatch)
     _build_state(client)
-    body = _stock_body(client, OWNER)
+    body = _stock_body(client, email)
     assert all("monthly_holding_cost" in r for r in body["items"])
     assert any(c["key"] == "MONTHLY_DRAIN" for c in body["kpis"])
 
 
-def test_the_drain_is_absent_rather_than_zero(client, monkeypatch):
-    """Zero would read as "this costs nothing to keep", which is the opposite
-    of true and worse than saying nothing."""
-    _publish_the_rate(monkeypatch)
+def test_an_owner_can_show_it_to_the_desk(client):
+    """And then it is a real figure. Withholding the purchase rate from the line
+    object rather than from the response once zeroed it silently, and an
+    assertion that the field was present missed that."""
     _build_state(client)
-    for row in _stock_body(client, SALESPERSON)["items"]:
-        assert "monthly_holding_cost" not in row
+    _show_the_drain(client)
+    body = _stock_body(client, SALESPERSON)
+    assert sum(r["monthly_holding_cost"] for r in body["items"]) > 0
+    assert any(c["key"] == "MONTHLY_DRAIN" for c in body["kpis"])
+    assert not any(u["series"] == "monthly_cash_drain" for u in body["unavailable"])
+    for row in body["items"]:
+        assert "purchase_rate" not in row and "inventory_value" not in row
+
+
+def test_the_order_of_the_rows_does_not_say_which_cost_more():
+    """With the quantity on every row, a list ranked by holding cost says which
+    of two lines we paid more for."""
+    def line(pid, rate, sold):
+        return stock.StockLine(pid, pid, 10.0, 10.0, 10.0, None, sold, 1.0,
+                               purchase_rate=rate, first_seen=date(2025, 1, 1))
+    lines = [line("today", 900.0, date(2026, 6, 30)),
+             line("spring", 10.0, date(2026, 3, 1)),
+             line("never", 50.0, None)]
+    c = stock.Carrying(annual_pct=0.18, dead_days=365, slow_days=180)
+
+    def order(with_cost):
+        built = stock.build(lines, date(2026, 6, 30), c, with_cost=with_cost)
+        return [r["product_id"] for r in built["items"]]
+    assert order(True) == ["today", "never", "spring"]
+    assert order(False) == ["never", "spring", "today"]
 
 
 def test_the_setting_is_inside_the_thresholds_version(client):
@@ -410,9 +420,21 @@ def test_the_setting_is_inside_the_thresholds_version(client):
     distinguishable, or a past number becomes unexplainable."""
     from app.commercial.config import CommercialThresholds
 
-    secret = CommercialThresholds()
-    published = CommercialThresholds(carrying_rate_is_published=True)
-    assert secret.version != published.version
+    withheld = CommercialThresholds()
+    shown = CommercialThresholds(carrying_rate_is_published=False)
+    assert withheld.version != shown.version
+
+
+@pytest.mark.parametrize("value, withheld", [
+    (None, True), ("", True), ("true", True), ("perhaps", True),
+    ("false", False), ("0", False)])
+def test_only_a_plain_no_in_the_environment_shows_it(monkeypatch, value, withheld):
+    from app.commercial.config import CommercialThresholds
+
+    monkeypatch.delenv("CI_CARRYING_RATE_IS_PUBLISHED", raising=False)
+    if value is not None:
+        monkeypatch.setenv("CI_CARRYING_RATE_IS_PUBLISHED", value)
+    assert CommercialThresholds.from_env().carrying_rate_is_published is withheld
 
 
 # ── days of cover, through the endpoint ─────────────────────────────────────

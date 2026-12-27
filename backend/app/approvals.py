@@ -13,21 +13,25 @@ Three things live here:
   commercial judgement a sales manager is paid to make; selling below cost is a
   decision to lose money on purpose, and that is the owner's.
 - **the gate** — ``quote_submission_block`` returns the reason a quote may not
-  be sent, or None. It is called server-side, from the endpoint that sends.
+  be sent, or None, given which of its lines need signing. Every caller reaches
+  it through ``quote_workspace.submission_block``, which is what decides that
+  from the quote itself, so the send and everything that predicts it agree.
 - **the lifecycle** — raise, decide, withdraw, with an append-only thread.
 
-A request freezes what it was about. If the price moves while an approver is
-reading, the approval no longer covers the quote — otherwise an approval granted
-at ₹430 can be spent at ₹300.
+A request freezes what it was about. If the price, the quantity, the item or the
+cost moves while an approver is reading, the approval no longer covers the quote
+— otherwise an approval granted at ₹430 can be spent at ₹300, and one granted for
+five of a cheap insert on five hundred of a dear one.
 """
 from __future__ import annotations
 
 import logging
 from datetime import datetime, timezone
 from decimal import Decimal
-from typing import Any, Iterable, Mapping, Optional
+from typing import TYPE_CHECKING, Any, Iterable, Mapping, Optional
 
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from . import clock
@@ -41,6 +45,9 @@ from .domain.enums import (
     ApprovalStatus,
     Role,
 )
+
+if TYPE_CHECKING:   # the shape only: this module computes no price or margin
+    from .commercial.quote_service import ApprovalNeed
 
 log = logging.getLogger("pie_portal.approvals")
 
@@ -67,8 +74,14 @@ def get_policy(session: Session, org: str) -> models.OrgPolicy:
     policy = session.get(models.OrgPolicy, org)
     if policy is None:
         policy = models.OrgPolicy(organization_id=org)
-        session.add(policy)
-        session.flush()
+        try:
+            with session.begin_nested():
+                session.add(policy)
+                session.flush()
+        except IntegrityError:
+            # Another request read it first, in the same moment: a new
+            # organization's first screen asks for several things at once.
+            policy = session.get(models.OrgPolicy, org)
     return policy
 
 
@@ -123,11 +136,28 @@ def refusal_for(principal, request: models.ApprovalRequest,
         return ("Selling below what the item cost us is the owner's decision"
                 if required is ApprovalAuthority.OWNER
                 else "A sales manager or owner must decide this")
-    if (request.requested_by_user_id == principal.user_id
+    if (principal.user_id in askers(request)
             and not policy.allow_self_approval
             and principal.role is not Role.OWNER):
         return "You cannot approve your own request"
     return None
+
+
+def askers(request: models.ApprovalRequest) -> set[str]:
+    """Whose request this is: whoever raised it, and whoever last re-raised it.
+
+    Usually one person. A request is reused rather than duplicated, so a manager
+    who re-prices a line a colleague had asked about resubmits *the colleague's*
+    row with their own number in it — and ``requested_by_user_id`` still names
+    the colleague. Read from that column alone, the rule let the manager sign
+    their own price.
+
+    The last and not every one in between: a manager who once re-priced this
+    line is not locked out of it after the desk comes back with another price.
+    """
+    last = next((e.get("user_id") for e in reversed(request.thread or [])
+                 if e.get("action") in ("REQUESTED", "RESUBMITTED")), None)
+    return {u for u in (request.requested_by_user_id, last) if u}
 
 
 def _assert_can_decide(principal, request: models.ApprovalRequest,
@@ -182,7 +212,9 @@ def raise_request(
         # A returned request that is being resubmitted goes back to pending with
         # the new facts; the thread keeps the whole exchange.
         existing.subject = subject
-        existing.summary = summary
+        existing.title = title[:255]
+        existing.summary = summary[:1024]
+        existing.thresholds_version = thresholds_version
         existing.reason = reason or existing.reason
         existing.reason_code = reason_code or existing.reason_code
         existing.required_authority = required_authority.value
@@ -313,7 +345,8 @@ def _audit(session: Session, principal, request: models.ApprovalRequest,
 
 def release_if_no_longer_needed(session: Session, principal, *, quote_id: str,
                                 line_id: str, still_requires_approval: bool) -> None:
-    """Close an open request whose line has been re-priced back within policy.
+    """Close an open request whose line no longer needs one: re-priced back
+    within policy, or a manager has recorded the cost nobody had.
 
     Without this, a manager who says "try ₹150" and gets ₹150 is left with the
     request sitting in their queue forever: open, unanswerable, and quietly
@@ -329,7 +362,7 @@ def release_if_no_longer_needed(session: Session, principal, *, quote_id: str,
     request.status = ApprovalStatus.WITHDRAWN.value
     request.decided_at = datetime.now(timezone.utc)
     request.thread = list(request.thread or []) + [
-        _entry(principal, "WITHDRAWN", "Re-priced within policy — approval no "
+        _entry(principal, "WITHDRAWN", "Now within policy — approval no "
                                        "longer required")]
     session.flush()
 
@@ -367,54 +400,70 @@ def _settle_escalated_decision(session: Session, request: models.ApprovalRequest
 
 # ── the gate ────────────────────────────────────────────────────────────────
 def quote_submission_block(session: Session, org: str, quote_id: str,
-                           also_requiring: Optional[Mapping[str, str]] = None) -> Optional[str]:
+                           needs: Mapping[str, "ApprovalNeed"]) -> Optional[str]:
     """Why this quote may not be sent, or None if it may.
 
-    Called from the endpoint that actually sends. A gate evaluated in the
-    browser is a suggestion; this one is the reason ``create_sales_quotes`` returns
-    403 rather than an estimate number.
+    ``needs`` is which of its lines need a signature as they stand now, from
+    ``quote_service.approval_needs``; what is decided here is whether each has
+    one. Handed in rather than worked out, for two reasons: this module holds no
+    prices, and the quote list asks about every draft at once.
 
-    The check runs against the *latest* snapshot per line, because a line
-    re-priced above the floor should no longer be blocked by the request raised
-    when it was below — and, symmetrically, an approval granted against an
-    older, higher price must not carry over to a lower one.
+    Nothing here reads the snapshot trail. It used to be the trail this judged,
+    with a second set of lines passed in for what the trail could not see, and
+    the two disagreed in every direction: a line removed from the quote went on
+    blocking it, and a line below the floor on screen went out because nobody
+    had opened the drawer that records one.
+    """
+    return block_reason(unsigned_lines(session, org, quote_id, needs))
 
-    ``also_requiring`` maps line id → the code to name in the sentence, for
-    lines the caller knows need sign-off for a reason this module cannot see.
-    Today that is the Quote Builder's own below-floor lines: its margin comes
-    from the item's Zoho cost, the assessment's comes from synced bill rows, and
-    an item the books price but the platform has no cost row for is below the
-    floor on screen — in a warning the person is looking at — and unremarkable
-    to the assessment. Sending it unapproved while that warning is on screen is
-    the gap this closes.
 
-    It is a parameter rather than a second gate beside this one: the coverage
-    rule, the price-changed rule and the sentence are the parts worth having
-    exactly once, and a caller that re-implemented them would be a caller whose
-    approvals stopped meaning the same thing.
+def unsigned_lines(session: Session, org: str, quote_id: str,
+                   needs: Mapping[str, "ApprovalNeed"]) -> dict[str, str]:
+    """The lines still waiting for a signature: line id to how to name it.
+
+    Apart from the sentence because the screen needs to know *which*. It used to
+    be told only that the quote was held, and worked out the lines for itself
+    from the assessment — which knows a price needs signing and not that it has
+    been signed, so a line went on asking for the approval it had just been
+    given.
     """
     policy = get_policy(session, org)
-    if not policy.require_approval_for_quotes:
-        return None
+    if not needs or not policy.require_approval_for_quotes:
+        return {}
 
-    extra = dict(also_requiring or {})
-    latest = _latest_snapshot_per_line(session, org, quote_id)
-    if not latest and not extra:
-        return None
+    asked = _last_asked(session, org, quote_id)
+    unsigned: dict[str, str] = {}
+    for need in needs.values():
+        label = need.product_ref or need.line_id
+        request = asked.get(need.line_id)
+        if request is None or request.status != ApprovalStatus.APPROVED.value:
+            unsigned[need.line_id] = label
+        elif (moved := not_covered(request, need, policy)) is not None:
+            unsigned[need.line_id] = f"{label} ({moved})"
+    return unsigned
 
-    needing = [s for s in latest.values()
-               if s.requires_approval or s.quote_line_id in extra]
-    # A caller-named line with no snapshot yet still needs approval — it is
-    # simply one this module cannot describe in its own terms. Without this the
-    # read-only window onto the gate answered "sendable" right up until the send
-    # recorded a snapshot and refused, which is the disagreement the window
-    # exists to prevent.
-    snapshotted = {s.quote_line_id for s in needing}
-    orphans = {lid: label for lid, label in extra.items() if lid not in snapshotted}
-    if not needing and not orphans:
-        return None
 
-    approvals = {
+def waiting_lines(session: Session, org: str, quote_id: str,
+                  needs: Mapping[str, "ApprovalNeed"]) -> set[str]:
+    """The lines somebody is being asked to sign *as they now stand*.
+
+    A request that is open is not always about the line any more: a price moved,
+    or a cost was entered, after it was asked. Signing it would release nothing,
+    so a screen that said "waiting on an answer" was waiting for one that could
+    not help, with the button to ask again taken away.
+    """
+    policy = get_policy(session, org)
+    asked = _last_asked(session, org, quote_id) if needs else {}
+    return {need.line_id for need in needs.values()
+            if (request := asked.get(need.line_id)) is not None
+            and request.status == ApprovalStatus.PENDING.value
+            and not_covered(request, need, policy) is None}
+
+
+def _last_asked(session: Session, org: str, quote_id: str,
+                ) -> dict[str, models.ApprovalRequest]:
+    """The request that counts for each line of a quote: its latest."""
+    return {
         (r.subject_line_id or ""): r
         for r in session.scalars(select(models.ApprovalRequest).where(
             models.ApprovalRequest.organization_id == org,
@@ -423,57 +472,91 @@ def quote_submission_block(session: Session, org: str, quote_id: str,
         ).order_by(models.ApprovalRequest.requested_at))
     }
 
-    unapproved: list[str] = []
-    for snap in needing:
-        req = approvals.get(snap.quote_line_id or "")
-        if req is None or req.status != ApprovalStatus.APPROVED.value:
-            unapproved.append(snap.product_ref or snap.quote_line_id)
-        elif not _covers(req, snap):
-            unapproved.append(
-                f"{snap.product_ref or snap.quote_line_id} (price changed since approval)")
-    for lid, label in orphans.items():
-        req = approvals.get(lid)
-        # No snapshot means no recorded price for `_covers` to judge, so an
-        # approval cannot be shown to cover this line. Unapproved is the safe
-        # reading, and the send records a snapshot moments later anyway.
-        if req is None or req.status != ApprovalStatus.APPROVED.value:
-            unapproved.append(label or lid)
 
-    if not unapproved:
+def block_reason(unsigned: Mapping[str, str]) -> Optional[str]:
+    """The refusal those lines amount to, or None where there are none."""
+    if not unsigned:
         return None
-    listed = ", ".join(sorted(set(unapproved))[:5])
-    more = len(set(unapproved)) - 5
-    return (f"{len(set(unapproved))} line(s) need approval before this quote can be "
-            f"sent: {listed}{f' and {more} more' if more > 0 else ''}.")
+    named = sorted(set(unsigned.values()))
+    more = len(named) - 5
+    return (f"{len(unsigned)} line(s) need approval before this quote can be "
+            f"sent: {', '.join(named[:5])}{f' and {more} more' if more > 0 else ''}.")
 
 
-def _covers(request: models.ApprovalRequest, snapshot: models.QuoteDecision) -> bool:
-    """Does an approval actually cover the price now on the line?
+def not_covered(request: models.ApprovalRequest, need: "ApprovalNeed",
+                policy: models.OrgPolicy) -> Optional[str]:
+    """What has moved since this approval was given, or None if it still stands.
 
-    An approval is for a number, not for a line. Approving ₹430 and then sending
-    ₹300 under the same approval is the most obvious way to defeat this control,
-    so a price at or above what was approved is covered and anything below is
-    not.
+    An approval is for a price on a quantity of an item at a cost, not for a
+    line. Each of the four can be changed after the signature, and any of them
+    changes what was signed:
+
+    * a **lower price** is the obvious one, and a higher one is only better;
+    * a different **item** under the same line is a different sale;
+    * a different **quantity** is too — a price agreed for five hundred was
+      agreed because it was five hundred;
+    * a higher **cost** means the margin somebody accepted is no longer there,
+      and one that is now unknown means nobody can say whether it is.
+
+    A cost the **desk** typed is compared with what the desk had typed when it
+    asked, and any difference counts. It is not enough to ask whether the cost
+    the line is judged on rose: that is the higher of the desk's figure and the
+    one on record (``approval_rule.judged_cost``), so typing upwards until the
+    approval lapsed found the recorded cost exactly, on every line somebody had
+    asked about. Changed at all is a question whose answer the desk already has.
+
+    Below cost it also has to have been *asked* of the right person: a request a
+    manager could answer does not become the owner's signature because the cost
+    rose past the price afterwards.
+
+    The words go to the desk, so they say only what the desk can already see.
+    "The cost rose" is not one of those things; "the terms have changed" is.
     """
-    approved_price = (request.subject or {}).get("quoted_unit_price")
-    if approved_price is None or snapshot.quoted_unit_price is None:
-        return False
+    subject = request.subject or {}
+    price, signed_price = _money(need.price), _money(subject.get("quoted_unit_price"))
+    if price is None or signed_price is None or price < signed_price:
+        return "price changed since approval"
+    if not _same_item(subject, need):
+        return "item changed since approval"
+    if _money(subject.get("qty")) != _money(need.qty):
+        return "quantity changed since approval"
+    desk = _money(need.desk_cost)
+    if desk is not None and desk != _money(subject.get("desk_cost")):
+        return "terms changed since approval"
+    cost, signed_cost = _money(need.unit_cost), _money(subject.get("unit_cost"))
+    if (cost is None) != (signed_cost is None) or (cost is not None and cost > signed_cost):
+        return "terms changed since approval"
+    if (authority_for(below_cost=need.below_cost, policy=policy) is ApprovalAuthority.OWNER
+            and ApprovalAuthority(request.required_authority) is not ApprovalAuthority.OWNER):
+        return "terms changed since approval"
+    return None
+
+
+def _same_item(subject: Mapping[str, Any], need: "ApprovalNeed") -> bool:
+    """The item, by the platform's id where both sides have one, else the code.
+
+    Either is enough. A code typed on the line can start resolving to a product
+    when the next sync brings it in, and that is the same item it always was.
+    """
+    if need.product_id and subject.get("product_id") == need.product_id:
+        return True
+    ref = (subject.get("product_ref") or "").strip().casefold()
+    return bool(ref) and ref == need.product_ref.strip().casefold()
+
+
+def _money(value: Any) -> Optional[Decimal]:
+    """A stored figure at the precision the tables keep, or None.
+
+    ``subject`` is JSON, so its numbers went through a float on the way in; at
+    four places the float and the ``Numeric(18, 4)`` it came from are equal
+    again, and without that a price could fail to cover itself.
+    """
+    if value is None:
+        return None
     try:
-        return Decimal(str(snapshot.quoted_unit_price)) >= Decimal(str(approved_price))
-    except (TypeError, ValueError):
-        return False
-
-
-def _latest_snapshot_per_line(session: Session, org: str,
-                              quote_id: str) -> dict[str, models.QuoteDecision]:
-    rows = session.scalars(select(models.QuoteDecision).where(
-        models.QuoteDecision.organization_id == org,
-        models.QuoteDecision.quote_id == quote_id,
-    ).order_by(models.QuoteDecision.created_at)).all()
-    out: dict[str, models.QuoteDecision] = {}
-    for r in rows:
-        out[r.quote_line_id] = r     # later rows overwrite earlier ones
-    return out
+        return Decimal(str(value)).quantize(Decimal("0.0001"))
+    except (ArithmeticError, TypeError, ValueError):
+        return None
 
 
 # ── reading ─────────────────────────────────────────────────────────────────

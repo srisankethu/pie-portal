@@ -138,6 +138,16 @@ describe("what a box will accept", () => {
       .toHaveProperty("quantity_band_edges");
   });
 
+  it("lets an undecided rate stay undecided", () => {
+    const only = [field("effective_tax_rate", "optional_ratio")];
+    expect(policyProblems(only, { effective_tax_rate: "" })).toEqual({});
+    expect(policyProblems(only, { effective_tax_rate: "25.17" })).toEqual({});
+    for (const bad of ["0", "100", "-1", "ten"]) {
+      expect(policyProblems(only, { effective_tax_rate: bad }))
+        .toHaveProperty("effective_tax_rate");
+    }
+  });
+
   it("takes a flag only as the two strings its switch emits", () => {
     const only = [field("require_approval_for_quotes", "flag")];
     expect(policyProblems(only, { require_approval_for_quotes: "true" })).toEqual({});

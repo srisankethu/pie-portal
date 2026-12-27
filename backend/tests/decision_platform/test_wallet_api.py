@@ -9,7 +9,7 @@ this whole view is readable by a salesperson because nothing in it is cost.
 """
 from __future__ import annotations
 
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 
 import pytest
@@ -176,6 +176,20 @@ def test_a_loss_recorded_before_the_reason_existed_stays_unknown(client):
     # unknown-kind loss did not silently make one possible either.
     assert data["basis"] == "UNKNOWN"
     assert "do not say" in data["refusal"]
+
+
+def test_a_quote_re_priced_before_it_was_lost_is_lost_once(client):
+    """Every price it was ever snapshotted at used to be added up."""
+    with client.Maker() as s:
+        s.add(models.QuoteDecision(
+            organization_id=ORG, quote_id="q-twice", quote_line_id="q-twice-L1",
+            customer_id="c1", product_id="p1", quantity=Decimal("10"),
+            line_revenue=Decimal("50000"), as_of=AS_OF,
+            created_at=datetime(2026, 6, 1, tzinfo=timezone.utc)))
+        _quote(s, "q-twice", "40000", "LOST", "PRICE")
+        s.commit()
+        asks = insight._lost_asks(s, ORG, "c1")
+    assert [(a.quote_id, a.value) for a in asks] == [("q-twice", Decimal("40000"))]
 
 
 def test_a_lost_quote_with_no_priced_snapshot_is_skipped_not_counted_at_zero(client):

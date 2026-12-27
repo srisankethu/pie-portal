@@ -130,12 +130,13 @@ def test_recommended_price_uses_the_configured_increment():
 
     th = CommercialThresholds(target_margin_default=0.20,
                               price_rounding_increment=5.0)
-    # cost 96 at a 20% target -> 120 exactly; no half-way case in either tick,
-    # so this pins the increment rather than the tie-break rule.
-    assert pricing.recommend_price(96.0, None, th) == 120.0
+    # cost 112 at a 20% target -> 140 exactly; no half-way case in either tick,
+    # so this pins the increment rather than the tie-break rule, and neither
+    # answer is under the margin floor, which rounding may not cross.
+    assert pricing.recommend_price(112.0, None, th) == 140.0
 
     coarse = replace(th, price_rounding_increment=50.0)
-    assert pricing.recommend_price(96.0, None, coarse) == 100.0
+    assert pricing.recommend_price(112.0, None, coarse) == 150.0
 
 
 def test_half_way_prices_keep_the_rounding_they_always_had():
@@ -144,10 +145,11 @@ def test_half_way_prices_keep_the_rounding_they_always_had():
     increment does not quietly change the tie-break as well."""
     from app import pricing
 
-    th = CommercialThresholds(target_margin_default=0.20,
+    th = CommercialThresholds(target_margin_default=0.50,
                               price_rounding_increment=50.0)
-    # 125 / 50 = 2.5 -> to even -> 2 -> 100.
-    assert pricing.recommend_price(100.0, None, th) == 100.0
+    # 125 / 50 = 2.5 -> to even -> 2 -> 100. At a 50% target, so that 100 still
+    # clears the margin floor: where it would not, the price is not rounded.
+    assert pricing.recommend_price(62.5, None, th) == 100.0
 
 
 def test_zero_increment_disables_rounding():

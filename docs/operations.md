@@ -22,7 +22,7 @@ always wins over it**. All values have defaults that work for local development.
 | Variable | Default | Purpose |
 |---|---|---|
 | `APP_ENV` | `development` | `production` enables the hard guards below. |
-| `AUTH_SECRET` | `dev-secret-change-me` | Signs bearer tokens. **The app refuses to boot in production while this is the default** — the value is public, so a stale default would let anyone forge a token for any user and role. |
+| `AUTH_SECRET` | `dev-secret-change-me` | Signs bearer tokens. **The app refuses to boot in production while this is empty, a value printed in this repository (the default, or `.env.example`'s) or under 32 characters** — anyone who knew it could forge a token for any user and role. See [the note on upgrading](#auth_secret-is-refused-after-an-upgrade). |
 | `LOG_LEVEL` | `INFO` | Root log level (`DEBUG`/`INFO`/`WARNING`/`ERROR`). One place configures logging for the API, the sync CLI and bootstrap alike — `app/observability/logs.py`. |
 | `LOG_FILE` | *(empty)* | Also write the log to this file, rotating. Empty means stdout only, which is right where the platform captures stdout and wrong where nothing does. |
 | `LOG_FILE_MAX_BYTES` | `10485760` | Rotate at this size. |
@@ -54,6 +54,8 @@ always wins over it**. All values have defaults that work for local development.
 | `DEFAULT_ORG_ID` | `org_pie` | The organization seeded automatically at bootstrap. Every other one is provisioned explicitly — see `app/provision_org.py` and [zoho-setup.md](zoho-setup.md#multiple-organizations). Each organization is a fully separate tenant: its own users, its own Zoho connection, its own decisions. |
 | `DEFAULT_ORG_NAME` | `PIE` | Display name for the default organization. |
 | `DEFAULT_CURRENCY` | `INR` | Reporting currency. |
+| `SALES_TAX_RATE` | — | Sales tax, as a ratio, for a quote line the books hold no rate for, in every company that has not set its own in Settings. Leave it unset where companies of several countries share the installation: Indian ones then get 18% GST and the rest no assumed tax. |
+| `SALES_TAX_LABEL` | `GST` | What that tax is called on a quote. |
 
 ### Plans and sign-up
 
@@ -110,6 +112,7 @@ deployment needs no migration step.
 | Variable | Default | Purpose |
 |---|---|---|
 | `ZOHO_SOURCE` | `fixture` | `fixture` (deterministic offline data) or `api` (live Zoho), for every organization alike. |
+| `ZOHO_QUOTE_SERVICE` | `mock` | Whether the Quote Builder reads prices and stock from the connected books and creates quotes in them. `live` does both. Anything else is the offline stand-in in development, and **nothing at all in production**: lines read BOOKS OFFLINE, prices are typed, and a quote is marked as sent rather than sent. |
 | `ZOHO_HISTORY_DAYS` | `730` | Rolling fallback window, used when no start date is chosen. Shared across every organization. |
 | `ZOHO_SYNC_FROM` | — | Default start date (ISO) offered for a pull. The operator picks the actual date per run on **Data & connection**; an unparseable value falls back to the rolling window. |
 | `ZOHO_PAGE_SIZE` / `ZOHO_MAX_PAGES` | `200` / `50` | Pagination bounds. |
@@ -130,7 +133,7 @@ deployment needs no migration step.
 | `PIE_CATALOG` | `backend/data/products.jsonl` | Where decoded catalogues live: each company's is `catalogues/<connection_id>/products.jsonl` beside it. Nothing resolves against this path itself. |
 | `PIE_CORPUS` | inside the submodule | The item-master export a *first* company inherits as its seed. Not a runtime fallback — once a company has uploaded its own, this is never read for it. |
 | `PIE_PACK` | `packs/org/zcnc` | The rule set the shipped seed corpus is decoded through — the one written against that file — and the default for `master_health --pack`. Nothing uploaded is decoded through it: every price list carries its own decoding config. |
-| `AUTO_BUILD_CATALOG` | `1` | At start-up, build any company whose corpus is on record but whose decoded file is not (a redeploy loses the file, never the corpus). `0` leaves them NOT BUILT until somebody builds from the screen. |
+| `AUTO_BUILD_CATALOG` | `1` | At start-up, build any company whose corpus is on record but whose decoded file is not (a redeploy loses the file, never the corpus). `0` leaves them NOT BUILT after every redeploy, until somebody builds each one from the screen. |
 | `PIE_WARM` | `1` | Warm the engine at startup. `0` starts much faster. |
 | `PIE_TOP_N` | `6` | Max ranked alternatives per quote line. |
 
@@ -296,11 +299,13 @@ does exist it drains the same queue through the same `decide_request` — the
 payment confirmation takes the operator's place, and nothing above this line
 changes.
 
-**Watch the queue.** Nothing emails anybody yet: a request sits in the table
-until someone runs the command. An owner whose trial expires while their request
-is unread has been told the platform is listening and found that it is not, which
-is worse than the notice that used to say plainly that plans were set by the
-operator.
+**Watch the queue.** `python -m app.contact alert` announces a request once, to
+`ALERT_WEBHOOK`, by mail, or both — whichever the deployment has set
+([hosting.md](hosting.md), "The enquiry alert"). It has to be scheduled, and with
+neither set nobody is told: a request then sits in the table until someone runs
+the command above. An owner whose trial expires while their request is unread has
+been told the platform is listening and found that it is not, which is worse than
+the notice that used to say plainly that plans were set by the operator.
 
 ---
 
@@ -308,8 +313,8 @@ operator.
 
 ### What `APP_ENV=production` changes
 
-1. **Boot guard** — the app refuses to start while `AUTH_SECRET` is the
-   development default.
+1. **Boot guard** — the app refuses to start while `AUTH_SECRET` is empty,
+   published in this repository or under 32 characters.
 2. **No auto-migration** — schema changes become a deliberate, reviewed deploy
    step. `AUTO_BOOTSTRAP` is ignored.
 3. **No demo data** — `DEMO_SEED_ON_START` is ignored, and
@@ -461,11 +466,11 @@ without editing the timer's environment and putting it back.
 ### Incremental nightly, full weekly
 
 **A full pull is not the nightly one.** Incremental stops listing at the
-high-water mark, so a nightly run over two years of history costs a handful of
-calls instead of thousands. A full pull re-reads everything in the window —
-minutes to hours against a real book — and Zoho's rate limit is a shared daily
-budget, so running one every night spends the allowance the day's real work
-needs.
+high-water mark — where the last run to finish `OK` had read up to — so a
+nightly run over two years of history costs a handful of calls instead of
+thousands. A full pull re-reads everything in the window — minutes to hours
+against a real book — and Zoho's rate limit is a shared daily budget, so running
+one every night spends the allowance the day's real work needs.
 
 What it is for is *repair*: a document that changed in a way its
 `last_modified_time` did not record, or history skipped by a bug since fixed
@@ -892,6 +897,26 @@ those two say what happened to the data.
 > application logging at all: no INFO, and no traceback from a failing sync.
 > Fixed by leaving logging alone when the app has already configured it. If you
 > add anything that reconfigures logging at runtime, this is the trap.
+
+### `AUTH_SECRET` is refused after an upgrade
+
+An installation that was already running can stop starting when it is upgraded,
+with `RuntimeError: AUTH_SECRET is a value published in this repository` (or *is
+N characters long*, or *is empty*) in the log. It has been signing sign-ins with
+that value all along. Earlier versions refused only one of the two published
+values and accepted anything else.
+
+Set a new one and start again:
+
+```bash
+python3 -c 'import secrets; print(secrets.token_urlsafe(32))'
+```
+
+Everybody is signed out once and signs in again with the password they have.
+Nothing stored is encrypted with it, so nothing is lost. Do not change
+`CREDENTIAL_ENCRYPTION_KEY` at the same time: that one does encrypt what is
+stored. To avoid the stop, check the value before upgrading; it needs 32
+characters or more.
 
 ### "Could not unwrap this organization's data key"
 

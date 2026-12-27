@@ -192,6 +192,23 @@ describe("the sign-up card", () => {
     })));
   });
 
+  it("asks for the time zone, with this machine's already chosen", async () => {
+    const onSubmit = vi.fn().mockResolvedValue(undefined);
+    render(<SignUpCard onSubmit={onSubmit} onSignIn={vi.fn()} offer={OFFER} />);
+
+    type(/company name/i, "Ohio Fastener Co.");
+    type(/your name/i, "D. Reyes");
+    type(/work email/i, "dana@ohiofastener.example");
+    type(/^password$/i, "a-long-enough-password");
+    expect(screen.getByLabelText(/time zone/i)).toHaveValue("America/New_York");
+    fireEvent.change(screen.getByLabelText(/time zone/i), { target: { value: "America/Chicago" } });
+    fireEvent.click(screen.getByRole("button", { name: "Create account" }));
+
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledWith(expect.objectContaining({
+      timezone: "America/Chicago",
+    })));
+  });
+
   it("says the currency is permanent, because it is", () => {
     // The one answer on this form nothing in the product can undo. A field
     // that does not say so is a trap for the person filling it in.

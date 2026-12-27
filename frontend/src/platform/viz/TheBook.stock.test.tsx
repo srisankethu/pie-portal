@@ -108,6 +108,22 @@ it("does not congratulate anyone on a group that could not have held a row", asy
   expect(screen.queryByText(/That is the good answer/)).toBeNull();
 });
 
+it("shows a salesperson the shelf without what it costs to keep", async () => {
+  // The server leaves the figure out. "unknown" in its place would say nobody
+  // has costed the shelf, and the line above the grid would name a ranking the
+  // rows are not in.
+  const line = { product_id: "p1", label: "CNMG 120408", on_hand: 40, idle_days: 200,
+                 health: "SLOW", action_label: "Push it", buyers: [] };
+  const { unmount } = draw(envelope({ items: [line] }));
+  expect(await screen.findByText(/longest without a sale first/)).toBeTruthy();
+  expect(screen.queryByText(/costs to keep|cash drain|unknown/i)).toBeNull();
+  unmount();
+
+  draw(envelope({ items: [{ ...line, monthly_holding_cost: 600 }] }));
+  expect(await screen.findByText(/ranked by what each costs to keep/)).toBeTruthy();
+  expect((await screen.findAllByText(/₹600/)).length).toBeGreaterThan(0);
+});
+
 it("still says an empty group is good news when it genuinely is", async () => {
   // The edge that matters most: a book that has set its reorder points and has
   // nothing below them deserves the reassurance, and a screen that cried wolf

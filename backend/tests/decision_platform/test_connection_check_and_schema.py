@@ -477,8 +477,8 @@ def _set_org_country(client, value):
 
 def test_a_check_fills_an_unset_country_from_zohos_profile(client, monkeypatch):
     """The statutory screens gate on ``Organization.country`` and this fill is
-    the product's one writer for it — without it, the gate's refusal names a
-    fix nobody can perform anywhere in the product."""
+    how most organizations come by one: nobody is asked for it at sign-up, and
+    the owner who can set it in Settings has no reason to go looking."""
     _set_org_country(client, None)  # a real tenant that predates the column
     cid = _add(client).json()["connection_id"]
     _reached_with_country(monkeypatch, "India")

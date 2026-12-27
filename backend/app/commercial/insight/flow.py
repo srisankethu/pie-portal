@@ -29,7 +29,7 @@ from dataclasses import dataclass, field
 from typing import Iterable, Optional
 
 from ...signals import aggregates as agg
-from .periods import Comparison, Period, revenue_in
+from .periods import Comparison, revenue_in
 from .series import TradeRow
 
 NEW = "NEW"
@@ -110,16 +110,21 @@ class Flow:
         }
 
 
-def _traded_before(rows: list[TradeRow], before: Period) -> bool:
-    return any(r.date < before.start for r in rows)
-
-
-def classify(previous: float, current: float, traded_earlier: bool) -> str:
+def classify(previous: float, current: float, traded_earlier: bool,
+             traded_between: bool = False) -> str:
     """Which of the five (plus STABLE) this customer's movement is.
 
     Order matters: the absent-from-one-period cases are decided first, because
     a customer who spent nothing cannot meaningfully be called "shrunk by 100%".
+
+    ``traded_between`` is an order in the days a part-month comparison leaves to
+    neither period (``Comparison.between``). It rules out the words that claim an
+    absence: somebody who bought three weeks ago has not been lost, and somebody
+    who bought three weeks before this order has not come back. They spent less,
+    or more, in these days than in the same days before.
     """
+    if traded_between and (previous > 0) != (current > 0):
+        return GROWN if current > 0 else SHRUNK
     if previous <= 0 and current > 0:
         return RECOVERED if traded_earlier else NEW
     if previous > 0 and current <= 0:
@@ -130,6 +135,15 @@ def classify(previous: float, current: float, traded_earlier: bool) -> str:
     if abs(change) < STABLE_BAND:
         return STABLE
     return GROWN if change > 0 else SHRUNK
+
+
+def kind_of(rows: list[TradeRow], previous: float, current: float,
+            comparison: Comparison) -> str:
+    """``classify``, with what the customer did outside the two periods read
+    from their own rows."""
+    return classify(previous, current,
+                    any(r.date < comparison.previous.start for r in rows),
+                    any(comparison.between(r.date) for r in rows))
 
 
 def compute(sales: Iterable[TradeRow], names: dict[str, str],
@@ -149,7 +163,7 @@ def compute(sales: Iterable[TradeRow], names: dict[str, str],
         cur = revenue_in(customer_rows, comparison.current)
         if prev <= 0 and cur <= 0:
             continue                        # outside both windows entirely
-        kind = classify(prev, cur, _traded_before(customer_rows, comparison.previous))
+        kind = kind_of(customer_rows, prev, cur, comparison)
         move = CustomerMove(customer_id=customer_id,
                             label=names.get(customer_id, customer_id),
                             kind=kind, previous=prev, current=cur)

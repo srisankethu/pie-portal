@@ -649,8 +649,9 @@ SQLite, then again on a disposable **PostgreSQL** (the dialect production runs;
 provisioned by `scripts/pg_sandbox.sh`, skipped with a visible note where no
 server binaries exist) · on that same server, the **row-level security** suite
 against a role that is neither superuser nor owner (the only place the policies
-are not inert) and the two **queue** suites (the only place a concurrent claim
-is a real race rather than one shared connection) · and, still on that server,
+are not inert) and the two **queue** suites with the **concurrent quote edit**
+one (the only place a concurrent claim or save is a real race rather than one
+shared connection) · and, still on that server,
 the **restore drill**
 (`scripts/restore_drill.py`): the backup procedure in `docs/hosting.md`
 performed rather than described — seed, `pg_dump`, restore into an empty

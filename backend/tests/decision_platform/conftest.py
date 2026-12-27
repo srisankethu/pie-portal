@@ -9,6 +9,7 @@ These tests do NOT load pie-parser.
 from __future__ import annotations
 
 import sys
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -18,6 +19,7 @@ BACKEND = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(BACKEND))
 
 import dbsupport  # noqa: E402
+from app import clock  # noqa: E402
 from app.db import Base  # noqa: E402
 from app.domain import models  # noqa: E402,F401  (populate metadata)
 
@@ -42,6 +44,21 @@ def session(engine) -> Session:
     finally:
         s.rollback()
         s.close()
+
+
+@pytest.fixture()
+def one_business_day(request, monkeypatch):
+    """Hold the business's day at the module's own ``TODAY`` for the test.
+
+    A module reads ``TODAY`` when it is imported, and a pull dates its stock
+    observation when the test runs. A run that crossed midnight in India between
+    the two folded up to the first and dated the second a day later, so the
+    observation was in the future and the stock was gone. Only the day is held:
+    the time still moves, and ``clock.now`` is untouched.
+    """
+    today, moving = request.module.TODAY, clock.local_now
+    monkeypatch.setattr(clock, "local_now", lambda tz=None: datetime.combine(
+        today, moving(tz).timetz()))
 
 
 @pytest.fixture()

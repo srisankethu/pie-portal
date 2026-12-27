@@ -17,7 +17,7 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from decimal import Decimal
-from typing import Any, Iterable, Optional
+from typing import Any, Iterable, Mapping, Optional
 
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
@@ -42,7 +42,9 @@ from ..domain.enums import (
 # yes in one file and nothing in the other.
 from ..ingestion.normalize import ZOHO, reached_the_customer
 from ..signals.base import UNRECORDED_SOURCE, CostRow, SaleRow
+from .approval_rule import judged_cost, verdict_for
 from .benchmark import ItemBenchmark, compute_benchmark
+from .compute import window_end
 from .config import CommercialThresholds
 from .policy import load_for_org
 from .economics import LineEconomics, line_economics
@@ -61,7 +63,7 @@ log = logging.getLogger("pie_portal.commercial.quote")
 
 # Bumped when the deterministic assessment changes shape, so a persisted
 # snapshot always says which engine produced it.
-ENGINE_VERSION = "qi-1"
+ENGINE_VERSION = "qi-2"
 
 _ZERO = Decimal("0")
 
@@ -82,9 +84,18 @@ class QuoteLineInput:
     #: no bill-derived cost record exists; see ``assess_line``.
     item_master_cost: Optional[Decimal] = None
     #: The cost a person put on this line by hand, read from the server's own
-    #: quote for exactly the reason ``item_master_cost`` is. It outranks both
-    #: the bill history and the item master — see ``assess_line``.
+    #: quote for exactly the reason ``item_master_cost`` is.
     custom_cost: Optional[Decimal] = None
+    #: Whether the desk recorded ``custom_cost`` rather than a manager or owner,
+    #: which decides whether it may stand *below* a cost already on record. See
+    #: ``approval_rule.judged_cost``.
+    custom_cost_from_desk: bool = False
+
+    @property
+    def desk_cost(self) -> Optional[Decimal]:
+        """The cost the desk typed, or ``None`` where it typed none."""
+        typed = self.custom_cost if self.custom_cost_from_desk else None
+        return typed if typed is not None and typed > _ZERO else None
 
 
 @dataclass
@@ -191,11 +202,15 @@ def assess_quote(
     sales (1), peer sales for the quoted items (1), costs for those items (1).
     """
     th = th or load_for_org(session, org)
+    review_needs_approval = review_floor_needs_approval(session, org)
     customer = resolve_customer(session, org, customer_ref)
     resolved = _resolve_products(session, org, {ln.product_ref for ln in lines})
 
     product_ids = {p.product_id for p in resolved.values() if p is not None}
     reference = as_of or date.today()
+    # Cost is the quote day's. The relationship's windows end where the item
+    # screen's do, or the two show one customer two "current" margins.
+    metrics_end = as_of or window_end(session, org, th)
 
     result = QuoteAssessment(
         customer_id=customer.customer_id if customer else None,
@@ -234,9 +249,9 @@ def assess_quote(
             history = by_pair.get((customer.customer_id, pid), [])
             if pid not in metric_cache:
                 metric_cache[pid] = compute_relationship(
-                    customer.customer_id, pid, history, reference, th)
+                    customer.customer_id, pid, history, metrics_end, th)
                 benchmark_cache[pid] = compute_benchmark(
-                    pid, customer.customer_id, by_product.get(pid, {}), reference, th)
+                    pid, customer.customer_id, by_product.get(pid, {}), metrics_end, th)
             metrics = metric_cache[pid]
             benchmark = benchmark_cache[pid]
 
@@ -254,8 +269,92 @@ def assess_quote(
             as_of=reference,
             th=th,
             item_master_cost=ln.item_master_cost,
-            custom_cost=ln.custom_cost))
+            custom_cost=ln.custom_cost,
+            custom_cost_from_desk=ln.custom_cost_from_desk,
+            review_needs_approval=review_needs_approval))
     return result
+
+
+def review_floor_needs_approval(session: Session, org: str) -> bool:
+    """Whether this organization wants a signature below its *review* floor.
+
+    The switch was served, edited and stored, and nothing read it — so an owner
+    who turned it on got a saved setting and no change in behaviour. Read here,
+    once, and handed to the rules as an argument.
+    """
+    policy = session.get(models.OrgPolicy, org)
+    return bool(policy is not None and policy.require_approval_below_review_floor)
+
+
+@dataclass(frozen=True)
+class ApprovalNeed:
+    """One quote line that may not go out until somebody signs it.
+
+    Everything an approval has to be *about* for it to count: signing one price
+    for one quantity of one item, at the cost it was judged on, is not signing
+    the next version of any of them. See ``approvals.not_covered``.
+    """
+
+    line_id: str
+    product_ref: str
+    product_id: Optional[str]
+    qty: Decimal
+    price: Optional[Decimal]
+    unit_cost: Optional[Decimal]
+    below_cost: bool
+    #: The cost the desk typed on this line, whether or not it is the one the
+    #: line was judged on. ``approvals.not_covered`` says why it needs both.
+    desk_cost: Optional[Decimal] = None
+
+
+def approval_needs(
+    session: Session, org: str, quotes: Mapping[str, list[QuoteLineInput]], *,
+    as_of: Optional[date] = None, th: Optional[CommercialThresholds] = None,
+) -> dict[str, dict[str, ApprovalNeed]]:
+    """Which lines of these quotes need a signature: quote id → line id → need.
+
+    Judged on the lines as they stand, by the rule the full assessment runs
+    (``approval_rule``), and never on what an earlier snapshot recorded: a
+    snapshot of a line since removed or re-priced is history, and reading it as
+    the present is how a deleted line went on holding a quote back.
+
+    Many quotes at once because the quote list asks this for every open draft.
+    One pass over the catalogue and one over the costs answers all of them;
+    asked a quote at a time it would be the whole item master per draft.
+    """
+    lines = [ln for rows in quotes.values() for ln in rows]
+    if not lines:
+        return {}
+    th = th or load_for_org(session, org)
+    reference = as_of or date.today()
+    review_needs_approval = review_floor_needs_approval(session, org)
+    resolved = _resolve_products(session, org, {ln.product_ref for ln in lines})
+    product_ids = {p.product_id for p in resolved.values() if p is not None}
+    costs = _costs_for_products(session, org, product_ids) if product_ids else {}
+
+    out: dict[str, dict[str, ApprovalNeed]] = {}
+    for quote_id, rows in quotes.items():
+        for ln in rows:
+            product = resolved.get(ln.product_ref.strip())
+            pid = product.product_id if product is not None else None
+            qty = ln.qty if ln.qty > _ZERO else Decimal("1")
+            cost = judged_cost(
+                product_id=pid, qty=qty, as_of=reference,
+                costs=costs.get(pid, []) if pid else [],
+                item_master_cost=ln.item_master_cost, custom_cost=ln.custom_cost,
+                custom_cost_from_desk=ln.custom_cost_from_desk)
+            verdict = verdict_for(
+                quantity=qty, quoted_unit_price=ln.proposed_price,
+                unit_cost=cost.unit_cost, as_of=reference, th=th,
+                review_needs_approval=review_needs_approval,
+                cost_desk_only=cost.desk_only)
+            if verdict.requires_approval:
+                out.setdefault(quote_id, {})[ln.line_id] = ApprovalNeed(
+                    line_id=ln.line_id, product_ref=ln.product_ref,
+                    product_id=pid, qty=qty, price=ln.proposed_price,
+                    unit_cost=cost.unit_cost, below_cost=verdict.below_cost,
+                    desk_cost=ln.desk_cost)
+    return out
 
 
 def _sales_for_products(session: Session, org: str,
@@ -354,6 +453,12 @@ def _project_exceptions(raw: list[dict], reference_dicts: list[dict],
     Read that as the standing bound on this function. It may disclose one
     boundary per distinct action the recipient can take, because that is the
     information the control exists to convey. Anything past that is a leak.
+
+    Which is also why nothing is substituted where a rule they *can* see already
+    asks for approval. On an item with no cost on record the desk types one, so
+    it knows that number: a substitute appearing at ``cost/(1 - min_margin)``
+    would hand it the margin, and the margin divides back into every cost the
+    books do hold. The line needs signing at any price and says so once.
     """
     withheld = _withheld_boundaries(reference_dicts, is_sales)
     out: list[dict] = []
@@ -373,6 +478,8 @@ def _project_exceptions(raw: list[dict], reference_dicts: list[dict],
         d.pop("boundary_refs", None)
         out.append(d)
 
+    if any(d.get("requires_approval") for d in out):
+        return out
     if approval:
         out.insert(0, _substitute(
             APPROVAL_REQUIRED, CRITICAL,
@@ -429,7 +536,8 @@ def project(intel: QuoteLineIntelligence, role: Role, *,
         # happened — the guard was right and the line below it was not.
         "worst_severity": (exceptions[0]["severity"] if exceptions else None),
         "requires_approval": any(e["requires_approval"] for e in exceptions),
-        "blocking": any(e["severity"] == CRITICAL for e in exceptions),
+        "blocking": any(e["severity"] == CRITICAL or e["requires_approval"]
+                        for e in exceptions),
         "data_quality": {
             "data_sufficiency": intel.data_sufficiency.value,
             "reasons": intel.sufficiency_reasons,
@@ -440,6 +548,13 @@ def project(intel: QuoteLineIntelligence, role: Role, *,
     }
     if not is_sales:
         out["economics"] = intel.economics.to_dict() if intel.economics else None
+        if out["economics"] is not None:
+            # Said to whoever may read cost, so the margin beside it is not a
+            # mystery to the person who watched the desk enter a lower one.
+            out["economics"]["cost_set_aside"] = (
+                float(round(intel.cost_set_aside, 2))
+                if intel.cost_set_aside is not None else None)
+            out["economics"]["cost_desk_only"] = intel.cost_desk_only
         out["position"] = _position(intel)
         # The drill-down target: the existing Customer × Item analysis screen,
         # so the quote screen never re-explains what that screen already says.
@@ -488,12 +603,17 @@ def summarize(assessment: QuoteAssessment, role: Role) -> dict:
 
     Omitted for a salesperson rather than zeroed, for the reason the MFLOOR fix
     in ``store.py`` gives: a zero still answers the question.
+
+    ``exceptions_total`` counts what this role is shown. Counted over the raw
+    list it moved when a withheld rule fired, and walking the price to where it
+    moved gave the median other customers pay.
     """
     exceptions = [e for ln in assessment.lines for e in ln.exceptions]
     out = {
         "lines_assessed": len(assessment.lines),
         "lines_unresolved": len(assessment.unresolved),
-        "exceptions_total": len(exceptions),
+        "exceptions_total": sum(len(project(ln, role)["exceptions"])
+                                for ln in assessment.lines),
         "insufficient_data": sum(
             1 for ln in assessment.lines
             if ln.data_sufficiency is EvidenceSufficiency.INSUFFICIENT),
@@ -603,17 +723,14 @@ def assess_and_record(
 
     The two steps belong together and are never useful apart: a snapshot is only
     meaningful if its numbers were derived here rather than supplied by the
-    caller, and an assessment nobody recorded is invisible to every control that
-    reads the trail — which is exactly how the approval gate came to be inert.
-    ``quote_submission_block`` judges the *latest snapshot per line*, and the
-    only thing writing snapshots was a salesperson voluntarily opening a drawer
-    and recording an override. Nobody doing that meant no snapshots, no snapshots
-    meant nothing to judge, and a line at 0% margin against a 15% floor was
-    reported ``can_submit: true`` and sent.
+    caller, and a quote sent without one leaves nothing behind to say what it
+    was judged on.
 
     So the send path records too, and it goes through here rather than through a
-    second copy of the loop — one implementation, so the row the gate reads is
-    the same row the audit screen shows.
+    second copy of the loop. **The trail is the record and not the control**: the
+    gate used to read it back, and since the only thing writing it was somebody
+    choosing to open a drawer, a line at 0% margin was reported ``can_submit:
+    true`` and sent. ``approval_needs`` judges the quote itself now.
     """
     overrides = overrides or {}
     result = assess_quote(session, org, customer_ref=customer_ref,
@@ -673,6 +790,84 @@ def _evidence_refs(intel: QuoteLineIntelligence) -> list[dict]:
              "record_type": ref.get("record_type") or "bill",
              "basis": ref.get("basis"),
              "record_id": ref.get("record_id"), "line_id": ref.get("line_id")}]
+
+
+def latest_per_line(
+        rows: Iterable[models.QuoteDecision]) -> dict[tuple[str, str], models.QuoteDecision]:
+    """The last snapshot of each line, keyed on (quote, line). Rows oldest first.
+
+    ``quote_decisions`` is append-only, so a line re-priced three times has three
+    rows and the customer answered the third. Taking the latest is not
+    discarding the earlier ones — they stay in the audit trail, where the
+    negotiation is the point; they are simply not the price that went out, and
+    counting all three triples that line in anything that adds lines up.
+    """
+    latest: dict[tuple[str, str], models.QuoteDecision] = {}
+    for row in rows:
+        latest[(row.quote_id, row.quote_line_id)] = row
+    return latest
+
+
+def lines_as_sent(session: Session, org: str,
+                  quote_ids: Iterable[str]) -> dict[str, list[models.QuoteDecision]]:
+    """The lines the customer was last sent, per quote: what it is worth.
+
+    A send records every line on the quote and then the document. So the lines
+    of a send are the ones recorded just before its document, as many as the
+    document holds. ``latest_per_line`` cannot answer this: a line the customer
+    asked to have dropped is still the last word on *itself*, and it went on
+    being counted in the value of the quote they accepted without it. Nor is a
+    price tried after the send one they were ever asked to pay.
+
+    A quote with no document behind it, recorded before sends were kept, is
+    answered with ``latest_per_line``, which is all there is.
+    """
+    ids = {q for q in quote_ids if q}
+    if not ids:
+        return {}
+    trail: dict[str, list[models.QuoteDecision]] = defaultdict(list)
+    for row in session.scalars(
+            select(models.QuoteDecision)
+            .where(models.QuoteDecision.organization_id == org,
+                   models.QuoteDecision.quote_id.in_(ids))
+            .order_by(models.QuoteDecision.created_at,
+                      models.QuoteDecision.quote_decision_id)):
+        trail[row.quote_id].append(row)
+    documents: dict[str, list[models.QuoteDocument]] = defaultdict(list)
+    for doc in session.scalars(
+            select(models.QuoteDocument)
+            .where(models.QuoteDocument.organization_id == org,
+                   models.QuoteDocument.quote_id.in_(ids))
+            .order_by(models.QuoteDocument.written_at.desc(),
+                      models.QuoteDocument.quote_document_id.desc())):
+        documents[doc.quote_id].append(doc)
+    return {quote_id: (_recorded_with(rows, documents.get(quote_id, []))
+                       or list(latest_per_line(rows).values()))
+            for quote_id, rows in trail.items()}
+
+
+def _recorded_with(rows: list[models.QuoteDecision],
+                   documents: list[models.QuoteDocument]) -> list[models.QuoteDecision]:
+    """Of ``rows`` (oldest first), those of the send that wrote the newest
+    confirmed document."""
+    newest = next((d for d in documents
+                   if d.write_state == QuoteDocumentWriteState.WRITTEN.value), None)
+    if newest is None:
+        return []
+    sent_at = clock.aware(newest.written_at)
+    if newest.already_existed:
+        # The source already held it: an earlier press landed it and lost the
+        # reply, so what it holds is what that press sent.
+        sent_at = min(clock.aware(d.written_at) for d in documents
+                      if d.reference == newest.reference)
+    lines: dict[str, models.QuoteDecision] = {}
+    for row in reversed(rows):
+        if clock.aware(row.created_at) > sent_at:
+            continue
+        if row.quote_line_id in lines or len(lines) == newest.line_count:
+            break
+        lines[row.quote_line_id] = row
+    return list(reversed(lines.values()))
 
 
 def snapshots_for_quote(session: Session, org: str, quote_id: str) -> list[models.QuoteDecision]:
@@ -1391,6 +1586,13 @@ def records_for_rows(session: Session, org: str,
     for r in erp_only:
         out[r.quote_outcome_id] = decide(r, erp_by_row.get(r.quote_outcome_id))
     return out
+
+
+def is_won(session: Session, org: str, quote_id: str) -> bool:
+    """Whether the outcome of record is that the customer took this quote."""
+    row = get_outcome(session, org, quote_id)
+    return row is not None and (
+        outcomes_of_record(session, org, [row])[quote_id].status is QuoteOutcomeStatus.WON)
 
 
 def erp_outcomes_of_record(session: Session, org: str,

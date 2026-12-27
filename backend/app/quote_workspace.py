@@ -29,22 +29,27 @@ column and the readiness is a predicate over rows, which is all §1 asks.
 """
 from __future__ import annotations
 
+import json
 import logging
 import uuid
-from dataclasses import dataclass
 from datetime import timedelta
 from decimal import Decimal
 from types import SimpleNamespace
-from typing import Any, Optional
+from typing import Any, Iterable, Optional
 
-from sqlalchemy import func, select
+from sqlalchemy import func, inspect, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from . import approvals, clock, memberships, quote_fields
+from . import approvals, clock, enquiry, memberships, quote_fields, quote_merge
 from .commercial import quote_service
+from .commercial.config import CommercialThresholds
+from .commercial.policy import load_for_org
+from .company import sales_tax_for
+from .config import settings
 from .domain import models
-from .domain.enums import ApprovalKind, ApprovalStatus, QuoteDocumentWriteState, Role
+from .domain.enums import (QuoteDocumentWriteState,
+                           QuoteOutcomeStatus, Role)
 from .domain.origin import Companies
 from .ingestion import connections as conn
 from .store import Line, Quote, store
@@ -149,9 +154,9 @@ def _mint(session: Session, org: str, *, user_id: Optional[str],
             # prevent.
             done = _promoted(session, org, form_draft_id) if form_draft_id else None
             if done is not None:
-                return _to_quote(done)
+                return _to_quote(done, load_for_org(session, org))
             continue
-        return _to_quote(row)
+        return _to_quote(row, load_for_org(session, org))
     raise RuntimeError(
         f"could not mint a quote number for {org} after {_MINT_ATTEMPTS} attempts")
 
@@ -185,18 +190,71 @@ def load(session: Session, org: str, quote_id: str,
     tenant check alone, which is the rule a saved quote has always had.
     """
     row = _row(session, org, quote_id)
-    if row is not None:
-        return _to_quote(row)
-    form = _form_row(session, org, quote_id, user_id)
-    return None if form is None else _to_unsaved(form)
+    form = None if row is not None else _form_row(session, org, quote_id, user_id)
+    if row is None and form is None:
+        return None
+    th = load_for_org(session, org)
+    quote = _to_quote(row, th) if row is not None else _to_unsaved(form, th)
+    quote.base = snapshot(quote)
+    return quote
+
+
+def snapshot(quote: Quote) -> dict[str, Any]:
+    """Everything a request can change on a quote, as a value of its own.
+
+    Through JSON because that is what the row does to it: a tuple comes back a
+    list, and a copy that kept the tuple would read as a change nobody made.
+    """
+    return json.loads(json.dumps({
+        "customerId": quote.customerId or None, "customer": quote.customer,
+        "ownerId": quote.ownerId, "fields": quote.fields,
+        "lines": quote.lines_state()}))
+
+
+def _for_update(session: Session, model: Any, key: str) -> None:
+    """Hold this row until the request ends, and read it as it stands now.
+
+    The session has usually read it already and would go on answering with that
+    copy, so the read is a fresh one. SQLite has no row lock and ignores the
+    clause; an update that changes nothing takes its write lock instead, which
+    is the same promise — nobody writes between the read and the save.
+    """
+    if session.get_bind().dialect.name == "sqlite":
+        session.execute(
+            update(model).where(inspect(model).primary_key[0] == key)
+            .values(updated_at=model.updated_at)
+            .execution_options(synchronize_session=False))
+    session.get(model, key, populate_existing=True, with_for_update=True)
+
+
+def _reconcile(quote: Quote, current: Quote) -> None:
+    """Bring in whatever was saved to this quote since the request read it.
+
+    ``current`` is the row as it is now, held. The locks are taken here and not
+    when the quote is loaded, because between the two a request may spend
+    seconds with somebody's live books, and a price typed meanwhile should not
+    have to wait for that. See ``quote_merge`` for what the two are allowed to
+    disagree about.
+    """
+    if quote.base is None:
+        return                       # built here rather than read from a row
+    mine = snapshot(quote)
+    merged = quote_merge.merge(quote.base, mine, snapshot(current))
+    if merged != mine:
+        quote.customerId, quote.customer = merged["customerId"], merged["customer"]
+        quote.ownerId, quote.fields = merged["ownerId"], merged["fields"]
+        quote.lines = [Line.from_state(state) for state in merged["lines"]]
+    quote.base = merged
 
 
 def save(session: Session, quote: Quote, user_id: Optional[str]) -> None:
-    """Write the working object back over its row.
+    """Write the working object back to its row, beside whatever else was saved.
 
     Every mutation endpoint ends here. The lines go back whole — cost and
-    all, see ``Line.to_state`` — and the quote-level fields that can change
-    after creation (the customer, and nothing else today) go with them.
+    all, see ``Line.to_state`` — with the quote-level facts that can change
+    after creation, and first with any change somebody else saved while this
+    request was working (``_reconcile``). Raises ``quote_merge.EditConflict``
+    where both changed the same thing.
 
     An unsaved form is written back to its own table, which is the one thing
     that makes editing one safe: the work survives a reload and a colleague's
@@ -205,6 +263,7 @@ def save(session: Session, quote: Quote, user_id: Optional[str]) -> None:
     if not quote.saved:
         _save_form(session, quote, user_id)
         return
+    _for_update(session, models.QuoteDraft, quote.id)
     row = _row(session, quote.organizationId, quote.id)
     if row is None:
         # The draft was deleted underneath this request. Nothing to write to,
@@ -212,6 +271,12 @@ def save(session: Session, quote: Quote, user_id: Optional[str]) -> None:
         # kind of helpful.
         log.warning("quote %s vanished before it could be saved", quote.id)
         return
+    _reconcile(quote, _to_quote(row, quote.thresholds))
+    _write(session, row, quote, user_id)
+
+
+def _write(session: Session, row: models.QuoteDraft, quote: Quote,
+           user_id: Optional[str]) -> None:
     now = clock.now()
     row.customer_id = quote.customerId or None
     row.customer_name = quote.customer
@@ -220,20 +285,34 @@ def save(session: Session, quote: Quote, user_id: Optional[str]) -> None:
     row.salesperson_id = quote.ownerId
     row.updated_by_user_id = user_id
     row.updated_at = now
-    quote.savedAt = clock.iso(now)
+    quote.savedAt = quote.changedAt = clock.iso(now)
     session.flush()
 
 
 def _save_form(session: Session, quote: Quote, user_id: Optional[str]) -> None:
+    _for_update(session, models.QuoteFormDraft, quote.id)
     row = _form_row(session, quote.organizationId, quote.id, user_id)
     if row is None:
-        log.warning("form %s vanished before it could be written", quote.id)
+        # Saved as a quote while this was working — somebody typed a price and
+        # pressed Save quote. The price belongs on the quote it became.
+        done = _promoted(session, quote.organizationId, quote.id)
+        if done is None:
+            log.warning("form %s vanished before it could be written", quote.id)
+            return
+        _for_update(session, models.QuoteDraft, done.quote_id)
+        became = _to_quote(done, quote.thresholds)
+        _reconcile(quote, became)
+        quote.id, quote.number, quote.reference = became.id, became.number, became.reference
+        quote.saved = True
+        _write(session, done, quote, user_id)
         return
+    _reconcile(quote, _to_unsaved(row, quote.thresholds))
     row.customer_id = quote.customerId or None
     row.customer_name = quote.customer
     row.lines = quote.lines_state()
     row.fields = dict(quote.fields)
     row.updated_at = clock.now()
+    quote.changedAt = clock.iso(row.updated_at)
     # `savedAt` stays None. It means "when the server last wrote this quote's
     # row", and the chip that reads it says "Saved 10:42" — which is exactly
     # what an unsaved form must not claim.
@@ -258,62 +337,86 @@ def delete(session: Session, org: str, quote_id: str,
     return True
 
 
-@dataclass(frozen=True)
-class LineCostBasis:
-    """The two costs a quote line can hold, kept apart.
-
-    ``system`` is what the books returned for the item; ``custom`` is what a
-    person sourced for this deal. They are separate fields rather than one
-    resolved number because the assessment has to *say* which answered — a
-    cost with no traceable origin is what §1 forbids, and "a manager typed
-    it" and "a bill says so" are different claims about the same rupees.
-    """
-
-    system: Optional[Decimal] = None
-    custom: Optional[Decimal] = None
-
-
-def line_cost_basis(session: Session, org: str, quote_id: str,
-                    line_id: str) -> LineCostBasis:
-    """Both of one quote line's costs, in one load.
-
-    One accessor rather than two, because the callers read them together and
-    ``load`` walks the whole quote: a second call per line doubles that on a
-    forty-line assessment to answer half a question.
-    """
-    quote = load(session, org, quote_id)
-    if quote is None:
-        return LineCostBasis()
-    line = next((row for row in quote.lines if row.id == line_id), None)
-    if line is None:
-        return LineCostBasis()
-    return LineCostBasis(system=_money(line.cost), custom=_money(line.customCost))
-
-
 def _money(value: Optional[float]) -> Optional[Decimal]:
     # `Decimal(str(...))` rather than `Decimal(float)`: money is Decimal (§1),
     # and the binary-float detour is how 420.0 becomes 419.99999999999994.
     return None if value is None else Decimal(str(value))
 
 
-def line_cost(session: Session, org: str, quote_id: str,
-              line_id: str) -> Optional[Decimal]:
-    """The landed cost this server already holds against one quote line.
+# ── what the approval rule reads ─────────────────────────────────────────────
+def line_input(ln: Line) -> quote_service.QuoteLineInput:
+    """One saved line, as the assessment and the approval rule read it.
 
-    Read by the assessment path so the gate is judging the same cost the
-    grid is showing. One accessor rather than the same lookup in the
-    approvals router and the quote-intelligence router, because "where does
-    a quote line's cost come from" is exactly the question that had two
-    answers in the first place.
+    The only place a ``Line`` becomes one. The send built its own and left the
+    costs out, the approval request built another from what the browser posted,
+    and the screen's assessment a third — so the three judged one line on three
+    different costs and disagreed about whether it needed signing.
 
-    Server-held, never requester-supplied: the cost arrived from the books at
-    intake and lives in the row, so passing it into an assessment is not the
-    same thing as trusting a number in a request body.
-
-    ``org`` is enforced: this returns a *cost*, and a caller naming another
-    tenant's ``quote_id`` must read exactly what an unknown id reads — ``None``.
+    Every cost here is server-held: the item's arrived from the books and a
+    hand-entered one was recorded through an endpoint that says who entered it.
+    Both, kept apart, because the assessment has to *say* which answered — "a
+    manager typed it" and "a bill says so" are different claims about the same
+    rupees. They belong to whoever holds this quote and to nobody who merely
+    names it; ``routers.quote_intelligence._inputs`` is where that is asked.
     """
-    return line_cost_basis(session, org, quote_id, line_id).system
+    return quote_service.QuoteLineInput(
+        line_id=ln.id,
+        # The code, matching what the screen's own assessment sends. The
+        # description is prose and, on an unresolved line, a status message.
+        product_ref=ln.supplyCode or ln.reqCode,
+        qty=Decimal(str(ln.reqQty)),
+        proposed_price=_money(ln.quoted),
+        family=ln.family,
+        # Never the stand-in's, once this is a deployment that has none: a draft
+        # keeps what it was resolved with, and a cost hashed from an item code
+        # must not go on clearing a floor after the books stopped inventing it.
+        item_master_cost=(None if ln.costSource == "DEMO"
+                          and settings.quote_books != "stand-in" else _money(ln.cost)),
+        custom_cost=_money(ln.customCost),
+        custom_cost_from_desk=not ln.customCostRestricted)
+
+
+def awaits_an_item(ln: Line) -> bool:
+    """Whether nobody has said yet which item this line is.
+
+    Such a line cannot go out (``store.blockers``), and has nothing to sign: what
+    an item costs is a fact about the item, so "no cost on record" is true of
+    every line without one, and a signature given now would lapse the moment the
+    item was chosen (``approvals.not_covered``).
+    """
+    return not ln.supplyCode and ln.status()["kind"] == "technical"
+
+
+def approval_needs(session: Session, org: str, quotes: Iterable[Quote],
+                   ) -> dict[str, dict[str, quote_service.ApprovalNeed]]:
+    """Which lines of these quotes need a signature, as they stand now."""
+    return quote_service.approval_needs(
+        session, org, {q.id: [line_input(ln) for ln in q.lines
+                              if not awaits_an_item(ln)] for q in quotes})
+
+
+def submission_block(session: Session, org: str, quote: Quote) -> Optional[str]:
+    """Why this quote may not go out yet, or None — the send's own answer.
+
+    What the send enforces, what the gate window shows beforehand and what the
+    list reports as readiness, all from the lines on the quote. One function, so
+    a button that is enabled is a button that works.
+    """
+    return approvals.block_reason(unsigned_lines(session, org, quote))
+
+
+def unsigned_lines(session: Session, org: str, quote: Quote) -> dict[str, str]:
+    """Which of its lines are holding it, for a screen that marks them."""
+    return approvals.unsigned_lines(
+        session, org, quote.id,
+        approval_needs(session, org, [quote]).get(quote.id, {}))
+
+
+def waiting_lines(session: Session, org: str, quote: Quote) -> set[str]:
+    """Which of them somebody has been asked about, as the line now stands."""
+    return approvals.waiting_lines(
+        session, org, quote.id,
+        approval_needs(session, org, [quote]).get(quote.id, {}))
 
 
 def _row(session: Session, org: str, quote_id: str) -> Optional[models.QuoteDraft]:
@@ -325,13 +428,14 @@ def _row(session: Session, org: str, quote_id: str) -> Optional[models.QuoteDraf
     return row
 
 
-def _to_quote(row: models.QuoteDraft) -> Quote:
+def _to_quote(row: models.QuoteDraft, th: CommercialThresholds) -> Quote:
     return Quote(
+        thresholds=th,
         id=row.quote_id, customer=row.customer_name or "", number=row.number,
         organizationId=row.organization_id, connectionId=row.connection_id,
         customerId=row.customer_id or None, reference=row.reference or "",
         lines=[Line.from_state(state) for state in (row.lines or [])],
-        savedAt=clock.iso(row.updated_at),
+        savedAt=clock.iso(row.updated_at), changedAt=clock.iso(row.updated_at),
         ownerId=row.salesperson_id, fields=dict(row.fields or {}),
         saved=True,
         revisionOf=_pointer(row.source_erp_connection_id, row.source_erp_quote_ref))
@@ -379,7 +483,7 @@ def create_form(session: Session, org: str, *, user_id: Optional[str],
         lines=[], fields={}, created_at=clock.now(), updated_at=clock.now())
     session.add(row)
     session.flush()
-    return _to_unsaved(row)
+    return _to_unsaved(row, load_for_org(session, org))
 
 
 def _collect_empty_forms(session: Session, org: str,
@@ -429,9 +533,12 @@ def save_form(session: Session, org: str, form_id: str,
     Raises ``FormNotFound`` when the form is neither open nor already saved —
     the caller turns that into a 404.
     """
+    # Held first, so a price still being written to the form is on it before the
+    # form is copied, and a second Save waits here for the first to finish.
+    _for_update(session, models.QuoteFormDraft, form_id)
     already = _promoted(session, org, form_id)
     if already is not None:
-        return _to_quote(already)
+        return _to_quote(already, load_for_org(session, org))
 
     row = _form_row(session, org, form_id, user_id)
     if row is None:
@@ -451,6 +558,7 @@ def save_form(session: Session, org: str, form_id: str,
                   source_erp=_pointer(row.source_erp_connection_id,
                                       row.source_erp_quote_ref))
     session.delete(row)
+    enquiry.follow_quote(session, org, form_id=form_id, quote_id=quote.id)
     session.flush()
     return quote
 
@@ -488,7 +596,7 @@ def _form_row(session: Session, org: str, form_id: str,
     return row
 
 
-def _to_unsaved(row: models.QuoteFormDraft) -> Quote:
+def _to_unsaved(row: models.QuoteFormDraft, th: CommercialThresholds) -> Quote:
     """The form as the working object, wearing no number.
 
     ``saved=False`` is a field rather than something a reader infers from an
@@ -496,11 +604,12 @@ def _to_unsaved(row: models.QuoteFormDraft) -> Quote:
     a consumer re-deriving that from the output shape would be guessing.
     """
     return Quote(
+        thresholds=th,
         id=row.form_draft_id, customer=row.customer_name or "", number="",
         organizationId=row.organization_id, connectionId=row.connection_id,
         customerId=row.customer_id or None, reference="",
         lines=[Line.from_state(state) for state in (row.lines or [])],
-        savedAt=None, ownerId=row.owner_user_id,
+        savedAt=None, changedAt=clock.iso(row.updated_at), ownerId=row.owner_user_id,
         fields=dict(row.fields or {}), saved=False,
         revisionOf=_pointer(row.source_erp_connection_id, row.source_erp_quote_ref))
 
@@ -520,6 +629,19 @@ def may_edit(quote: Quote, *, user_id: str, role: Role,
         return True
     return (role in (Role.SALES_MANAGER, Role.OWNER)
             and bool(policy.managers_may_edit_any_quote))
+
+
+def closed_by_a_win(session: Session, org: str, quote: Quote) -> str:
+    """Why nobody may change this quote any more, or "".
+
+    What is on a won quote is what the customer accepted, and the win is final
+    (``quote_service.set_outcome``). Edited and sent again it put a second
+    document in the books, under a win that went on naming the first.
+    """
+    if not quote.saved or not quote_service.is_won(session, org, quote.id):
+        return ""
+    return (f"{quote.number} was won, so it can no longer be changed: it is what "
+            f"the customer accepted. Start a new quote for anything more.")
 
 
 def set_owner(session: Session, org: str, quote: Quote, new_owner_id: str,
@@ -665,7 +787,8 @@ def list_drafts(session: Session, org: str, *, user_id: str = "",
     policy = approvals.get_policy(session, org)
     defs = quote_fields.definitions_for(session, org)
     companies = Companies(session, org)
-    quotes = [_to_quote(row) for row in rows]
+    th = load_for_org(session, org)
+    quotes = [_to_quote(row, th) for row in rows]
     # Two documents per quote, usually the same row. ``newest`` is what the
     # last press left behind and is what readiness reads — it may be an
     # UNVERIFIED row with a reference and no number. ``sent`` is the newest
@@ -692,8 +815,11 @@ def list_drafts(session: Session, org: str, *, user_id: str = "",
     # the record joins through the newest ERP-channel document instead.
     records = quote_service.outcomes_of_record(
         session, org, human_by_quote.values(), written=sent_by_quote)
+    needs = approval_needs(session, org, quotes)
     out = []
+    tax = sales_tax_for(session, org)
     for row, quote in zip(rows, quotes):
+        quote.salesTax = tax
         summary = quote.to_dict(False)["summary"]
         sent = sent_by_quote[quote.id]
         out.append({
@@ -710,15 +836,16 @@ def list_drafts(session: Session, org: str, *, user_id: str = "",
             "total": summary["grand"],
             "readiness": readiness(session, org, quote, policy,
                                    newest_by_quote[quote.id], defs,
-                                   record=records.get(quote.id)),
+                                   record=records.get(quote.id),
+                                   needs=needs.get(quote.id, {})),
             "ownerId": quote.ownerId,
             "owner": names.get(quote.ownerId or "", ""),
-            "canEdit": (may_edit(quote, user_id=user_id, role=role, policy=policy)
-                        if role is not None else False),
+            "canEdit": (role is not None and not _won(records.get(quote.id))
+                        and may_edit(quote, user_id=user_id, role=role, policy=policy)),
             "sent": None if sent is None else {
                 "number": sent.external_document_number,
                 "systemLabel": conn.system_label_for(sent.external_system),
-                "current": sent.fingerprint == store.priced_fingerprint(quote),
+                "current": store.still_covers(sent.fingerprint, quote),
                 # ERP: the books hold the number. MANUAL: a person said it
                 # went out another way, and there is no number to show.
                 "channel": sent.channel,
@@ -742,7 +869,8 @@ def readiness(session: Session, org: str, quote: Quote,
               policy: models.OrgPolicy,
               newest: Optional[models.QuoteDocument],
               defs: Optional[list[models.QuoteFieldDefinition]] = None, *,
-              record: Optional[quote_service.OutcomeOfRecord] = None) -> str:
+              record: Optional[quote_service.OutcomeOfRecord] = None,
+              needs: Optional[dict[str, quote_service.ApprovalNeed]] = None) -> str:
     """What this draft is waiting on — one of ``READINESS``.
 
     A decided quote is waiting on nothing: ``record`` is its outcome of
@@ -752,8 +880,9 @@ def readiness(session: Session, org: str, quote: Quote,
     The same tests the send runs, in the same order: technical blockers and
     unpriced lines first (``store.blockers``, the unpriced check), then the
     organization's mandatory fields (``quote_fields.missing_required``), then
-    the customer, then the approval gate (``approvals.quote_submission_block`` with the screen's own
-    below-floor lines, exactly as ``create_estimate`` passes them). A draft
+    the customer, then the approval gate (``submission_block``). ``needs`` is
+    that gate's own input for this quote, passed by the list because it reads
+    every draft's in one pass; left out, it is read here. A draft
     this reports READY is one the send would accept; one it reports
     NEEDS_APPROVAL is one the send would refuse with 403. "Approved" is not a
     state of its own here because it is not one for the send either: an
@@ -783,23 +912,18 @@ def readiness(session: Session, org: str, quote: Quote,
         return "NO_CUSTOMER"
     if _unverified(newest):
         return "UNVERIFIED_SEND"
-    if newest is not None and newest.fingerprint == store.priced_fingerprint(quote):
+    if newest is not None and store.still_covers(newest.fingerprint, quote):
         return "SENT"
-    if not policy.require_approval_for_quotes:
+    if needs is None:
+        needs = approval_needs(session, org, [quote]).get(quote.id, {})
+    if not approvals.quote_submission_block(session, org, quote.id, needs):
         return "READY"
-    blocked = approvals.quote_submission_block(
-        session, org, quote.id,
-        also_requiring={ln.id: ln.reqCode
-                        for ln in quote.lines if ln.economics().below_floor})
-    if not blocked:
-        return "READY"
-    pending = session.scalar(
-        select(func.count()).select_from(models.ApprovalRequest).where(
-            models.ApprovalRequest.organization_id == org,
-            models.ApprovalRequest.kind == ApprovalKind.QUOTE_LINE_PRICE.value,
-            models.ApprovalRequest.subject_id == quote.id,
-            models.ApprovalRequest.status == ApprovalStatus.PENDING.value))
-    return "AWAITING_APPROVAL" if pending else "NEEDS_APPROVAL"
+    waiting = approvals.waiting_lines(session, org, quote.id, needs)
+    return "AWAITING_APPROVAL" if waiting else "NEEDS_APPROVAL"
+
+
+def _won(record: Optional[quote_service.OutcomeOfRecord]) -> bool:
+    return record is not None and record.status is QuoteOutcomeStatus.WON
 
 
 def _user_names(session: Session, org: str, ids: set[Optional[str]]) -> dict[str, str]:

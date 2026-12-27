@@ -16,6 +16,7 @@ from app.config import settings
 from app.ingestion.zoho_books_service import ZohoBooksService
 from app.ingestion.zoho_client import ZohoCredentials, ZohoTransport
 from app.zoho import (
+    QuoteDetails,
     MockZoho,
     UnavailableZoho,
     ZohoUnavailable,
@@ -77,6 +78,18 @@ def test_mock_is_the_default_and_live_needs_saying_so(monkeypatch):
     monkeypatch.setattr(settings, "ZOHO_QUOTE_SERVICE", "mock")
     assert isinstance(select_zoho_service(CREDS), MockZoho), \
         "configuration decides the adapter; passing credentials must not force live"
+
+
+def test_in_production_not_live_is_no_books_rather_than_the_mock(monkeypatch):
+    monkeypatch.setattr(settings, "APP_ENV", "production")
+    for value in ("mock", "", "fixture"):
+        monkeypatch.setattr(settings, "ZOHO_QUOTE_SERVICE", value)
+        svc = select_zoho_service(CREDS)
+        assert isinstance(svc, UnavailableZoho) and svc.available is False
+        with pytest.raises(ZohoWriteRefused):
+            svc.create_sales_quotes("Pitti", [], customer_ref="1", reference="r")
+    monkeypatch.setattr(settings, "ZOHO_QUOTE_SERVICE", "live")
+    assert isinstance(select_zoho_service(CREDS), ZohoBooksService)
 
 
 def test_live_without_credentials_refuses_rather_than_falling_back(monkeypatch):
@@ -181,6 +194,28 @@ def test_create_item_returns_what_zoho_actually_stored():
     item = svc.create_item("CNMG120408KCP25", "CNMG 120408 KCP25", 1250.0)
     assert item.in_books is True and item.item_id == "4400000001"
     assert http.posts[0][1]["sku"] == "CNMG120408KCP25"
+
+
+def test_the_details_go_on_the_estimate_and_only_the_ones_filled_in():
+    """Expiry is a field a ledger acts on; the rest is the note the customer
+    reads. Not ``terms``: that is where the books keep the legal ones, and a
+    value sent for it replaces them."""
+    def posted(details):
+        svc, http = _service(
+            routes={"/estimates": _estimates([])},
+            writes={"/estimates": FakeResponse({"code": 0, "estimate": {
+                "estimate_id": "77", "estimate_number": "EST-000123"}})})
+        svc.create_sales_quotes(
+            "Pitti", [{"code": "2001174", "itemId": "4400000001", "qty": 10, "rate": 1040.0}],
+            customer_ref="3300000009", reference="QB-1", details=details)
+        return http.posts[0][1]
+
+    body = posted(QuoteDetails(valid_until="2027-01-31", note="Payment terms: 30 days"))
+    assert body["expiry_date"] == "2027-01-31"
+    assert body["notes"] == "Payment terms: 30 days"
+    assert body["reference_number"] == "QB-1" and "terms" not in body
+    for nothing in (None, QuoteDetails()):
+        assert not {"expiry_date", "notes", "terms"} & set(posted(nothing))
 
 
 def test_create_sales_quotes_posts_the_resolved_item_ids_and_the_reference():

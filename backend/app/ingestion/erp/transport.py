@@ -112,6 +112,19 @@ class RestTransport:
         except (TypeError, ValueError):
             return None
 
+    def rows(self, found: Any, what: str) -> list[dict[str, Any]]:
+        """The records of one page, or a refusal when the reply held no list.
+
+        An answer that is not a list is not an empty list. The deletion sweep
+        removes whatever a finished listing did not mention, so reading one as
+        the other would clear the book on a malformed reply.
+        """
+        if not isinstance(found, list):
+            raise IngestionError(
+                f"{self.system} answered {what} without a list of records, so "
+                "what it holds could not be read. Nothing was changed.")
+        return found
+
     def request(self, method: str, url: str, *, params: Any = None,
                 json: Any = None, data: Any = None,
                 headers: Optional[dict[str, str]] = None,

@@ -39,7 +39,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from decimal import Decimal
 from enum import Enum
-from typing import Any, Iterable, Optional, Sequence
+from typing import Any, Collection, Iterable, Optional, Sequence
 
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
@@ -49,8 +49,9 @@ from .. import clock
 from ..domain import models
 from ..domain.enums import ValueClass, ValueEventType
 
-#: The books are INR. Stored per row rather than assumed, so a total that would
-#: mix currencies can be made to refuse instead of silently adding them.
+#: For a draft that names none. The detectors name the company's own. Stored per
+#: row rather than assumed, so a total that would mix currencies can be made to
+#: refuse instead of silently adding them.
 DEFAULT_CURRENCY = "INR"
 
 
@@ -282,8 +283,11 @@ def record_all(session: Session, org: str,
 
 
 def supersede_closed_opportunities(session: Session, org: str,
-                                   live_keys: Iterable[str]) -> int:
-    """Retire POTENTIAL rows whose opportunity is no longer open.
+                                   live_keys: Iterable[str],
+                                   facts_read: Collection[tuple[str, str, str]] = (),
+                                   ) -> int:
+    """Retire POTENTIAL rows whose opportunity is no longer open, and earned
+    rows whose quote has since been answered differently.
 
     A POTENTIAL event says "this is still available". The detectors refuse to
     *create* one for a lost quote — but that only governs new rows, and a row
@@ -293,7 +297,7 @@ def supersede_closed_opportunities(session: Session, org: str,
     detector's own docstring gives the reason this must not happen, and enforced
     it in exactly the one place that could not be enough.
 
-    ``live_keys`` is every POTENTIAL key a fresh detection run just produced.
+    ``live_keys`` is every key a fresh detection run just produced.
     Anything POTENTIAL in the ledger and *absent* from that set is no longer an
     open opportunity, so it is superseded rather than deleted, and the row it
     stopped being true in stays readable.
@@ -309,20 +313,32 @@ def supersede_closed_opportunities(session: Session, org: str,
     So the two ways out are a loss and a win, and only the loss leaves nothing
     behind it.
 
-    Scoped to POTENTIAL deliberately. An ATTRIBUTED or REALIZED row records that
-    money moved, which stays true whatever happens next; only a claim about the
-    *future* can be invalidated by the future arriving.
+    An ATTRIBUTED or REALIZED row is left alone when the run simply did not find
+    it again: money that moved stays moved, whatever is re-priced afterwards. It
+    is retired only where the run read *that line* and read it otherwise
+    (``facts_read``, from ``detectors.facts_read``). A person's WON is final, but
+    the ERP's word is not: a document accepted there can be declined later, or a
+    person can record how it really ended. The class is part of the key, so the
+    new reading is a second row, and leaving the first live would bank one
+    price movement twice — or keep it after the sale was lost.
     """
     keys = set(live_keys)
-    stale = session.scalars(
+    live = session.scalars(
         select(models.ValueEvent).where(
             models.ValueEvent.organization_id == org,
-            models.ValueEvent.value_class == ValueClass.POTENTIAL.value,
+            models.ValueEvent.value_class.in_((ValueClass.POTENTIAL.value,
+                                               ValueClass.REALIZED.value,
+                                               ValueClass.ATTRIBUTED.value)),
             models.ValueEvent.superseded_at.is_(None))).all()
     now = clock.now()
     retired = 0
-    for row in stale:
-        if row.event_key not in keys:
+    for row in live:
+        if row.event_key in keys:
+            continue
+        ref = row.evidence_refs[0]
+        fact = (FACT_OF[ValueEventType(row.event_type)].value,
+                ref.get("quote_id"), ref.get("quote_line_id"))
+        if row.value_class == ValueClass.POTENTIAL.value or fact in facts_read:
             row.superseded_at = now
             retired += 1
     if retired:

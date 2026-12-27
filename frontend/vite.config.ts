@@ -33,6 +33,9 @@ export default defineConfig({
     environment: "jsdom",
     globals: true,
     setupFiles: ["./src/test/setup.ts"],
+    // Above what a query may wait (`asyncUtilTimeout` in the setup file), so a
+    // test that is waiting says what for instead of being cut off.
+    testTimeout: 15_000,
     // `src` only. Without this vitest walks node_modules looking for specs,
     // which is slow and occasionally finds someone else's.
     include: ["src/**/*.test.{ts,tsx}"],

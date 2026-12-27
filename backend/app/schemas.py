@@ -79,6 +79,11 @@ class SelectSupplyRequest(BaseModel):
     manual: bool = False
 
 
+class SetQuantityRequest(BaseModel):
+    # A float so that "2.5" is refused in a sentence rather than as a type error.
+    quantity: float
+
+
 class SetPriceRequest(BaseModel):
     price: Optional[float] = None
 

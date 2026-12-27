@@ -15,6 +15,7 @@ from typing import Any, Iterable, Optional
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from .. import clock
 from ..domain import models
 from .base import CostRow, SaleRow, Snapshot, group_by
 from .config import SignalThresholds
@@ -55,11 +56,26 @@ _COST_COLUMNS = (
 )
 
 
-def last_sale_date(session: Session, organization_id: str) -> Optional[date]:
-    """The organization's most recent sale date, from an index rather than a scan."""
+def last_sale_date(session: Session, organization_id: str, *,
+                   until: Optional[date] = None) -> Optional[date]:
+    """The newest sale dated on or before ``until``, or the business's own today.
+
+    Bounded, because every window on every screen hangs off this date: one
+    invoice typed a year ahead would otherwise put the whole book a year past
+    its last order. From an index rather than a scan.
+    """
     return session.scalar(
         select(func.max(models.SalesTxn.date))
-        .where(models.SalesTxn.organization_id == organization_id))
+        .where(models.SalesTxn.organization_id == organization_id,
+               models.SalesTxn.date <= (
+                   until or business_day(session, organization_id))))
+
+
+def business_day(session: Session, organization_id: str) -> date:
+    """Today, on the organization's own calendar."""
+    return clock.today(session.scalar(
+        select(models.Organization.timezone)
+        .where(models.Organization.organization_id == organization_id)))
 
 
 def load_snapshot(session: Session, organization_id: str, *,
@@ -245,8 +261,13 @@ class Cadence:
 
 def cadence_of(sales: list[SaleRow], as_of: date, *, min_orders: int,
                multiplier: float) -> Cadence:
-    """Median gap between a customer's orders, and their position in it."""
-    dates = order_dates(sales)
+    """Median gap between a customer's orders, and their position in it.
+
+    Orders dated after ``as_of`` have not happened yet. Counted, one would make
+    the customer look less than nought days since their last order, and so on
+    time however long they have been quiet.
+    """
+    dates = [d for d in order_dates(sales) if d <= as_of]
     if not dates:
         return Cadence([], None, None, None, None)
 
@@ -319,6 +340,22 @@ def avg_unit_price_range(sales: list[SaleRow], start: Optional[date],
 
 
 def cost_basis_asof(costs: list[CostRow], as_of: date) -> Optional[CostRow]:
-    """The applicable cost basis at a date: latest cost record with date ≤ as_of."""
-    applicable = [c for c in costs if c.date <= as_of]
+    """The applicable cost basis at a date: latest cost record with date ≤ as_of.
+
+    Skips a zero or negative record, which is a placeholder and not a purchase
+    — the same rule, for the same reason, as ``commercial.economics``.
+    """
+    applicable = [c for c in costs
+                  if c.date <= as_of and Decimal(c.unit_cost) > 0]
     return applicable[-1] if applicable else None
+
+
+def only_placeholder_costs(costs: list[CostRow], as_of: date) -> bool:
+    """There are cost records at that date, and every one is a placeholder.
+
+    ``cost_basis_asof`` answers ``None`` for this and for no record at all. They
+    are put right differently — a bill to correct, a bill to enter — so whoever
+    reports the gap says which it is.
+    """
+    return (cost_basis_asof(costs, as_of) is None
+            and any(c.date <= as_of for c in costs))

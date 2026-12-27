@@ -17,10 +17,11 @@ import argparse
 import copy
 import importlib.util
 import logging
+import re
 import sys
 import threading
 from collections import OrderedDict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -113,6 +114,11 @@ ATTRIBUTE_FIELDS = (
     "corner_radius_mm", "thickness_mm", "flute_count", "coating",
     "coating_process", "material_class",
 )
+
+
+#: The letters of an ISO designation, and what is read straight off them.
+_DESIGNATION_LETTERS = frozenset(
+    ("iso_shape", "iso_clearance_letter", "iso_tolerance", "iso_fixing", "insert_polarity"))
 
 
 def _attributes_of(record: Optional[Dict[str, Any]]) -> Dict[str, Any]:
@@ -1049,6 +1055,7 @@ class PieService:
         suggestions = result.get("suggestions", []) or []
         notes = list(result.get("notes", []) or [])
         notes += list(result.get("narrowing_questions", []) or [])
+        notes = self._without_answered_size(notes, result)
 
         # (1) Authoritative identity -> EXACT. The matched record IS the product.
         #
@@ -1070,6 +1077,16 @@ class PieService:
         is_reference = (role == "REFERENCE"
                         or (role is None and (semantics == "MIXED"
                                               or "effective_requirement" in result)))
+        #     The engine calls the item a reference whenever the line holds any
+        #     other word, and one of those lines is not asking for anything:
+        #     `2001174 CNMG 120408-49 - TN2000` is the number and the name of
+        #     one product, copied off the same row of a purchase order. Where
+        #     every other word is that record's own, the item is the answer.
+        unsold = result.get("reference_namespace") is not None
+        if (auth and is_reference and semantics == "REQUIREMENT" and not unsold
+                and self._only_describes(text, auth[0], view)):
+            is_reference = False
+            notes = self._without_reference_note(notes, auth[0])
         if auth and not is_reference and outcome in ("AUTO_MATCH", "CONFIRMED"):
             m = auth[0]
             code = str(m.get("record_id"))
@@ -1092,16 +1109,24 @@ class PieService:
         #      visible — a person may well decide to offer it and ask — but
         #      never as the auto-selected supply, and never labelled EXACT,
         #      which would assert it meets a requirement the caller defined by
-        #      changing it. It is appended after the derived candidates in (3)
-        #      rather than given its own return, so the ranking, the
-        #      discrimination guard and the abstention all stay in one place.
+        #      changing it. It joins the derived candidates in (3) rather than
+        #      being given its own return, so the ranking, the discrimination
+        #      guard and the abstention all stay in one place.
+        #
+        #      A linked customer's exact hit comes back as a CANDIDATE instead
+        #      (see 1b) and names the item no less. Not the engine's completion of
+        #      a cut-short number, though: that is its guess, not what was written.
+        named = auth[0] if auth and is_reference else None
+        hits = [m for m in matches if m.get("certainty") == "CANDIDATE"]
+        if (not auth and len(hits) == 1 and outcome == "NEEDS_REVIEW"
+                and semantics != "IDENTITY" and self._names_in_full(hits[0])):
+            named = hits[0]
         ref_cand: Optional[Candidate] = None
-        if auth and is_reference:
-            m = auth[0]
-            code = str(m.get("record_id"))
+        if named is not None:
+            code = str(named.get("record_id"))
             ref_cand = Candidate(
-                code=code, desc=m.get("description") or code, rel="POSSIBLE",
-                grade=m.get("grade"), brand=m.get("brand"),
+                code=code, desc=named.get("description") or code, rel="POSSIBLE",
+                grade=named.get("grade"), brand=named.get("brand"),
                 reason=("The reference you named, not a match for the change you "
                         "asked for. Offer it only as a deliberate substitution."),
                 attributes=_attributes_of(self._record(view, code)))
@@ -1129,7 +1154,11 @@ class PieService:
         #      an identifier", which is exactly the precondition.
         cands_m = [m for m in matches if m.get("certainty") == "CANDIDATE"]
         if cands_m and outcome == "NEEDS_REVIEW" and semantics == "IDENTITY":
-            notes += [str(e) for e in (res.get("explanation") or [])]
+            # The engine names the customer by the identity it was given, which
+            # is a key of ours and means nothing to the person reading it.
+            notes += [str(e).replace(f"customer {customer_scope!r}", "this customer")
+                      .replace(f"for {customer_scope}/", "for this customer's ")
+                      for e in (res.get("explanation") or [])]
             return Resolution(
                 text, text, "Confirm this is the right product", "AMBIGUOUS", None,
                 [Candidate(code=str(m.get("record_id")),
@@ -1140,15 +1169,20 @@ class PieService:
                                self._record(view, str(m.get("record_id")))))
                  for m in cands_m],
                 outcome, semantics, notes,
-                # THE ONLY PLACE A CONFIRMABLE PROPOSAL IS CREATED. These records
-                # come out of `matches`, so each is an exact catalogue hit the
-                # engine declined to assert across namespaces — the one thing a
-                # person may answer "yes, that is what my code means" to. One
+                # THE ONLY PLACE A CONFIRMABLE PROPOSAL IS CREATED: an exact
+                # catalogue hit the engine declined to assert across namespaces
+                # — the one thing a person may answer "yes, that is what my code
+                # means" to. Exact is checked here and not taken from `matches`,
+                # which also carries the engine's completion of a cut-short
+                # number: `200117` for 2001174 is a slip of the keyboard, and
+                # confirming it made the slip this customer's code for good. It
+                # is still shown and can still be chosen, for this quote. One
                 # only: two candidates is an ambiguity, and there is no single
                 # answer to confirm. Every other branch leaves this None by
                 # omission, which is why the default matters as much as this line.
                 identity_candidate=(str(cands_m[0].get("record_id"))
-                                    if len(cands_m) == 1 else None))
+                                    if len(cands_m) == 1
+                                    and self._names_in_full(cands_m[0]) else None))
 
         # (2) Ambiguous / conflicting identity -> AMBIGUOUS (abstain, show options).
         if outcome in ("AMBIGUOUS", "CONFLICT"):
@@ -1176,12 +1210,16 @@ class PieService:
             # branch added to stop it. Excluding it here, rather than skipping
             # the append when it is already present, is the difference between
             # demoting the reference and re-promoting it.
-            exclude=ref_cand.code if ref_cand is not None else None)
+            exclude=ref_cand.code if ref_cand is not None and auth else None)
+        # A linked customer's item keeps its place in the ranking, which is the
+        # one thing that may still select it: the rest of the line described it.
+        ranks_itself = bool(ref_cand is not None and not auth and cands
+                            and cands[0].code == ref_cand.code)
         # Re-added last and carrying no score, so it cannot become ``top`` and
         # cannot affect whether the ranking discriminates. Offerable, never
         # auto-selected.
-        if ref_cand is not None:
-            cands = cands + [ref_cand]
+        if ref_cand is not None and not ranks_itself:
+            cands = [c for c in cands if c.code != ref_cand.code] + [ref_cand]
         # Nearest-by-description records, appended after everything the engine
         # ranked. Computed here, before the decision below is taken on
         # ``cands`` alone, so a retrieved record can never be ``top`` and never
@@ -1205,12 +1243,44 @@ class PieService:
                 # the derived requirement matches nothing, the reference is the
                 # *only* candidate, and `_is_discriminating` returns True for a
                 # single one. Position was doing the work; this states the rule.
-                and cands[0] is not ref_cand):
+                and cands[0] is not ref_cand
+                # And a line that names an item by its number is never answered
+                # with a different one for having another word on it. `4150262
+                # urgent`, a 3xD drill, came back as the 8xD: a neighbour the
+                # ranking had separated on nothing the customer said, TECH and
+                # ready to send, as half of a sample of 60 did. The exceptions:
+                # the named item itself, one this business does not sell, and
+                # "same as X but Y" where the leader is X with Y.
+                and (ref_cand is None or ranks_itself or unsold
+                     or (semantics == "MIXED" and self._carries_the_change(
+                         result.get("effective_requirement"), cands[0])))):
             top = cands[0]
             desc = self._requirement_desc(text, top)
             return Resolution(text, text, desc, top.rel, top.code,
                               cands + retrieved, outcome, semantics, notes,
                               retrieval=retrieval_info)
+        if ref_cand is not None and not unsold:
+            # What the customer named comes first: it is likelier to be wanted
+            # than anything the ranking put near it, and it is one click away.
+            # The engine's note says the customer asked for it to be changed. Where
+            # no change was read that is not so, and the reader is told what is.
+            if not self._a_change_was_read(result.get("effective_requirement")):
+                notes = self._without_reference_note(notes, named)
+                ref_cand.reason = "The item number on the line."
+                notes.append(
+                    f"The line names {ref_cand.code} ({ref_cand.desc}) and says more than "
+                    f"that. Nothing was selected — pick {ref_cand.code} if it is what "
+                    "they want.")
+            else:
+                notes.append(
+                    f"The line changes {ref_cand.code}, and nothing was selected in its "
+                    "place — pick the intended product before quoting.")
+            return Resolution(
+                text, text, "Not resolved — choose the intended product",
+                "AMBIGUOUS", None,
+                [ref_cand] + [replace(c, rel="POSSIBLE") for c in cands
+                              if c.code != ref_cand.code] + retrieved,
+                outcome, semantics, notes, retrieval=retrieval_info)
         if cands:
             # Two different reasons to abstain, and they must not be reported as
             # one: a tie means the ranking could not choose, while a vacuous
@@ -1574,6 +1644,101 @@ class PieService:
                 rank_tier=s.get("rank_tier"),
             ))
         return out
+
+    @staticmethod
+    def _names_in_full(match: Dict[str, Any]) -> bool:
+        """Whether the customer wrote the number this match was found by, all of it.
+
+        The engine completes a cut-short number too, and returns its guess in
+        the same shape as a hit. What tells them apart is that the number it
+        matched on is the *beginning* of the record's. A catalogue number that
+        found its record by name begins nothing of the record's own.
+        """
+        written = str((match.get("matched_on") or {}).get("value") or "").strip().upper()
+        code = str(match.get("record_id")).strip().upper()
+        return bool(written) and (code == written or not code.startswith(written))
+
+    # ── a line that names an item and says more ──────────────────────────────
+    @staticmethod
+    def _words(text: str) -> List[str]:
+        """``text`` as words to compare, less the punctuation standing between them."""
+        words = (w.strip(",;:()[]\"'*").rstrip(".") for w in text.casefold().split())
+        return [w for w in words if any(ch.isalnum() for ch in w)]
+
+    def _only_describes(self, text: str, match: Dict[str, Any],
+                        view: Optional["_View"]) -> bool:
+        """Is everything on the line beside the item number the item's own name?
+
+        Compared word for word with the record's description, grade and brand,
+        and nothing is forgiven: `EDL` against `EDR` is the other hand and
+        `120404` against `120408` the other radius, so one word the record does
+        not have is a request this cannot read. The whole description closed up
+        (`CNMG120408-49TN2000`) is the one other spelling taken.
+        """
+        value = str((match.get("matched_on") or {}).get("value") or match.get("record_id"))
+        rest, found = re.subn(rf"(?<!\w){re.escape(value)}(?!\w)", " ", text,
+                              flags=re.IGNORECASE)
+        record = self._record(view, str(match.get("record_id"))) or match
+        described = self._words(record.get("description_raw") or match.get("description") or "")
+        own = {*described, *self._words(f"{record.get('grade') or ''} {record.get('brand') or ''}")}
+        said = self._words(rest)
+        return bool(found) and (set(said) <= own or "".join(said) == "".join(described))
+
+    @staticmethod
+    def _without_answered_size(notes: List[str], result: Dict[str, Any]) -> List[str]:
+        """``notes`` less the engine's "no insert size given", where one was read.
+
+        It is written from the free-text reading alone. ``CNMG 120408-49`` gives
+        its size to the part-number reading instead, so the note sat above
+        candidates that said they matched on that size exactly.
+        """
+        spec = (result.get("understood_spec") or {}).get("engine_spec") or {}
+        if spec.get("edge_length_mm") is None and spec.get("ic_size_mm") is None:
+            return notes
+        return [n for n in notes if not n.startswith("no insert size given")]
+
+    @staticmethod
+    def _without_reference_note(notes: List[str], match: Dict[str, Any]) -> List[str]:
+        """``notes`` less the engine's sentence calling ``match`` the reference."""
+        return [n for n in notes if f"(MM#={match.get('record_id')})" not in n]
+
+    @staticmethod
+    def _a_change_was_read(requirement: Any) -> bool:
+        """Did the engine read the line as changing something about the item?
+
+        Not counting the letters of an ISO designation. The engine takes those out
+        of any word that could spell one — "but best price" is shape B, clearance
+        E, tolerance S — so a letter it changed is no evidence one was asked for.
+        """
+        attributes = (requirement or {}).get("attributes")
+        if not isinstance(attributes, list):
+            return bool(requirement)      # not itemised, and still a requirement
+        return any(a.get("provenance") != "INHERITED"
+                   and a.get("field") not in _DESIGNATION_LETTERS for a in attributes)
+
+    @classmethod
+    def _carries_the_change(cls, requirement: Any, top: Candidate) -> bool:
+        """Is ``top`` the item that was named, with the change that was asked for?
+
+        The ranking scores nearness, and near is not that: of the 23 items a
+        sample of 60 selected for "same as X but TN4000 grade", 16 were not X in
+        TN4000. So what was changed has to be on the record as asked, and what
+        was not changed may not differ from the item named. A letter that seems
+        to have changed (see ``_a_change_was_read``) settles neither, so it is a
+        question for a person.
+        """
+        attributes = (requirement or {}).get("attributes")
+        if not isinstance(attributes, list):
+            return bool(requirement)
+        for a in attributes:
+            name = a.get("field")
+            has = top.grade if name == "grade" else top.attributes.get(name)
+            if a.get("provenance") == "INHERITED":
+                if has is not None and has != a.get("value"):
+                    return False
+            elif name in _DESIGNATION_LETTERS or has != a.get("value"):
+                return False
+        return cls._a_change_was_read(requirement)
 
     @staticmethod
     def _unverified(suggestion: Dict[str, Any]) -> bool:

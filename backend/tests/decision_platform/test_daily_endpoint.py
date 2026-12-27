@@ -130,3 +130,136 @@ def test_choosing_today_counts_document_dates_not_the_sync_that_just_ran(client)
     lone = today - timedelta(days=400)
     assert invoices(f"?moved_from={lone.isoformat()}&moved_to={lone.isoformat()}"
                     )["tile"]["count"] == 0
+
+
+def _three_companies(client, statuses: dict[str, str]) -> None:
+    """Three companies pulled one after another, last night and this morning.
+
+    Each run brings two new invoices. ``statuses`` is how this morning's ended.
+    """
+    from datetime import timedelta
+
+    from app import clock
+    from app.config import settings
+    from app.db import get_session
+    from app.domain import models
+
+    org, now = settings.DEFAULT_ORG_ID, clock.now()
+    session_gen = client.app.dependency_overrides[get_session]()
+    session = next(session_gen)
+    try:
+        for i, name in enumerate(("SLS", "4U", "UPS")):
+            session.add(models.ZohoConnection(
+                connection_id=name, organization_id=org, zoho_organization_id=name,
+                label=name, created_at=now - timedelta(days=30)))
+            for night, hours in (("old", 26), ("new", 2)):
+                began = now - timedelta(hours=hours) + timedelta(minutes=5 * i)
+                ended = began + timedelta(minutes=4)
+                session.add(models.SyncRun(
+                    organization_id=org, connection_id=name, source="test",
+                    status=statuses.get(name, "OK") if night == "new" else "OK",
+                    started_at=began, finished_at=ended))
+                for n in range(2):
+                    session.add(models.InvoiceDoc(
+                        organization_id=org, connection_id=name,
+                        external_ref=f"{name}-{night}-{n}", number=f"{name}-{night}-{n}",
+                        date=began.date(), total=1000, balance=0, status="paid",
+                        created_at=began + timedelta(minutes=2)))
+        session.commit()
+    finally:
+        session_gen.close()
+
+
+def _daily(client, params: str = "") -> dict:
+    r = client.get(f"/api/v1/insight/daily{params}", headers=_head(client))
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def test_what_moved_counts_every_company_and_not_the_one_that_finished_last(client):
+    """Companies pulled as separate runs finish minutes apart. A window opened
+    when the *second* had finished reported two invoices of six, all from UPS,
+    under a headline about the most recent sync."""
+    _three_companies(client, {})
+    body = _daily(client)
+    moved = next(b for b in body["bands"] if b["key"] == "MOVED")
+    tile = next(t for t in moved["tiles"] if t["key"] == "invoices")
+    assert tile["count"] == 6
+    assert {r["company"]: r["value"] for r in tile["breakdown"]} == {
+        "SLS": 2, "4U": 2, "UPS": 2}
+    assert body["freshness"]["title"] == "Up to date"
+
+
+def test_the_morning_read_names_the_company_whose_sync_failed(client):
+    _three_companies(client, {"SLS": "FAILED"})
+    fresh = _daily(client)["freshness"]
+    assert fresh["behind"] == ["SLS"]
+    assert "The last sync of SLS failed" in fresh["headline"]
+
+
+def test_a_run_over_every_company_vouches_only_for_those_connected_when_it_ran(client):
+    """A company added this afternoon was not in last night's sync-all."""
+    from datetime import timedelta
+
+    from app import clock
+    from app.config import settings
+    from app.db import get_session
+    from app.domain import models
+
+    session_gen = client.app.dependency_overrides[get_session]()
+    session = next(session_gen)
+    try:
+        now = clock.now()
+        for name, days in (("SLS", 30), ("NEW", 0)):
+            session.add(models.ZohoConnection(
+                connection_id=name, organization_id=settings.DEFAULT_ORG_ID,
+                zoho_organization_id=name, label=name,
+                created_at=now - timedelta(days=days)))
+        session.add(models.SyncRun(
+            organization_id=settings.DEFAULT_ORG_ID, source="test", status="OK",
+            started_at=now - timedelta(hours=3), finished_at=now - timedelta(hours=2)))
+        session.commit()
+    finally:
+        session_gen.close()
+    fresh = _daily(client)["freshness"]
+    assert fresh["behind"] == ["NEW"]
+    assert "NEW has never been synced" in fresh["headline"]
+
+
+def test_one_company_refusing_in_a_sync_of_all_leaves_the_others_current(client):
+    """The run over every company carries one status for all of them. Read as
+    each company's own, one refused sign-in put every company behind."""
+    from datetime import timedelta
+
+    from app import clock
+    from app.config import settings
+    from app.db import get_session
+    from app.domain import models
+    from app.ingestion.jobs import COMPANIES_NOTE
+
+    session_gen = client.app.dependency_overrides[get_session]()
+    session = next(session_gen)
+    try:
+        now = clock.now()
+        for name in ("SLS", "4U", "UPS"):
+            session.add(models.ZohoConnection(
+                connection_id=name, organization_id=settings.DEFAULT_ORG_ID,
+                zoho_organization_id=name, label=name,
+                created_at=now - timedelta(days=30)))
+        for hours, sls in ((26, "OK"), (2, "FAILED")):
+            began = now - timedelta(hours=hours)
+            session.add(models.SyncRun(
+                organization_id=settings.DEFAULT_ORG_ID, source="test",
+                status="OK" if sls == "OK" else "PARTIAL",
+                started_at=began, finished_at=began + timedelta(minutes=5),
+                notes={COMPANIES_NOTE: {
+                    "SLS": {"status": sls, "error": None},
+                    "4U": {"status": "OK", "error": None},
+                    "UPS": {"status": "OK", "error": None}}}))
+        session.commit()
+    finally:
+        session_gen.close()
+    fresh = _daily(client)["freshness"]
+    assert fresh["behind"] == ["SLS"]
+    assert "The last sync of SLS failed" in fresh["headline"]
+    assert "Every other company is current" in fresh["headline"]

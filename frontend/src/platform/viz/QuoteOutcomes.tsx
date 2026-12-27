@@ -28,7 +28,7 @@ import { useSnackbar } from "notistack";
 import { useMemo, useState } from "react";
 
 import { intelligence } from "../../intelligence";
-import { money } from "../../money";
+import { exactMoney, money } from "../../money";
 import { formatDate } from "../../when";
 import type { QuoteLossReason, QuoteOutcomeStatus } from "../../types";
 import { abilityFor } from "../ability";
@@ -84,7 +84,7 @@ type QuoteRow = {
 };
 
 type AwaitingRow = {
-  quote_id: string; customer_id: string | null; customer_label: string;
+  quote_id: string; reference: string; customer_id: string | null; customer_label: string;
   status: QuoteOutcomeStatus; sent_at: string | null;
   lines: number; value: number; allowed_next: QuoteOutcomeStatus[];
 };
@@ -156,9 +156,13 @@ function OutcomePanel({
   const floor = num(data?.min_decided_quotes);
   const sourcesDiffer = Boolean(data?.sources_differ);
   const unpriced = num(data?.unpriced_quotes);
-  // Decided in the books rather than here: counted in the rate, and named
-  // because a loss with no reason is one the loss mix cannot learn from.
+  // Decided in the books rather than here, wins and losses both.
   const erpDecided = num(data?.erp_decided_quotes);
+  // Named because a loss with no reason is one the loss mix cannot learn from.
+  const unexplained = num(reasons.find((r) => r.reason === "NOT_RECORDED")?.count);
+  // The books record a win far more readily than a loss, so the rate says how
+  // many of their quotes it could not count either way.
+  const unanswered = num(data?.unanswered_in_books);
 
   const sliceRows = useMemo(
     () => (data ? typed<SliceRow>(data[slice]) : null), [data, slice]);
@@ -240,7 +244,8 @@ function OutcomePanel({
               : <PercentageValue value={winRate} digits={0} />}
             sub={winRate == null
               ? `${decided} decided — a rate is not computed until ${floor}`
-              : `${num(data?.won)} won of ${decided} decided`}
+              : `${num(data?.won)} won of ${decided} decided`
+                + (unanswered ? ` · ${unanswered} in the books with no answer, not counted` : "")}
             tip={"Counted per quote, not per line: a customer accepts or declines "
                  + "a whole quote."}
           />
@@ -257,7 +262,7 @@ function OutcomePanel({
           <MetricCard label="Value lost" value={<CurrencyValue value={num(data?.lost_value)} />}
                       sub={[
                         unpriced ? `${unpriced} decided quote${unpriced === 1 ? "" : "s"} had no priced lines` : "",
-                        erpDecided ? `${erpDecided} decided in the books, reason not recorded` : "",
+                        unexplained ? `${unexplained} with no reason recorded` : "",
                       ].filter(Boolean).join(" · ") || undefined} />
         </Box>
       </Stack>
@@ -321,7 +326,7 @@ function OutcomePanel({
               height={Math.min(420, 100 + awaiting.length * 44)}
               columns={[
                 text<AwaitingRow>("customer_label", "Customer", { minWidth: 200 }),
-                text<AwaitingRow>("quote_id", "Quote", { flex: 0.6, minWidth: 130 }),
+                text<AwaitingRow>("reference", "Quote", { flex: 0.6, minWidth: 130 }),
                 {
                   field: "status" as never, headerName: "State", width: 110,
                   cellRenderer: (p: { data?: AwaitingRow }) => (p.data ? (
@@ -366,7 +371,8 @@ function OutcomePanel({
       </Paper>
 
       <Paper variant="outlined" sx={{ p: 2 }}>
-        <SectionHeader level="widget" title="Every decided quote" />
+        <SectionHeader level="widget" title="Every decided quote"
+                       sub={erpDecided ? `${erpDecided} of these decided in the books.` : undefined} />
         <Box sx={{ mt: 1.5 }}>
           <DataGrid<QuoteRow>
             ariaLabel="Decided quotes"
@@ -442,8 +448,8 @@ function PricingPanel({ session }: { session: PlatformSession }) {
   const columns = useMemo<ColDef<ComparisonRow>[]>(() => [
     text<ComparisonRow>("product_label", "Item", { minWidth: 220 }),
     text<ComparisonRow>("quantity_band", "Quantity band", { flex: 0.5, minWidth: 140 }),
-    numeric<ComparisonRow>("won_median_price", "Wins at", money, { width: 130 }),
-    numeric<ComparisonRow>("lost_median_price", "Lost at", money, { width: 130 }),
+    numeric<ComparisonRow>("won_median_price", "Wins at", exactMoney, { width: 130 }),
+    numeric<ComparisonRow>("lost_median_price", "Lost at", exactMoney, { width: 130 }),
     {
       ...numeric<ComparisonRow>("gap_pct", "Gap", (v) => `${(v * 100).toFixed(1)}%`,
                                 { width: 140 }),

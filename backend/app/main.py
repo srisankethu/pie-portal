@@ -6,12 +6,15 @@ with role-gated economics.
 """
 from __future__ import annotations
 
+import json
 import logging
 import os
 import uuid
 from contextlib import asynccontextmanager
 
 from fastapi import Depends, FastAPI, Request, Response, status
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.middleware.cors import CORSMiddleware
 
@@ -38,13 +41,16 @@ from .routers import (accounts, admin, ai_settings, api_keys, approvals,
 logs.configure()
 log = logging.getLogger("pie_portal")
 
-# Fail fast in production if the auth-signing secret was never overridden — the
-# default is public, so a stale default would let anyone forge a valid token for
-# any user/role (full cost/margin access). Refuse to boot rather than run open.
-if settings.is_production and settings.AUTH_SECRET == "dev-secret-change-me":
+# Fail fast in production on an auth-signing secret somebody else could know —
+# published here, or short enough to guess — because it would let anyone forge a
+# valid token for any user/role (full cost/margin access). Refuse to boot rather
+# than run open. The value itself never goes in the message.
+if settings.is_production and settings.auth_secret_fault:
     raise RuntimeError(
-        "AUTH_SECRET is still the development default in a production environment. "
-        "Set AUTH_SECRET to a strong, secret value before starting."
+        f"AUTH_SECRET {settings.auth_secret_fault}, which a production environment "
+        "does not start with. Generate one with:\n"
+        "  python3 -c \"import secrets; print(secrets.token_urlsafe(32))\"\n"
+        "and set AUTH_SECRET to it before starting. Everyone signs in again once."
     )
 
 # Same reasoning, for the key that encrypts every organization's Zoho client
@@ -245,6 +251,19 @@ _openapi = None if settings.is_production else "/openapi.json"
 app = FastAPI(title="PIE — Commercial Decision Platform", version="0.1.0",
               lifespan=lifespan,
               docs_url=_docs, redoc_url=_redoc, openapi_url=_openapi)
+
+@app.exception_handler(RequestValidationError)
+async def refused_request(request: Request, exc: RequestValidationError) -> JSONResponse:
+    """The framework's own 422, in JSON it can always write.
+
+    It quotes back what was sent, and ``NaN`` and ``Infinity`` are values
+    Python's JSON reader takes and its writer refuses — so correctly refusing
+    one as a price ended in a server error.
+    """
+    said = json.dumps(jsonable_encoder(exc.errors()))
+    return JSONResponse(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                        content={"detail": json.loads(said, parse_constant=str)})
+
 
 @app.exception_handler(Exception)
 async def unhandled_error(request: Request, exc: Exception) -> JSONResponse:

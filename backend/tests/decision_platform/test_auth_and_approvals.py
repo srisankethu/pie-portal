@@ -10,7 +10,7 @@ The tests that matter here are the ones that fail if any of that comes back.
 """
 from __future__ import annotations
 
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 
 import pytest
@@ -27,6 +27,7 @@ from app.passwords import hash_password, verify_password
 from app.routers import admin, approvals as approvals_router, decisions, platform_auth
 from app.routers import quote_intelligence
 from app.seed import SEED_PASSWORD, ensure_org_and_users
+from app.store import Line
 
 ORG = "org_pie"
 AS_OF = date.today()
@@ -160,6 +161,30 @@ def test_repeated_bad_logins_are_throttled(client):
         assert s.get(models.User, "usr_owner").login_failures_count >= LOGIN_THROTTLE_THRESHOLD
     finally:
         s.close()
+
+
+def test_a_password_reset_lets_a_locked_out_person_back_in(client):
+    """An owner's only remedy. The right new password answered 429."""
+    from app.authz import LOGIN_THROTTLE_THRESHOLD
+
+    for _ in range(LOGIN_THROTTLE_THRESHOLD):
+        _login(client, SALES, "wrong")
+    assert _login(client, SALES).status_code == 429
+
+    issued = client.post("/api/v1/admin/users/usr_sales/reset-password",
+                         headers=_hdr(client, OWNER)).json()["temporary_password"]
+    assert _login(client, SALES, issued).status_code == 200
+
+
+@pytest.mark.parametrize("failures", [12, 60])
+def test_the_wait_after_failed_sign_ins_stops_growing(failures):
+    """Whoever knows an address can fail against it, so an uncapped wait is a
+    way to keep its owner out. Sixty used to overflow the date instead."""
+    from app import authz
+
+    user = models.User(login_failures_count=failures,
+                       login_failures_last_at=datetime.now(timezone.utc))
+    assert 0 < authz.is_login_throttled(user) <= 15 * 60 + 1
 
 
 def test_login_hashes_even_for_an_unknown_account(client, monkeypatch):
@@ -323,7 +348,32 @@ def _line(price, line_id="L1", qty=100):
             "proposed_price": price}
 
 
+def _put_on_quote(c, price, quote_id="q1", line_id="L1", qty=100):
+    """The line, at this price, on a quote the desk has saved.
+
+    The gate and the request both read the quote and not what is posted at them,
+    so a test that moves a price has to move it where the desk would.
+    """
+    s = c.Maker()
+    row = s.get(models.QuoteDraft, quote_id)
+    if row is None:
+        row = models.QuoteDraft(
+            quote_id=quote_id, organization_id=ORG, customer_id="c1",
+            customer_name="Acme Engineering", salesperson_id="usr_sales",
+            number=f"QB-{quote_id}", sequence=1, reference=f"ref-{quote_id}",
+            lines=[], fields={})
+        s.add(row)
+    line = Line(id=line_id, raw="ITEM-900", reqCode="ITEM-900",
+                reqDesc="CNMG 120408-MP insert", reqQty=qty, rel="EXACT",
+                supplyCode="ITEM-900", candidates=[], outcome="OK",
+                semantics="EXACT", quoted=price, priceSource="USER")
+    row.lines = [ln for ln in row.lines if ln["id"] != line_id] + [line.to_state()]
+    s.commit()
+    s.close()
+
+
 def _snapshot(c, email, price, quote_id="q1", line_id="L1"):
+    _put_on_quote(c, price, quote_id, line_id)
     r = c.post("/api/v1/quote-intelligence/snapshot",
                json={"quote_id": quote_id, "customer": "Acme Engineering",
                      "as_of": AS_OF.isoformat(), "lines": [_line(price, line_id)]},
@@ -333,9 +383,9 @@ def _snapshot(c, email, price, quote_id="q1", line_id="L1"):
 
 
 def _raise(c, email, price, quote_id="q1", line_id="L1", reason="Volume commitment"):
+    _put_on_quote(c, price, quote_id, line_id)
     return c.post("/api/v1/approvals/quote-line",
-                  json={"quote_id": quote_id, "customer": "Acme Engineering",
-                        "line_id": line_id, "product": "ITEM-900", "qty": 100,
+                  json={"quote_id": quote_id, "line_id": line_id, "qty": 100,
                         "proposed_price": price, "reason": reason,
                         "reason_code": "VOLUME_COMMITMENT"},
                   headers=_hdr(c, email))
@@ -538,6 +588,12 @@ def test_the_request_carries_economics_to_the_approver_and_not_to_the_requester(
     sales = client.get(f"/api/v1/approvals/{rid}", headers=_hdr(client, SALES)).json()
     assert "subject" not in sales
     assert sales["summary"] and sales["status"] == "PENDING"
+
+
+def test_the_request_names_the_rate_to_the_paisa_it_was_quoted_at(client):
+    rid = _raise(client, SALES, 135.45).json()["approval_request_id"]
+    body = client.get(f"/api/v1/approvals/{rid}", headers=_hdr(client, SALES)).json()
+    assert "₹135.45" in body["summary"]
 
 
 def test_a_salesperson_cannot_walk_the_price_to_recover_cost(client):
@@ -819,4 +875,45 @@ def test_a_returned_escalation_goes_back_to_the_salespersons_queue(client):
 
     s = client.Maker()
     assert s.get(models.Decision, did).status == DecisionStatus.OPEN.value
+    s.close()
+
+
+def _waiting(client):
+    return [r for r in client.get("/api/v1/approvals",
+                                  headers=_hdr(client, MANAGER)).json()["requests"]
+            if r["kind"] == "DECISION_ESCALATION" and r["status"] == "PENDING"]
+
+
+def test_undoing_an_escalation_takes_the_question_back_too(client):
+    """The card went back to the queue and the request stayed PENDING, asking a
+    manager about something nobody was asking any more."""
+    s = client.Maker()
+    did = _decision(s).decision_id
+    s.commit()
+    s.close()
+    act = f"/api/v1/decisions/{did}/action"
+    client.post(act, json={"action": "ESCALATE"}, headers=_hdr(client, SALES))
+    assert len(_waiting(client)) == 1
+
+    r = client.post(act, json={"action": "REOPEN", "note": "Undone by the user"},
+                    headers=_hdr(client, SALES))
+    assert r.status_code == 200 and r.json()["status"] == "OPEN"
+    assert _waiting(client) == []
+    s = client.Maker()
+    row = s.query(models.ApprovalRequest).filter_by(subject_id=did).one()
+    assert row.status == "WITHDRAWN"
+    s.close()
+
+
+def test_a_salesperson_cannot_take_back_a_managers_escalation(client):
+    s = client.Maker()
+    did = _decision(s).decision_id
+    s.commit()
+    s.close()
+    act = f"/api/v1/decisions/{did}/action"
+    client.post(act, json={"action": "ESCALATE"}, headers=_hdr(client, MANAGER))
+    r = client.post(act, json={"action": "REOPEN"}, headers=_hdr(client, SALES))
+    assert r.status_code == 403
+    s = client.Maker()
+    assert s.get(models.Decision, did).status == DecisionStatus.ESCALATED.value
     s.close()

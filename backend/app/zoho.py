@@ -152,6 +152,27 @@ class SourceCatalogue(Protocol):
         ...
 
 
+#: The details that go on the document, by the key a draft holds each under —
+#: ``quote_fields.BUILTIN``. Named here because what was sent has to be compared
+#: with what the quote says now, and only these were sent.
+DETAIL_KEYS = ("customer_reference", "valid_until", "payment_terms",
+               "delivery_terms", "notes")
+
+
+@dataclass(frozen=True)
+class QuoteDetails:
+    """What the desk filled in about the quote rather than on a line of it.
+
+    ``valid_until`` is apart because a ledger acts on it; the rest is ``note``,
+    the words the customer reads. The customer's own reference is in there and
+    not in the document's reference field: that one holds *ours*, and it is the
+    whole of how a repeated send is recognised (see ``reference`` below).
+    """
+
+    valid_until: Optional[str] = None
+    note: str = ""
+
+
 class QuoteWriter(Protocol):
     """Writing a quote into a source system, whichever system that is.
 
@@ -174,7 +195,8 @@ class QuoteWriter(Protocol):
 
     def create_sales_quotes(self, customer: str, lines: List[dict], *,
                         customer_ref: Optional[str] = None,
-                        reference: Optional[str] = None) -> ZohoEstimate:
+                        reference: Optional[str] = None,
+                        details: Optional[QuoteDetails] = None) -> ZohoEstimate:
         """Create the estimate for ``customer``.
 
         ``customer_ref`` is the customer's id *in the target system* — the Zoho
@@ -186,6 +208,10 @@ class QuoteWriter(Protocol):
         ``reference`` is a caller-stable key for this quote. It is what makes
         the write idempotent: an adapter that finds an estimate already carrying
         it returns that one rather than creating a second.
+
+        ``details`` is passed only to a writer that says ``carries_details``.
+        One that does not is not asked, so the desk can be told what it still
+        has to add by hand rather than find out from the customer.
         """
         ...
 
@@ -208,6 +234,8 @@ class MockZoho:
     suffixes are steered into specific states (zero stock, not-in-books, unknown
     availability) so every line state in the design is reachable with real MM#s.
     """
+
+    carries_details = True
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
@@ -296,7 +324,8 @@ class MockZoho:
 
     def create_sales_quotes(self, customer: str, lines: List[dict], *,
                         customer_ref: Optional[str] = None,
-                        reference: Optional[str] = None) -> ZohoEstimate:
+                        reference: Optional[str] = None,
+                        details: Optional[QuoteDetails] = None) -> ZohoEstimate:
         """Invent an estimate number — once per reference.
 
         ``customer_ref`` is accepted and ignored: there is no ledger here for a
@@ -321,6 +350,7 @@ class MockZoho:
                 self._by_reference[reference] = est
             self._written.append({
                 "reference": reference or "", "document": est, "customer": customer,
+                "details": details or QuoteDetails(),
                 "lines": [dict(ln) for ln in lines], "written_on": date.today()})
             return est
 
@@ -382,12 +412,23 @@ class UnavailableZoho:
 
     def create_sales_quotes(self, customer: str, lines: List[dict], *,
                         customer_ref: Optional[str] = None,
-                        reference: Optional[str] = None) -> ZohoEstimate:
+                        reference: Optional[str] = None,
+                        details: Optional[QuoteDetails] = None) -> ZohoEstimate:
         raise ZohoWriteRefused(self.reason)
 
     @property
     def available(self) -> bool:
         return False
+
+
+#: Why a production deployment that never switched live quoting on reads no
+#: price and creates no document. Read by a salesperson first, so it says what
+#: they can do before it says who can change it.
+QUOTE_BOOKS_OFF = (
+    "Quoting is not connected to the books on this installation, so prices and "
+    "stock are not read from them and a quote cannot be created there. Enter "
+    "the prices yourself, send the quote another way and mark it as sent. "
+    "Whoever runs the installation switches this on with ZOHO_QUOTE_SERVICE=live.")
 
 
 def select_zoho_service(credentials: Optional["ZohoCredentials"] = None,
@@ -397,7 +438,8 @@ def select_zoho_service(credentials: Optional["ZohoCredentials"] = None,
     Mock is the default and stays the default: the test suite, the offline demo
     and a fresh clone all depend on it, and a deployment that has not
     deliberately said ``ZOHO_QUOTE_SERVICE=live`` must never write to a real
-    ledger by accident.
+    ledger by accident. In production that same default is ``off`` rather than
+    the mock (``settings.quote_books``): a real desk quoted the mock's prices.
 
     In live mode, credentials are not optional. Without them there is no book to
     talk to, and the honest answer is ``UnavailableZoho`` carrying why — not the
@@ -406,8 +448,10 @@ def select_zoho_service(credentials: Optional["ZohoCredentials"] = None,
     """
     from .config import settings
 
-    if settings.ZOHO_QUOTE_SERVICE != "live":
+    if settings.quote_books == "stand-in":
         return mock_zoho
+    if settings.quote_books == "off":
+        return UnavailableZoho(QUOTE_BOOKS_OFF)
     if credentials is None:
         return UnavailableZoho(
             reason or "No Zoho connection could be resolved for this quote.")

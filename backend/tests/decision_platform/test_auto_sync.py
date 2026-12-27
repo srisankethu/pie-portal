@@ -126,6 +126,58 @@ def test_tick_does_not_pile_onto_a_running_or_recent_sync(db, queued, monkeypatc
     assert len(queued) == 1
 
 
+def test_pulling_one_company_does_not_put_off_the_others(db, queued, monkeypatch):
+    """The organization's newest run says nothing about a company it did not
+    read. One person refreshing one book every morning kept the automatic sync
+    of the other two from ever coming due."""
+    monkeypatch.setattr(settings, "SYNC_AUTO_HOURS", 24)
+    monkeypatch.setattr(settings, "ZOHO_SOURCE", "api")
+    session = db()
+    _org_with_connection(session)
+    session.add(models.ZohoConnection(connection_id="conn_other",
+                                      organization_id="org_s",
+                                      zoho_organization_id="z2", enabled=True))
+    now = jobs._now()
+
+    def ran(hours_ago, connection_id=None):
+        at = now - timedelta(hours=hours_ago)
+        session.add(models.SyncRun(organization_id="org_s", source="api",
+                                   status="OK", connection_id=connection_id,
+                                   started_at=at, heartbeat_at=at))
+        session.commit()
+
+    ran(20)
+    ran(1, "conn_org_s")
+    org = session.get(models.Organization, "org_s")
+    assert scheduler.tick(session) == 0, "both were read inside the last day"
+    assert scheduler.next_run_at(session, org) == now + timedelta(hours=4), (
+        "the screen names when the company waiting longest comes due")
+
+    session.query(models.SyncRun).delete()
+    ran(25)
+    ran(1, "conn_org_s")
+    assert scheduler.tick(session) == 1, "the other company is a day old"
+
+
+def test_a_company_never_pulled_is_due_whatever_the_others_did(
+        db, queued, monkeypatch):
+    monkeypatch.setattr(settings, "SYNC_AUTO_HOURS", 24)
+    session = db()
+    _org_with_connection(session)
+    now = jobs._now()
+    session.add(models.SyncRun(organization_id="org_s", source="api", status="OK",
+                               connection_id="conn_org_s", started_at=now,
+                               heartbeat_at=now))
+    session.commit()
+    assert scheduler.tick(session) == 0
+
+    session.add(models.ZohoConnection(connection_id="conn_new",
+                                      organization_id="org_s",
+                                      zoho_organization_id="z2", enabled=True))
+    session.commit()
+    assert scheduler.tick(session) == 1
+
+
 def test_an_organization_that_switched_off_stays_off(db, queued, monkeypatch):
     monkeypatch.setattr(settings, "SYNC_AUTO_HOURS", 6)
     session = db()

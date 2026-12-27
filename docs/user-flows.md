@@ -163,9 +163,11 @@ no demo configured → the demo CTA is absent · a deep link (e.g. a shared
 
 **Trigger.** Sign-up card (only reachable when `GET /signup` said enabled).
 **Path.**
-1. Four fields: company, name, work email, password (≥10 chars); optional plan
-   radio built from the server's ladder — the copy states every choice creates
-   the same free account with a full trial.
+1. Company, currency, time zone, name, work email, password (≥10 chars);
+   optional plan radio built from the server's ladder — the copy states every
+   choice creates the same free account with a full trial. The currency is
+   permanent. The time zone is this machine's until changed, and an owner can
+   move it later (§9.2).
 2. `POST /api/v1/signup` → creates Organization + OWNER user + membership,
    starts the 30-day Commercial Intelligence trial, records `requested_plan`
    (granted by nothing — an operator decides via CLI), opens a session, sets
@@ -175,7 +177,8 @@ no demo configured → the demo CTA is absent · a deep link (e.g. a shared
 
 **Branches.** Sign-up off → 404 ("not a door") · >5 sign-ups/hr per address →
 429 · email exists anywhere on the platform → 400 "sign in instead" · weak
-password / blank fields / unknown plan → 400 with the specific sentence · a
+password / blank fields / unknown plan or time zone → 400 with the specific
+sentence · a
 plan above the landing tier is recorded, never charged.
 **Ends.** Signed in as OWNER on `#/` with the checklist · refused on the form ·
 backs out to landing.
@@ -195,7 +198,8 @@ here by session expiry with a notice).
    `replace` — Back never returns to the card.
 
 **Branches.** 5+ consecutive failures on a real account → 429 with exponential
-backoff (checked before the password) · unknown email / wrong password /
+backoff, never more than 15 minutes, which an owner's password reset ends
+(checked before the password) · unknown email / wrong password /
 inactive account / **no active membership anywhere** → one uniform 401
 "Incorrect email or password" · home membership ended but another exists →
 lands in the oldest remaining workspace · `must_change_password` →
@@ -245,8 +249,9 @@ another tab."
 
 **Trigger.** `storage` event on the session key in a tab that did not write it.
 **Path.** Cleared → forget + "You signed out in another tab." notice on the
-sign-in card. Different user → adopt the new session and drop caches; the tab
-re-renders as the new account (a "Signed in as {name} in another tab." notice
+sign-in card. Different user → adopt the new session and drop everything the
+screens had read (signing out drops it too); the tab re-renders as the new
+account (a "Signed in as {name} in another tab." notice
 is recorded but has no renderer inside the signed-in shell, so nothing is
 shown). Same user → no-op.
 **Ends.** Tab signed out · tab re-rendered as the new account · no change.
@@ -312,15 +317,18 @@ deliberately never for a salesperson (a worry with no lever attached).
 until ≤3; then warning. After expiry the notice stays: the locked features are
 named from the server's lists, and "quoting, margin floors and approvals carry
 on — nothing was deleted." The owner-only button records a
-`PlanChangeRequest` (`POST /api/v1/entitlements`) which **grants nothing** — an
-operator decides via `python -m app.entitlements`; the button is then replaced
+`PlanChangeRequest` (`POST /api/v1/entitlements`) which **grants nothing** — the
+scheduled `python -m app.contact alert` tells an operator, who decides via `python -m app.entitlements`; the button is then replaced
 by "You asked to move to {plan} on {date}." Expiry is enforced server-side:
 the decisions/insight surfaces 403 with a plan-shaped message; the quote desk
 keeps working.
 **Branches.** Manager sees the notice without the button · already licensed or
 a request already open → 409 inline · unknown plan → 400 listing tiers ·
 entitlements fetch fails → the banner is silently absent · a second org
-connecting already-trialled books ends the trial early with a stated reason.
+connecting already-trialled books ends the trial early with a stated reason
+(books on a customer's own server are known by that server's address as well as
+the company code, since every Sage X3 calls its folder PROD) · a paid
+subscription → no notice, however long ago the trial ended.
 **Ends.** Absent · counting down · locked with a pending ask · request recorded.
 
 ### 3.13 First-run setup checklist (`#/` home)
@@ -436,7 +444,8 @@ sign-ins this organization owns that reach no company are listed below it with
 a **Remove** each (`DELETE /api/v1/data/credentials/{id}`, confirm dialog).
 Removing a company deliberately leaves its sign-in on file — so reconnecting
 does not mean re-entering a secret — and this is the way out of that retention
-rather than a reversal of it.
+rather than a reversal of it. The rows it synced stay too, and the same company
+connected again carries on with them rather than importing a second copy.
 **Branches.** Zoho rejects the credential → 502 inline · grant sees no
 companies → stated · remove a sign-in something still connects through → 409
 naming the count · remove one another organization owns → 403 · cancel on
@@ -531,9 +540,12 @@ half-filled client pair → the button stays disabled.
 before any insert · double-start → the existing job handed back (in-process
 lock + partial unique indexes; a second click is absorbed) · process dies →
 the next status read reaps the run to FAILED after a 10-min cold heartbeat,
-with "anything written was kept; running it again carries on" · exception
+with "anything written was kept; running it again carries on" · one company of
+several refused → the others are still read; the run ends PARTIAL naming it, and
+its `notes.companies` says how each company's own pull ended · exception
 after rows were written → **PARTIAL**, resumable, amber; FAILED only when
-nothing was written; both offer "Try again" · optional scope refused → not
+nothing was written; both offer "Try again", which re-lists back to the last run
+that finished and so reads what this one did not · optional scope refused → not
 fatal: a `SCOPE_NOT_GRANTED` skip naming scope, endpoint and fix · an unusable
 row (missing item, foreign currency) → a `SyncSkip` with a reason code, never
 silently dropped · fixture source → "Finished cleanly — sample source, not
@@ -565,7 +577,8 @@ an explanation. Out-of-range → 400.
 **Scheduled run (system).** A 60-second ticker in every API process; only the
 holder of the `sync-scheduler` database lease acts. Due orgs are queued through
 the **exact same path a click uses** — same double-start guard, same run row,
-same screens watching it. `since` is always the earliest window the org ever
+same screens watching it. An org is due when the company it pulled longest ago
+is, so refreshing one company by hand does not put off the rest. `since` is always the earliest window the org ever
 covered (Zoho filters by document date; a bill dated the 3rd but entered the
 11th would fall outside a narrower window) — cheap because the resume cursor
 skips unchanged documents. Dispatch is a daemon thread, or a durable queue
@@ -622,9 +635,11 @@ approvals count for the nav badge.
 1. Role-specific title, demo banner, trial notice, and the setup checklist
    above everything until required setup is done.
 2. **Daily** (manager/owner only — half of it is what we owe suppliers):
-   freshness banner (stale sync → warning with a Sync link to `#/data`), then
-   tile bands — *Needs you / At risk / Committed* (weeks control) / *What
-   moved* (date presets) — each tile with count, amount, per-company chips and
+   freshness banner (stale sync → warning with a Sync link to `#/data`; as old
+   as the company synced longest ago, naming any that is behind or whose last
+   sync did not finish), then tile bands — *Needs you / At risk / Committed*
+   (weeks control) / *What moved* (since each company's own previous sync, or
+   date presets) — each tile with count, amount, per-company chips and
    a "Work through these →" link (`GET /api/v1/insight/daily`).
 3. Decision head: "N open decisions · x high · y medium", top-5 cards, "See
    all →" to `#/decisions`.
@@ -636,15 +651,18 @@ approvals count for the nav badge.
 5. Every beat/tile/front names a destination the client resolves through
    `vizPath()` — unknown names land on home.
 
-**Branches.** Decision list fails (non-auth) → `LoadFailed` replaces the whole
-routed area ("a loading failure, not an empty queue") with Retry · any 401 →
+**Branches.** Decision list fails (non-auth) → the screens built on it (Today,
+the list, a decision, the decisions on an account) say so with Retry ("a loading
+failure, not an empty queue"); every other screen is unaffected · the plan
+refuses it (403, an ended trial) → those screens say decisions are not part of
+the plan, and Today still offers the approvals waiting · any 401 →
 auth-loss (§3.6) · SALESPERSON → Daily omitted entirely (not rendered-and-403'd)
 and margin-based beats are absent from the storyboard response, flagged
 `restricted_withheld` · daily fetch error → in-place alert, rest of home still
 renders · zero open decisions → "Nothing waiting" (a statement about evidence,
 not "all clear") · a beat carrying a `simulate` action adds "Model it" →
 `#/simulate?scenario=…`.
-**Ends.** Navigates onward via a beat/tile/drill · reads and stays · LoadFailed
+**Ends.** Navigates onward via a beat/tile/drill · reads and stays · load failure
 · empty queue with storyboard.
 
 ### 5.2 Decision queue → detail → act / dismiss / escalate / undo
@@ -668,7 +686,25 @@ RESTRICTED types excluded.
    reason**, **Escalate to management**, and "Open the account →".
 5. The action modal requires a note for modify and dismiss; "Log decision" →
    `POST /api/v1/decisions/{decision_id}/action {ACT|OVERRIDE|DISMISS|ESCALATE}`.
-6. A snackbar offers **Undo for 9 seconds** → `REOPEN` (itself audited).
+6. A snackbar offers **Undo for 9 seconds** → `REOPEN` (itself audited). Undoing
+   an escalation also withdraws the approval request it raised.
+
+The same four answers are on every decision in Today's queue, which crosses an
+item off only once the server has recorded one: cancelling the note, or a
+refusal, leaves it where it was.
+Approvals sit above them in that queue. An approver's card carries the rate,
+landed cost, margin and line value, and says "Not known" where the server had
+no figure; approving a price below cost asks for the reason there, because the
+server refuses that signature without one.
+
+**What a sync does to a card.** It refreshes a live one and leaves its status
+alone, so VIEWED stays read and ESCALATED stays with its approver. A situation
+that is over — the customer ordered, the balance was paid — closes its card as
+RESOLVED, except an ESCALATED one, which waits for its answer. If it returns,
+the RESOLVED card reopens. A card somebody answered is never reopened by a
+sync: the return is a new card, and so is a balance or order at least twice the
+size it was when they answered. A detector that could not judge a subject, or
+did not run, closes nothing.
 
 **Branches.** Filters match nothing → empty state with "clear a chip" · id not
 in the loaded view → "may have been closed, or belong to somebody else's
@@ -748,7 +784,7 @@ the cost fields.
 | **Opportunities** `#/opportunities` | mgmt | Well-evidenced money headlined (weak evidence excluded, stated); ranked bars (length = money, opacity = evidence) → row click opens the account | — |
 | **Lost revenue** `#/lost-revenue` | mgmt | Total lost vs prior period → causes (STOPPED_BUYING / COST_INCREASE_NOT_PASSED / MARGIN_EROSION / UNEXPLAINED — hatched, "a gap, not guessed at") → up to 5 customer links per cause | — |
 | **Journey** `#/journey` | all | Monthly NEW/RECOVERED/GROWN/STABLE/SHRUNK/LOST bands → band click opens the largest movers grid → customer links; "gone quiet" dormant list below | — |
-| **Simulator** `#/simulate` | mgmt | Scenario radios (price change / lift to a margin floor; `?scenario=` validated against the server list, unknown falls back) → sliders → auto-runs `POST /insight/simulate` → break-even first ("not recoverable" when no volume compensates), Today vs At-your-assumption; blocked scenarios listed with reasons | nothing persisted |
+| **Simulator** `#/simulate` | mgmt | Scenario radios (price change / lift to a margin floor / win back quiet customers, who are the ones the home page counts, valued at what they earned in the last twelve months; `?scenario=` validated against the server list, unknown falls back) → sliders → auto-runs `POST /insight/simulate` → break-even first ("not recoverable" when no volume compensates), Today vs At-your-assumption; blocked scenarios listed with reasons | nothing persisted |
 | **Landscape** `#/landscape` | mgmt | Subject seg (customer×item / item) × vertical (margin / growth) → quadrant scatter with a fenced "no margin on record" rail → quadrant focus mode (axis rescales, warned; table becomes a worklist) → dot drills to account or `stock?item=` | — |
 | **Mix shift** `#/composition` | all | By customer/item × revenue/orders × months → "Biggest shift" in points → small multiples (top six + folded other, footnoted) → customer names link; item names deliberately do not | — |
 | **Rhythm** `#/cadence` | all | Day-of-month wheel + "past their own cycle" grid ("usually every Nd" / "only N orders — no rhythm yet"; Overdue chip only when true) → row opens account | — |
@@ -757,7 +793,7 @@ the cost fields.
 | **Order to cash** `#/order-to-cash` | all (no money) | Stage tiles (ours vs theirs), medians and slow tenth, unmeasured counted by reason, "counted backwards" data-entry findings; measurement rule stated above the grid; deliberately no drills | — |
 | **Cash cycle** `#/cash-cycle` | mgmt | One DIO/DSO/DPO decomposition per legal entity, never pooled (three balance sheets); unstated months are hatched gaps with reasons | — |
 | **Statutory** `#/statutory` | mgmt | MSME watchlist (deadline + basis + urgency + amount at risk) · capture backlog (suppliers worth establishing, ranked) · 194Q crossings — **silent until the org's turnover gate is confirmed in Settings** (the refusal renders; an empty table would read as "nobody crossed") | none on-screen (`PUT /insight/msme-status` is API-only) |
-| **Stock** `#/stock` | all (cost columns mgmt) | KPI cards double as filters + server-defined "narrow to" chips → grid ranked by monthly holding cost (age, cover, state, action, who buys it); `?item=` focus banner from Landscape ("Showing one item", stale ids explained); operational groups below with `empty_means` rendered | — |
+| **Stock** `#/stock` | all (cost columns mgmt) | KPI cards double as filters + server-defined "narrow to" chips → grid ranked by monthly holding cost, or by longest unsold for a salesperson, who is not shown that cost unless an owner turns it on in Settings (age, cover, state, action, who buys it); `?item=` focus banner from Landscape ("Showing one item", stale ids explained); operational groups below with `empty_means` rendered | — |
 | **Return on stock** `#/gmroi` | mgmt | Window sentence leads (stock history starts at first snapshot) → multiples (2.40×, never a percent) by item/brand; a missing figure carries one of four distinct reason chips — a measured zero is a finding, missing evidence is a job | — |
 | **Suppliers** `#/supply` | mgmt | Spend concentration (tail never folded — every supplier has a phone number), evidence-gated footnotes (lead times, credit-note rates) → "Open orders, oldest first" chase list with ageing highlights | — |
 | **Bonds** `#/bonds` | all (supplier half mgmt) | 0–100 bond strip (dot size = money, colour = movement, amber ring = unmeasurable) with month playback and per-frame story → dot/row opens the five-facet breakdown → "Open the account"; ledger grid below; unscored relationships counted, never positioned | — |
@@ -852,7 +888,8 @@ LOST; WON and LOST are terminal ("a margin analysis has already counted it").
    only the owner changes or sends it, plus managers and owners where the
    policy flag *Managers and owners may change any quote* is on (default on).
    Anybody else opens it read-only, with a banner naming the owner, and every
-   mutation answers 403 in the owner's name. The owner (or a permitted
+   mutation answers 403 in the owner's name. A **won** quote is closed to
+   everybody (409): it is what the customer accepted. The owner (or a permitted
    manager) hands it over from the header (`PUT /api/v1/quotes/{id}/owner`).
    **Quote details** sit under the header: the organization's fields
    (Settings → Quote fields; built-in customer reference, valid until,
@@ -860,6 +897,10 @@ LOST; WON and LOST are terminal ("a margin analysis has already counted it").
    number / date / choice field), saved per field on commit
    (`PUT /api/v1/quotes/{id}/fields`). Required ones are marked, the missing
    ones named in an alert, and the send refuses by name until they are filled.
+   The built-in ones are written on the document the send makes — the date as
+   its expiry, the rest as its notes, under the organization's own labels — and
+   the send says so where a book cannot take them. A custom field stays in the
+   app.
 3. The customer is chosen when the desk knows — before or after the RFQ is
    pasted — through the **customer picker** (server-side debounced search of
    the directory, `GET /api/v1/accounts?q=…&connection_id=…`, narrowed to the
@@ -905,13 +946,19 @@ list · removed.
 2. `POST /api/v1/quotes/{id}/intake`: the org's AI provider reads the text
    into rows; **any** failure falls through to the regex splitter, so the
    worst case is the pre-AI behaviour. If a model was called at all, an
-   `AI_CALL` audit row is appended either way. The splitter tries quantity
-   patterns strongest-first and caps a bare trailing number at 4 digits so
-   "DNMG 150608" is not read as qty 150608; a line whose quantity could not be
-   read is flagged **proposed** ("assumed 1") rather than silently defaulted.
+   `AI_CALL` audit row is appended either way. The splitter reads a pasted
+   table by its columns (and its heading row, if it has one), takes a number
+   against a unit word over any other on the line, and caps a bare trailing
+   number at 4 digits so "DNMG 150608" is not read as qty 150608; a line whose
+   quantity could not be read, or where another number could be it, is flagged
+   **proposed** ("assumed 1") rather than silently defaulted.
 3. Each line resolves through pie-parser with the org's equivalence bands,
    confirmed code mappings, and the customer's cross-connector identity scope:
-   AUTHORITATIVE → EXACT auto-selected · the engine's own single-candidate
+   AUTHORITATIVE → EXACT auto-selected · an exact item number with more on the
+   line → that item where the rest is its own description, grade or brand,
+   otherwise abstain with it as the first choice (a different item is selected
+   only for "same as X but Y", and only where it is X with Y) · the engine's own
+   single-candidate
    NEEDS_REVIEW → AMBIGUOUS with a confirmable `identityCandidate` ·
    AMBIGUOUS/CONFLICT → abstain with options · ranked suggestions → top becomes
    the supply with rel from the org's score bands (TECH/COMPAT/POSSIBLE) ·
@@ -988,7 +1035,7 @@ NO PRICE · NOT IN BOOKS · BOOKS OFFLINE · UNRESOLVED · AMBIGUOUS · PIE OFFL
 
 **Branches.** No lines → "Paste an RFQ to start" · filter matches nothing →
 reset button · viewport <700 px → cards replace the grid (always-open price
-field, tap opens the drawer) · create-item without a supply product → 400.
+and quantity fields, tap opens the drawer) · create-item without a supply product → 400.
 **Ends.** Line confirmed · deleted · item created (auto-priced at list) ·
 CREATE FAILED held on the line.
 
@@ -1025,12 +1072,17 @@ with the engine's notes · PIE_DOWN/AMBIGUOUS cells read "awaiting PIE" /
 ### 7.5 Price lines and discount
 
 **Path.**
-1. "Quoted ₹" is the one editable cell (F2/double-click; Enter commits, Tab
-   moves down, Escape abandons; clearing sets NO PRICE). The "list" chip marks
+1. The rate and the quantity are the editable cells (F2/double-click; Enter
+   commits, Tab moves down, Escape abandons; clearing the rate sets NO PRICE,
+   clearing the quantity leaves it as it was). A quantity is a whole number of
+   at least one; changing it keeps the product and the rate, and ends an
+   approval given for the old one. A refused change goes back to the saved
+   number. The "list" chip marks
    rates nobody has priced; typing sets `priceSource=USER`.
 2. The sticky summary bar shows Subtotal with honesty caveats ("N not priced ·
    M still at list"), the tax line (a single rate only when every priced line
-   shares one; assumed-default lines are counted, not hidden), and the total.
+   shares one; assumed-default lines are counted, not hidden), and the total,
+   which says how many lines have no tax on them where nobody has set a rate.
 3. Selecting lines offers "Apply 10% discount" — off the **current** rate, so
    repeated presses compound downward and can never raise a price; lines with
    no rate fall back to list; lines with neither are skipped and not counted.
@@ -1080,16 +1132,25 @@ OTHER) + optional note. Two shapes:
   snapshot (nothing browser-computed is persisted) into the append-only
   `quote_decisions` trail and opens/refreshes the DRAFT outcome row.
 - **Request approval** (`requires_approval`) → snapshot first, then
-  `POST /api/v1/approvals/quote-line`. The server re-assesses at the line's
-  stored cost (never the request body), refuses 400 "within policy" when the
-  exception no longer fires, and computes the authority: **below cost →
-  OWNER**, otherwise manager per policy.
+  `POST /api/v1/approvals/quote-line`. The request is about the line as it is
+  saved, never what the body says: a price or quantity in the body that differs
+  from the saved line is refused 409, an unknown quote or line 404. The server
+  refuses 400 "within policy" when nothing on the line needs signing, and
+  computes the authority: **below cost, or given away at ₹0 → OWNER**, otherwise
+  manager per policy.
+
+What needs signing is one rule (`commercial/approval_rule.py`), judged on one
+cost: one entered on the line, else the latest bill, else the item card. A cost
+the desk enters cannot lower the bar below the cost on record; management's can.
+Where nothing is on record, a priced line needs approval at any price
+(NO_COST_BASIS), whether or not the desk has typed a cost — a manager signs it,
+or records the cost and the floors judge it.
 A live banner tracks the request (PENDING / APPROVED / REJECTED /
 CHANGES_REQUESTED + note) — re-fetched on every quote change, so an approval
 granted in another tab appears without reload. Re-pricing back within policy
 **auto-withdraws** a now-unneeded pending request; conversely an approval
-covers the price it was granted at — a lower re-price un-covers it and the
-gate re-blocks.
+covers the item, quantity and price it was granted at — a lower price, another
+quantity, a different item or a higher cost un-covers it and the gate re-blocks.
 **Branches.** No price yet → "Set a price first" · a salesperson snapshotting
 a quote another desk holds → uniform 404 (first save attributes the quote;
 strangers' quotes are refused indistinguishably).
@@ -1119,9 +1180,9 @@ failed to create still has to name it.
    so the gate judges every quote actually sent.
 4. **Approval gate** — any line needing approval without a covering APPROVED
    request → 403 with the reason ("price changed since approval" after an
-   uncovered re-price). The gate also folds in the screen's own below-floor
-   lines (screen margin uses catalogue cost; the assessment uses bill cost —
-   the parameter closes the gap).
+   uncovered re-price). Judged from the lines on the quote as they stand, by the
+   same function the screen's window, the quote list and the request read, so a
+   line taken off the quote takes its block with it.
 5. **Idempotency and revisions** — a fingerprint of (supply : qty : rate) per
    line is compared against the newest persisted document row (survives
    restarts): unchanged content answers "already covers this quote", creating
@@ -1256,6 +1317,13 @@ no listing because it is not a quote. "New quote" from inside the builder opens
 another form; where the one already open is unsaved it is discarded first, with
 the same question Cancel asks. A blank form left untouched for a day is swept up
 the next time that person opens one — a form with anything in it never is.
+
+**Two changes at once.** A save compares the quote as the request read it with
+the quote as it stands (`quote_merge`), so changes to different lines — or to
+different facts about one line — are both kept, however long either took. Where
+both changed the same thing, or one moved a line to another product while the
+other priced it, the second is refused with a 409 naming the line, nothing of it
+is written, and the screen re-reads the quote.
 ---
 
 ## 8. The outcome and value loop
@@ -1304,7 +1372,8 @@ sitting on the Unanswered worklist as a question nobody could answer. The
 deletion sweep covers quotes now, under the three guards it has always
 applied — only a listing that ran to its end, only inside the window the pull
 actually covered, and only this connected company's documents. The header goes
-and its lines with it.
+and its lines with it. Sales orders, purchase orders, payments both ways and
+credits follow the same rule, with whatever they had settled.
 
 **What a sync may never delete is the outcome a person recorded.** Why a quote
 was lost and who took it is a fact somebody entered, not something derived
@@ -1360,7 +1429,12 @@ workspace list's WON/LOST readiness:
 Derived on every read, never written back: the sync still never opens
 `quote_outcomes`, a re-sync cannot change a recorded reason, and nothing invents
 a reason the ERP does not hold. Won & lost names the ERP-decided count beside
-the unpriced one ("N decided in the books, reason not recorded"). Before this
+the unpriced one ("N decided in the books, reason not recorded"). It counts every
+quote the ERP decided, including one raised there that nobody here ever touched
+(`quote_book.decided_only_in_the_erp`), and says how many of the books' quotes
+have no answer either way, because the books record a win far more readily than a
+loss. The price comparison under it and the value ledger read the same outcome of
+record; the ledger's rows move on the next sync, which re-runs detection. Before this
 each reader computed its own answer from the human table alone, which is how a
 quote the customer had accepted in Zoho stayed "awaiting an answer" on one
 screen while the ERP tab counted it won.
@@ -1544,6 +1618,25 @@ Managers see the toggles disabled ("a manager who could widen their own
 authority would not have any"). The first-ever read creates the policy row
 with enforcement **on** by default.
 
+Under them, **ERP fields shown to sales** lists every custom field the ERP puts
+on its own quotes, with how many quotes carry it and one value. Each is off
+until an owner switches it on (`PUT /api/v1/admin/erp-fields`): one of them may
+hold a cost, and its name does not say so. Managers and owners always see all of
+them on the quote; a salesperson sees the branch and the ones switched on.
+
+At the top of the same screen, **Company** holds the time zone, the country, and
+the name and rate of the sales tax (`PUT /api/v1/admin/company`, all four at
+once). Managers read them. The time zone decides which day, month and year an
+order falls in; figures already computed move at the next sync. The country is
+what the statutory screens gate on. The tax applies to a quote line the books
+hold no rate for. A company that has set none falls back on `SALES_TAX_RATE`
+where whoever runs the installation set it; otherwise an Indian one, by its
+country or by keeping its books in rupees, gets 18% GST, and any other gets no
+tax and a note saying so on every quote it is missing from. The currency is
+shown and cannot be changed: every stored amount is in it. A check on a
+connection fills in the time zone and country the ERP reports where nobody has
+set them, and never replaces one.
+
 ### 9.3 Owner edits the margin policy (versioned)
 
 **Path.**
@@ -1585,10 +1678,18 @@ on an open request is **Withdraw**. The quote's send button pre-reads the same
 gate the send enforces (`GET /api/v1/approvals/quotes/{id}/gate`). After
 CHANGES_REQUESTED, re-pricing and asking again **reuses the same request**
 (back to PENDING, thread appends RESUBMITTED) — no duplicate queue items.
+A line that changes *after* it was asked about — price lowered, quantity or
+item changed, a cost typed — stops reading "waiting" and offers to ask again:
+the answer on its way is about the line as it was (`waiting_line_ids` on the
+gate).
 **Branches.** Within policy at raise time → 400, nothing created · re-priced
-back within policy → the open request auto-withdraws ("no longer required") ·
-approval granted then price lowered → the gate re-blocks ("price changed since
-approval" — an approval is for a number, not a line) · opening someone else's
+back within policy, or a manager records the cost nobody had → the open request
+auto-withdraws ("no longer required") ·
+approval granted then price lowered, quantity or item changed, or cost risen →
+the gate re-blocks ("price changed since approval" — an approval is for a price
+on a quantity of an item, not for a line) · the desk types a different cost →
+re-blocks whatever the figure, because lapsing only above the cost on record
+would say what that cost is · opening someone else's
 request → 403; foreign org → 404 · withdrawing someone else's → 403.
 **Ends.** APPROVED (gate opens at that price) · REJECTED with note ·
 CHANGES_REQUESTED (resubmit) · WITHDRAWN (by hand or automatically) · refused
@@ -1694,7 +1795,9 @@ in the console):
   too) and what survives in plaintext; stage 2 requires typing the org id
   exactly plus a ≥10-char reason. `POST /api/v1/trust/erasure` destroys the
   key and returns a **signed receipt** (re-verified on every later read)
-  attesting both halves. Idempotent — a second call returns the existing
+  attesting both halves. It also switches the connections to the books off: no
+  sync starts again, by hand or on the schedule, and one already running stops
+  at its next step, because a pull would read the names back in. Idempotent — a second call returns the existing
   status; an id mismatch → 400 with nothing changed. A receipt whose
   `key_destroyed` is false renders "that is a defect — report it."
 
@@ -1709,7 +1812,12 @@ chain, not the returned page), `…/audit/verify` (the pollable check — report
 the first break or a clean bill), `…/audit/export` (JSON or CSV carrying every
 signed field so a third party can recompute the hashes without the vendor).
 Owner-only is load-bearing: the chain carries margin-policy transitions, and a
-per-role filtered chain would not verify.
+per-role filtered chain would not verify. Besides sign-ins, approvals and API
+keys it records every edit to the margin and approval policies
+(`POLICY_CHANGED`, both sides of each field), who was given access and what
+changed about it (`MEMBER_ADDED`, `MEMBER_CHANGED`), a password reset
+(`PASSWORD_RESET`, never the password), a change to where the company is or what
+tax it charges (`COMPANY_CHANGED`) and an erasure (`ORGANIZATION_ERASED`).
 **Ends.** Clean verdict · a named first break (an incident) · export
 downloaded · 403 for any non-owner.
 ---
@@ -1928,10 +2036,14 @@ shims, are mounted but are not flows and are not listed here.
 | PATCH | `/api/v1/admin/policy` | owner | Toggle the six policy flags (require_approval_for_quotes, below_cost_requires_owner, require_approval_below_review_floor, managers_may_edit_any_quote,… |
 | GET | `/api/v1/admin/quote-fields` | manager+ | The organization's quote-level field definitions, kinds, and whether the caller may edit them |
 | PUT | `/api/v1/admin/quote-fields` | owner | Replace the field list in order; a field left out is hidden, never deleted; 400 names a definition that cannot be rendered |
+| GET | `/api/v1/admin/company` | manager+ | The company's currency, time zone, country and sales tax, null where nobody has said, and the zone its days are measured in now |
+| PUT | `/api/v1/admin/company` | owner | Replace time zone, country and sales tax together; 400 names the one that cannot be kept; audited COMPANY_CHANGED |
+| GET | `/api/v1/admin/erp-fields` | manager+ | The custom fields the ERP puts on its own quotes, with how many quotes carry each, one value, and whether a salesperson is shown it |
+| PUT | `/api/v1/admin/erp-fields` | owner | Say which of them a salesperson is shown; 400 names a field no quote carries; audited ERP_FIELDS_SHOWN |
 | GET | `/api/v1/admin/users` | manager/owner | List all members of the org (ended memberships included, greyed in UI); returns roles list and can_manage (true only for OWNER) |
 | POST | `/api/v1/admin/users` | owner | Add a member: create identity (409 if email exists anywhere) + membership; temporary password returned exactly once; must_change_password set |
 | PATCH | `/api/v1/admin/users/{user_id}` | owner | Change name/role/active(login)/member(this-org membership); refuses self role-change, self-deactivation, self-removal, and orphaning the last active… |
-| POST | `/api/v1/admin/users/{user_id}/reset-password` | owner | Issue a new temporary password (returned once), set must_change_password, and retire the account's existing sessions via password_changed_at |
+| POST | `/api/v1/admin/users/{user_id}/reset-password` | owner | Issue a new temporary password (returned once), set must_change_password, end any wait for failed sign-ins, and retire the account's existing sessions via password_changed_at |
 | PUT | `/api/v1/ai/active` | owner | Choose which provider runs the AI layer; empty string restores the deployment default; 400 if unusable |
 | GET | `/api/v1/ai/providers` | owner | BYOK view: active choice, environment provider, per-provider key-on-file/last-4 hint/model/env-key-present; plaintext key never returned |
 | PUT | `/api/v1/ai/providers/{provider}` | owner | Save/rotate an org API key (encrypted, write-only) and optional model; 404 unknown provider |
@@ -1984,17 +2096,17 @@ shims, are mounted but are not flows and are not listed here.
 | POST | `/api/v1/data/catalog/companies/{connection_id}/catalogues/{catalogue_key}/sources/{source_key}/propose-decoder` | owner | Read one stored file and propose a decoder built for it alone: its descriptions clustered into shapes, a pattern induced per shape and validated over every row, each captured group measured, and the groups the file's own text settles named. The rest come back with their evidence and the slots they could be. Proposes and returns; saves nothing |
 | POST | `/api/v1/data/catalog/companies/{connection_id}/catalogues/{catalogue_key}/sources/{source_key}/analyze` | owner | Analyse one stored file again from its bytes: every shipped rule set over its first rows, the parser's own counts for each, and a fresh proposal beside the file. A saved config stays saved |
 | DELETE | `/api/v1/data/catalog/companies/{connection_id}/catalogues/{catalogue_key}/sources/{source_key}` | owner | Stop building from one file. Superseded rather than deleted, and the built catalogue is left alone — it goes out of date, because rebuilding here would replace what a company resolves against as a side effect of tidying a file list |
-| GET | `/api/v1/data/catalog/aliases` | manager, owner | What the system remembers for this organization's customers: every active phrase alias — the customer's words and the product a person quoted for them — newest first, with the customer named. Read by managers because it is the sales team's own vocabulary; retiring is an owner's act |
-| DELETE | `/api/v1/data/catalog/aliases/{alias_id}` | owner | Stop offering one remembered phrase. Deactivates and audits; never deletes, and answers 404 alike for another tenant's row and an already-retired one |
+| GET | `/api/v1/data/catalog/aliases` | manager, owner | What the system remembers for this organization's customers: every confirmed code (`kind: code`, resolves on its own) and every active phrase alias (`kind: phrase`, only offered) — the customer's words and the product a person quoted for them — newest first, with the customer named. Read by managers because it is the sales team's own vocabulary; retiring is an owner's act |
+| DELETE | `/api/v1/data/catalog/aliases/{alias_id}` | owner | Forget one remembered phrase or confirmed code; a code is then asked about again. Deactivates and audits; never deletes, and answers 404 alike for another tenant's row and an already-retired one |
 | GET | `/api/v1/data/catalog/retrieval-report` | manager, owner | How the suggestion layers are doing, counted from this organization's stored quotes: how many of a person's choices took a record found beneath the ranking, how many were typed in with nothing offered, and how much has been learned — with the thresholds the next investments wait on printed beside the numbers |
 | POST | `/api/v1/data/catalog/companies/{connection_id}/catalogues/{catalogue_key}/build` | owner | Decode every file this catalogue holds, each through its own saved decoding config, merged after the parse and de-duplicated by part number (newest file wins, overlaps counted), then refresh the union the company resolves against (newest build wins a part number two catalogues both claim, counted). Refused by name when any file has no saved config — nothing decodes through a default. Synchronous — the response carries the finished result, so there is no job to poll |
 | GET | `/api/v1/data/credentials` | owner | Every Zoho grant this org may connect through, with used_by and sharing info |
 | GET | `/api/v1/data/credentials/{credential_id}/organizations` | owner | Live list of Zoho companies one grant reaches, marked already_connected (502 if Zoho rejects it) |
 | POST | `/api/v1/data/credentials/{credential_id}/share` | owner | Full-replace which other organizations may connect through this grant |
 | DELETE | `/api/v1/data/credentials/{credential_id}` | owner | Remove a sign-in nothing is connected through; 409 while any connection still uses it, 403 unless this org owns it |
-| GET | `/api/v1/data/status` | signed-in | Connection state headline, auto_sync, last_sync run dict, per-company coverage, live sync state, read-model counts, can_sync/can_manage_connection |
+| GET | `/api/v1/data/status` | signed-in | Connection state headline, auto_sync, last_sync run dict, per-company coverage, live sync state, read-model counts, can_sync/can_manage_connection. A salesperson's unresolved lines carry no quantity, value or supplier name |
 | GET | `/api/v1/data/sync` | signed-in | Sync state for polling: active run(s), busy_connections, last, last_successful_at, can_start |
-| POST | `/api/v1/data/sync` | manager/owner | Queue a pull (since/full/connection_id) → 202; returns the existing job instead of erroring on overlap; 503 if sync_runs schema is behind |
+| POST | `/api/v1/data/sync` | manager/owner | Queue a pull (since/full/connection_id) → 202; returns the existing job instead of erroring on overlap; 503 if sync_runs schema is behind, 409 once the company has been erased |
 | GET | `/api/v1/data/sync-runs/{sync_run_id}/log` | manager/owner | The run's own log page (after_seq cursor, problems_only filter, next_seq, note explaining an empty log) |
 | GET | `/api/v1/data/sync-runs/{sync_run_id}/log.txt` | manager/owner | Whole log as a downloadable text file with header (status, error) |
 | GET | `/api/v1/data/sync-runs/{sync_run_id}/skipped` | manager/owner | Every skipped row of one run (org-scoped; 404 across tenants) with completeness note |
@@ -2032,7 +2144,7 @@ shims, are mounted but are not flows and are not listed here.
 | POST | `/api/v1/identity/{kind}/unlink` | owner | Split a record onto its own fresh identity; record itself unchanged |
 | GET | `/api/v1/identity/{kind}/{identity_id}` | manager/owner | One identity with records and full action history; foreign/unknown → 404 |
 | PATCH | `/api/v1/identity/{kind}/{identity_id}` | owner | Rename (label) an identity; empty label reverts to the derived display name |
-| PUT | `/api/v1/insight/account-owners` | manager/owner | Assign an account to a salesperson (overrides the Zoho-invoice fallback) |
+| PUT | `/api/v1/insight/account-owners` | manager/owner | Assign an account to a salesperson (overrides the Zoho-invoice fallback); its live alerts go with it |
 | DELETE | `/api/v1/insight/account-owners/{customer_id}` | manager/owner | Withdraw an assignment (falls back to Zoho's salesperson) |
 | GET | `/api/v1/insight/bonds` | signed-in | Bond scores, five facets, monthly frames for playback, unscored reasons |
 | GET | `/api/v1/insight/cadence` | signed-in | Day-of-month order wheel + per-customer own-cycle overdue |
@@ -2069,8 +2181,8 @@ shims, are mounted but are not flows and are not listed here.
 | GET | `/api/v1/insight/quote-pricing` | manager/owner | Losing vs winning median price per item/quantity band, margin on wins vs losses, gap vs the customer's own price history — the margin behind the… |
 | GET | `/api/v1/insight/revenue-flow` | signed-in | Revenue waterfall buckets with top movers for drill |
 | GET | `/api/v1/insight/schemes` | manager/owner | Target wall: progress vs pace, secured/at-stake scheme value, projection or refusal |
-| GET | `/api/v1/insight/self-funding` | owner | Retained PAT vs revenue growth per entity; blocked until each entity's figure is confirmed |
-| POST | `/api/v1/insight/simulate` | manager/owner | Run PRICE_CHANGE / MARGIN_FLOOR scenario; deterministic, same inputs same answer |
+| GET | `/api/v1/insight/self-funding` | owner | Retained PAT vs revenue growth per entity; blocked until each entity's figure is confirmed and its sales are on file from the start of the earlier year |
+| POST | `/api/v1/insight/simulate` | manager/owner | Run PRICE_CHANGE / MARGIN_FLOOR / CUSTOMER_RECOVERY scenario; deterministic, same inputs same answer |
 | GET | `/api/v1/insight/simulate/scenarios` | manager/owner | Which scenarios can run, and which are blocked on data with reasons |
 | GET | `/api/v1/insight/stock` | signed-in | Shelf: KPIs, server-defined filters, per-item drain/health/buyers, operational groups, unavailable list |
 | GET | `/api/v1/insight/storyboard` | signed-in | Home briefing beats: what changed / why / where to go |
@@ -2079,7 +2191,7 @@ shims, are mounted but are not flows and are not listed here.
 | PUT | `/api/v1/insight/targets` | manager/owner | Create/update a principal target with scheme slabs |
 | DELETE | `/api/v1/insight/targets/{target_id}` | manager/owner | Delete a target |
 | POST | `/api/v1/insight/tenders` | manager/owner | Record a tender result observation (no frontend consumer found — API-only) |
-| GET | `/api/v1/insight/quote-book` | signed-in | Every quote the connected ERP raised, newest first, with the ERP's own status word beside the WON/LOST/UNRECORDED the sync read off it; counts partition the book and a missing total is reported, never summed as zero. Salesperson narrowed to their own accounts |
+| GET | `/api/v1/insight/quote-book` | signed-in | Every quote the connected ERP raised, newest first, with the ERP's own status word beside the WON/LOST/UNRECORDED the sync read off it; counts partition the book and a missing total is reported, never summed as zero. Salesperson narrowed to their own accounts, and sent the branch and only those custom fields an owner has switched on (Setup → Policy & people → ERP fields shown to sales) |
 | GET | `/api/v1/insight/quote-book/{quote_ref}/lines` | signed-in | What was on one ERP quote, in the order the ERP wrote it; scoped through the book itself so a quote the reader may not see is a 404, and `lines_held` distinguishes a quote with no lines from one whose breakdown has not been pulled |
 | GET | `/api/v1/insight/unrecorded-quotes` | signed-in | Ranked worklist of ERP quotes with no recorded outcome: three server-published groups (PAST_EXPIRY / EXPIRY_NOT_RECORDED / STILL_OPEN), totals over… |
 | GET | `/api/v1/insight/vendor-terms` | manager/owner | Agreed payment terms beside Zoho's, with schedule shift |
@@ -2118,10 +2230,10 @@ shims, are mounted but are not flows and are not listed here.
 | GET | `/api/v1/organizations/current` | signed-in | Current workspace identity: name, currency, timezone, country, caller's role |
 | POST | `/api/v1/organizations/{organization_id}/switch` | signed-in | Open a NEW session against another workspace (old session untouched); returns token, org, name, role |
 | GET | `/api/v1/outcomes` | signed-in | Every visible decision-outcome snapshot with its evaluation (PENDING/REALISED/UNKNOWN) computed on read; optional validated status_filter (400 on… |
-| POST | `/api/v1/quote-diagnosis/assess` | signed-in | Diagnose each line against evidence that was knowable when the quote was written, and record it; a salesperson receives the operations card, a manager the owner report; walk-guards: as_of ±90d, ≤200 lines |
+| POST | `/api/v1/quote-diagnosis/assess` | signed-in | Diagnose each line against evidence that was knowable when the quote was written, and record it; a salesperson receives the operations card, a manager the owner report, and an account the reader may not see answers as a customer nobody knows; walk-guards: as_of ±90d, ≤200 lines |
 | POST | `/api/v1/quote-diagnosis/erp-quote/{quote_ref}` | signed-in, narrowed to the accounts the reader holds | Diagnose a quote the ERP already issued, as of the day it was raised. Takes no lines and no date: both are read from the document, which is what lets it answer for quotes older than `/assess` will — a date a caller supplies is a date a caller can walk, and `erp_quotes` is written by the sync and by no endpoint. Records nothing; 404 rather than 403 on a quote the reader may not see |
 | GET | `/api/v1/quote-diagnosis/quote/{quote_id}` | signed-in | The diagnosis in force for each line of a quote, read from the stored rows rather than recomputed |
-| POST | `/api/v1/quote-diagnosis/{quote_diagnosis_id}/dismiss` | signed-in | Somebody read a card and judged it wrong: an append-only row carrying one of the seven reason codes; the diagnosis is untouched |
+| POST | `/api/v1/quote-diagnosis/{quote_diagnosis_id}/dismiss` | signed-in | Somebody read a card and judged it wrong: an append-only row carrying one of the seven reason codes; the diagnosis is untouched. 404 for a card on a quote the reader may not open |
 | GET | `/api/v1/quote-diagnosis/reasons` | signed-in | The dismissal vocabulary, served rather than duplicated in TypeScript so the front end cannot offer a reason the service refuses |
 | GET | `/api/v1/quote-diagnosis/evaluation` | managers/owners | How each diagnosis code has done against recorded outcomes, and what people dismissed it for — the tuning instrument, computed on read and written nowhere |
 | POST | `/api/v1/quote-intelligence/assess` | signed-in | Whole-quote deterministic assessment: per-line references, exceptions, economics (mgmt), quantity bands, outcome echo; walk-guards: as_of ±90d, ≤200… |
@@ -2152,6 +2264,7 @@ shims, are mounted but are not flows and are not listed here.
 | POST | `/api/v1/quotes/{quote_id}/lines/{line_id}/create-item` | signed-in | Create the supply product in the books; failure returns createItemError and leaves the line CREATE FAILED |
 | GET | `/api/v1/quotes/{quote_id}/lines/{line_id}/options` | signed-in | Ranked supply candidates for one line (the supply drawer's data) |
 | GET | `/api/v1/quotes/{quote_id}/item-search` | signed-in | Find an item by hand: this company's decoded catalogue and its synced ERP item master, searched together and reported separately. Carries no price, cost or margin. Each half says whether it could be searched, so an unsearchable catalogue never reads as "no such item" |
+| POST | `/api/v1/quotes/{quote_id}/lines/{line_id}/quantity` | signed-in | Correct the quantity on one line; a whole number, one or more |
 | POST | `/api/v1/quotes/{quote_id}/lines/{line_id}/price` | signed-in | Set/clear the quoted rate on one line (priceSource USER/LIST) |
 | POST | `/api/v1/quotes/{quote_id}/lines/{line_id}/cost` | signed-in | Set/clear the custom cost price on one line; `null` falls back to the cost on record |
 | POST | `/api/v1/quotes/{quote_id}/lines/{line_id}/supply` | signed-in | Select/revert a supply product; runs the identity-confirmation gate (confirm_proposed_identity) and re-enriches the line; note in response when a… |

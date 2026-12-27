@@ -110,6 +110,10 @@ describe("when it asks again", () => {
     ["a new price", { quoted: 1250 }],
     ["a new quantity", { reqQty: 25 }],
     ["a different supply product", { supplyCode: "2009999" }],
+    // Never sent, and it moves the answer: the server reads its own copy. The
+    // figure is withheld from the desk when management entered it, so the time
+    // it was entered has to be enough on its own.
+    ["a cost entered on the line", { customCostSet: true, customCostAt: "2026-12-01T09:00:00Z" }],
   ])("re-asks for %s", async (_what, change) => {
     const { rerender } = renderHook(
       ({ q }) => useQuoteIntelligence(q, "tok"), { initialProps: { q: quote() } });

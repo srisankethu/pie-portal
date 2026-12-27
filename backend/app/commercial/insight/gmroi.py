@@ -737,7 +737,5 @@ def withheld() -> dict:
         "reason": ("What each line returns on the cash it ties up is gross "
                    "profit divided by what the stock cost, so it is management "
                    "information end to end — there is no version of it with the "
-                   "economics taken out. What a line costs you to keep each "
-                   "month is the number this screen is for, and it is on every "
-                   "row."),
+                   "economics taken out."),
     }

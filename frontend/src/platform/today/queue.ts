@@ -34,7 +34,7 @@
  * **Nothing here computes money.** Every figure is a string the server already
  * rendered or a number it already computed; this file formats and orders.
  */
-import { money } from "../../money";
+import { exactMoney, money } from "../../money";
 import { formatDate, since } from "../../when";
 import { factLabel, factValue, isPrimaryFact, TYPE_LABEL } from "../format";
 import type { Tone } from "../kit";
@@ -62,8 +62,6 @@ export interface QueueAction {
 export interface QueueRow {
   label: string;
   value: string;
-  /** True where the server marked this fact as withheld from this reader. */
-  restricted?: boolean;
 }
 
 export interface QueueItem {
@@ -87,13 +85,18 @@ export interface QueueItem {
   meta: string;
   title: string;
   body: string;
-  /** The headline figure, already formatted, or null where this reader may not
-   *  read it — which is a different thing from there not being one, and the
-   *  screen says which. */
+  /** The headline figure, already formatted, or null where there is none to
+   *  show. `withheld` says which kind of none. */
   cost: string | null;
   costLabel: string;
   costNote?: string;
   rows: QueueRow[];
+  /** The server kept the economics back from this reader's role. Never inferred
+   *  from a missing figure: telling an owner their own number is not for them
+   *  is as wrong as showing it to somebody it is not for. */
+  withheld?: boolean;
+  /** Why the person asking wants it, in their words. */
+  reason?: string | null;
   /** Written by a model from the figures above, where there is one. */
   interpretation?: string | null;
   /** What this item will not answer. Absence of evidence, named. */
@@ -103,8 +106,9 @@ export interface QueueItem {
   /** Set when the item is not this reader's to answer: what is happening
    *  instead, and who it is with. */
   waiting?: string;
-  /** An outcome recorded as lost must say which kind of loss it was. The
-   *  screen asks with these, in place, rather than in a dialog. */
+  /** The question an answer has to come with: which kind of loss a lost quote
+   *  was, or why a price below cost is worth signing. Absent where none is
+   *  needed. The screen asks in place, rather than in a dialog. */
   reasonPrompt?: string;
 }
 
@@ -113,55 +117,48 @@ export interface QueueItem {
 /** What a quote-line approval is about, as the server sends it.
  *
  *  `subject` is `Record<string, unknown>` on the wire and carries cost and
- *  margin — so it is **absent for a salesperson**, not blanked here. Read
- *  defensively: a key that is missing is a key the server withheld or never
- *  had, and both mean the same thing to this file. */
+ *  margin — so it is **absent for a salesperson**, not blanked here. A key that
+ *  is missing is one the server withheld or this kind of request never has, and
+ *  there is no row for it. A key that is null is a figure the server looked for
+ *  and did not find, and an approver is told so: no cost on record is often
+ *  the reason the request exists. */
 function subjectRows(req: ApprovalRequest): QueueRow[] {
   const s = (req.subject ?? {}) as Record<string, unknown>;
   const out: QueueRow[] = [];
-  const push = (label: string, v: unknown, as: "money" | "pct" | "plain") => {
-    if (v === null || v === undefined || v === "") return;
+  const push = (label: string, v: unknown, as: "rate" | "pct" | "plain") => {
+    if (v === undefined) return;
+    if (v === null || v === "") {
+      out.push({ label, value: "Not known" });
+      return;
+    }
     const n = typeof v === "string" ? Number(v) : v;
-    if (as === "money" && typeof n === "number" && Number.isFinite(n)) {
-      out.push({ label, value: money(n) });
+    if (as === "rate" && typeof n === "number" && Number.isFinite(n)) {
+      out.push({ label, value: exactMoney(n) });
     } else if (as === "pct" && typeof n === "number" && Number.isFinite(n)) {
       out.push({ label, value: `${(n * 100).toFixed(1)}%` });
     } else {
       out.push({ label, value: String(v) });
     }
   };
-  push("Item", s.product ?? s.product_label, "plain");
+  push("Item", s.product_ref, "plain");
   push("Quantity", s.qty, "plain");
-  push("Rate asked", s.proposed_price, "money");
-  push("Landed cost", s.unit_cost, "money");
-  push("Margin at that rate", s.proposed_margin, "pct");
-  push("Floor", s.margin_floor, "pct");
-  push("Rate that clears the floor", s.floor_price, "money");
+  push("Rate asked", s.quoted_unit_price, "rate");
+  push(s.cost_desk_only ? "Cost typed by the desk" : "Landed cost", s.unit_cost, "rate");
+  push("Margin at that rate", s.margin, "pct");
   return out;
-}
-
-/** The value held up by this line, where the server sent enough to say so.
- *
- *  Quantity × price is multiplication of two numbers the server computed, not a
- *  commercial figure this file derives: it is the same arithmetic the quote
- *  itself prints on the line, and it is shown only when both arrive. Where
- *  either is missing the item says so rather than rendering a zero. */
-function lineValue(req: ApprovalRequest): string | null {
-  const s = (req.subject ?? {}) as Record<string, unknown>;
-  const qty = Number(s.qty);
-  const price = Number(s.proposed_price);
-  if (!Number.isFinite(qty) || !Number.isFinite(price)) return null;
-  return money(qty * price);
 }
 
 export function approvalItem(req: ApprovalRequest): QueueItem {
   const mine = req.can_decide;
-  const value = lineValue(req);
+  // An escalated decision comes through the same queue and is about no quote.
+  const escalated = req.kind === "DECISION_ESCALATION";
+  const value = req.subject?.line_revenue;
   return {
     id: `approval:${req.approval_request_id}`,
     kind: "approval",
-    kindLabel: req.required_authority === "OWNER"
-      ? "Approval · blocking a quote" : "Approval",
+    kindLabel: escalated ? "Approval · escalated decision"
+      : req.required_authority === "OWNER"
+        ? "Approval · blocking a quote" : "Approval",
     // One group, whichever authority it needs and whoever can answer it: a
     // reader narrowing to approvals wants every price waiting on a person,
     // and their own request sitting under somebody else is the one they most
@@ -175,16 +172,19 @@ export function approvalItem(req: ApprovalRequest): QueueItem {
       .filter(Boolean).join(" · "),
     title: req.title,
     body: req.summary,
-    cost: value,
-    costLabel: "Line value held up",
-    costNote: "the whole quote waits on this",
+    cost: typeof value === "number" ? money(value) : null,
+    costLabel: escalated ? "If left alone" : "Line value held up",
+    costNote: escalated ? undefined : "the whole quote waits on this",
     rows: subjectRows(req),
+    withheld: req.subject === undefined,
     // The reason travels with the request, and it is the half of this a
     // salesperson can see on their own ask.
-    interpretation: req.reason ? `Their reason: ${req.reason}` : null,
+    reason: req.reason,
     limits: [],
     links: [
-      { label: "Open the quote", to: pathFor("quotes", req.subject_id) },
+      escalated
+        ? { label: "Open the decision", to: pathFor("detail", req.subject_id) }
+        : { label: "Open the quote", to: pathFor("quotes", req.subject_id) },
       { label: "Every approval", to: PATH.approvals },
     ],
     actions: mine
@@ -198,6 +198,10 @@ export function approvalItem(req: ApprovalRequest): QueueItem {
       ? undefined
       : req.cannot_decide_reason
         ?? "This one is not yours to answer. It is with whoever can.",
+    // The server refuses the signature without it, for every client.
+    reasonPrompt: mine && req.requires_rationale
+      ? "This price is below what the item cost us. Why is this one worth it?"
+      : undefined,
   };
 }
 
@@ -220,18 +224,30 @@ function factRows(facts: Fact[]): QueueRow[] {
     .map((f) => ({
       label: factLabel(f.label),
       value: factValue(f.label, f.value),
-      restricted: f.restricted,
     }));
 }
 
-/** A decision's own action vocabulary, as verbs.
+/** What a person can answer an open decision with.
  *
- *  The server publishes `actions` per decision; the four keys below are the
- *  ones `ACTION_META` in `PlatformApp` knows how to record, and a key it does
- *  not know is dropped rather than rendered as a button that does nothing. */
-const DECISION_ACTION_TONE: Record<string, QueueAction["tone"]> = {
-  accept: "primary", modify: "ghost", escalate: "ghost", dismiss: "danger",
-};
+ *  The keys are the ones `ACTION_META` in `PlatformApp` records, and the words
+ *  are the ones on the decision's own page. Not `d.actions`: that is what the
+ *  *situation* permits — "push to past buyers" — which the platform lists and
+ *  never picks from, and which is empty for every decision a model read.
+ *
+ *  Accepting needs something to accept, so it is offered only where a
+ *  recommendation came back. */
+function decisionActions(d: DecisionDetail): QueueAction[] {
+  const recommended = d.interpretation?.status === "OK";
+  return [
+    ...(recommended
+      ? [{ key: "accept", label: "Accept the recommendation", tone: "primary" } as const]
+      : []),
+    { key: "modify", tone: "ghost",
+      label: d.origin === "STATE" ? "Record what you did" : "Do something different" },
+    { key: "escalate", label: "Escalate to management", tone: "ghost" },
+    { key: "dismiss", label: "Dismiss with reason", tone: "danger" },
+  ];
+}
 
 export function decisionItem(d: DecisionDetail): QueueItem {
   const label = TYPE_LABEL[d.decision_type] ?? d.decision_type;
@@ -264,9 +280,7 @@ export function decisionItem(d: DecisionDetail): QueueItem {
       { label: "The whole decision, with its trail", to: pathFor("detail", d.decision_id) },
       { label: "The evidence behind it", to: PATH.evidence },
     ],
-    actions: (d.actions ?? [])
-      .filter((a) => a.key in DECISION_ACTION_TONE)
-      .map((a) => ({ key: a.key, label: a.label, tone: DECISION_ACTION_TONE[a.key] })),
+    actions: decisionActions(d),
   };
 }
 

@@ -86,6 +86,11 @@ export function QuoteDetails({ quote, definitions, readOnly, onSave }: {
     }
   };
 
+  // The details that ship with the app go on the customer's document
+  // (`quote_fields.for_document`); one the organization added does not, and
+  // somebody typing into it is entitled to know that.
+  const kept = definitions.filter((d) => !d.builtin).map((d) => d.label);
+
   const filled = definitions.filter((d) => {
     const v = quote.fields[d.key];
     return v !== undefined && v !== null && String(v) !== "";
@@ -174,6 +179,11 @@ export function QuoteDetails({ quote, definitions, readOnly, onSave }: {
           );
         })}
       </Box>
+      {kept.length > 0 && (
+        <Typography variant="caption" color="text.secondary" component="p" sx={{ mt: 1 }}>
+          Kept in this app and not written on the customer's quote: {kept.join(", ")}.
+        </Typography>
+      )}
       </Collapse>
     </Paper>
   );

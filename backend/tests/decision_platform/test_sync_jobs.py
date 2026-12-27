@@ -652,6 +652,138 @@ def test_naming_one_company_still_reads_only_that_one(client, monkeypatch):
     assert set(seen) == {"conn_4u"}
 
 
+def _refusing(monkeypatch, client, *refused: str) -> list[str]:
+    """Every company answers except these, whose sign-in is refused on the first
+    read. Returns the companies read to the end, as they finish."""
+    read: list[str] = []
+
+    class Refused(Empty):
+        def list_contacts(self):
+            raise RuntimeError("invalid_code: the sign-in was refused")
+
+    class Answers(Empty):
+        def __init__(self, connection_id): self.connection_id = connection_id
+
+        def list_items(self):
+            read.append(self.connection_id)
+            return []
+
+    monkeypatch.setattr(
+        "app.ingestion.sync.get_source",
+        lambda session, org, since=None, connection_id=None, **kw: (
+            Refused() if connection_id in refused else Answers(connection_id)))
+    monkeypatch.setattr(jobs, "thread_dispatch", client.inline)
+    return read
+
+
+@pytest.mark.parametrize("refused", ["conn_sls", "conn_4u", "conn_ups"])
+def test_one_refused_sign_in_does_not_stop_the_other_companies(
+        client, monkeypatch, refused):
+    """Separate books behind separate sign-ins. The first refusal used to end the
+    run, so every company after it in the list stopped refreshing, for as long
+    as nobody reconnected the one."""
+    _connect(client, ("conn_sls", "SLS Engineers", True),
+             ("conn_4u", "4U Precision", True), ("conn_ups", "UPS", True))
+    read = _refusing(monkeypatch, client, refused)
+
+    client.post("/api/v1/data/sync", headers=_hdr(client), json={})
+
+    assert set(read) == {"conn_sls", "conn_4u", "conn_ups"} - {refused}
+    s = client.Maker()
+    run = s.query(models.SyncRun).one()
+    label = {"conn_sls": "SLS Engineers", "conn_4u": "4U Precision",
+             "conn_ups": "UPS"}[refused]
+    assert run.status == "PARTIAL", "one company's figures are still the old ones"
+    assert run.error.startswith(f"{label}: ") and "refused" in run.error
+    companies = run.notes[jobs.COMPANIES_NOTE]
+    assert {k: v["status"] for k, v in companies.items()} == {
+        "conn_sls": "OK", "conn_4u": "OK", "conn_ups": "OK", refused: "FAILED"}
+    assert "refused" in companies[refused]["error"]
+    s.close()
+
+
+def test_a_run_no_company_answered_is_a_failed_run(client, monkeypatch):
+    _connect(client, ("conn_sls", "SLS Engineers", True),
+             ("conn_4u", "4U Precision", True))
+    _refusing(monkeypatch, client, "conn_sls", "conn_4u")
+
+    client.post("/api/v1/data/sync", headers=_hdr(client), json={})
+
+    s = client.Maker()
+    run = s.query(models.SyncRun).one()
+    assert run.status == "FAILED"
+    assert {v["status"] for v in run.notes[jobs.COMPANIES_NOTE].values()} == {"FAILED"}
+    s.close()
+
+
+def test_the_item_list_is_read_once_a_day_for_each_company(client, monkeypatch):
+    """The run's mark for it was written and then overwritten with everything
+    else the run had noted, so every sync read the whole catalogue again."""
+    _connect(client, ("conn_sls", "SLS Engineers", True),
+             ("conn_4u", "4U Precision", True))
+    read = _refusing(monkeypatch, client)
+
+    for _ in range(3):
+        client.post("/api/v1/data/sync", headers=_hdr(client), json={})
+
+    assert sorted(read) == ["conn_4u", "conn_sls"]
+    s = client.Maker()
+    runs = s.query(models.SyncRun).all()
+    assert [r.status for r in runs] == ["OK"] * 3
+    [marked] = [r for r in runs if jobs.CATALOGUE_READ_NOTE in r.notes]
+    # Beside it, and lost the same way: how much of this run was a backfill.
+    assert marked.notes["windows_listed_in_full"] > 0
+    s.close()
+
+
+def test_a_pull_cut_short_has_not_read_the_item_list(client, monkeypatch):
+    """Otherwise a refusal half way through the list leaves the items after it
+    out until tomorrow."""
+    _connect(client, ("conn_sls", "SLS Engineers", True),
+             ("conn_4u", "4U Precision", True))
+    tried: list[str] = []
+
+    class Source(Empty):
+        def __init__(self, connection_id): self.connection_id = connection_id
+
+        def list_items(self):
+            tried.append(self.connection_id)
+            if self.connection_id == "conn_4u" and tried.count("conn_4u") == 1:
+                raise RuntimeError("the connection was dropped")
+            return []
+
+    monkeypatch.setattr(
+        "app.ingestion.sync.get_source",
+        lambda session, org, since=None, connection_id=None, **kw: Source(connection_id))
+    monkeypatch.setattr(jobs, "thread_dispatch", client.inline)
+    for _ in range(2):
+        client.post("/api/v1/data/sync", headers=_hdr(client), json={})
+
+    assert sorted(tried) == ["conn_4u", "conn_4u", "conn_sls"]
+
+
+def test_a_full_re_read_clears_the_cursor_of_every_company(client, monkeypatch):
+    """A cursor left standing has its documents skipped as already held, which
+    is the one thing a full re-read is asked not to do. Only the first company's
+    was cleared."""
+    _pulled_connections(client, monkeypatch)
+    _connect(client, ("conn_sls", "SLS Engineers", True),
+             ("conn_4u", "4U Precision", True))
+    s = client.Maker()
+    for connection_id in ("conn_sls", "conn_4u"):
+        s.add(models.IngestedDocument(
+            organization_id=ORG, connection_id=connection_id,
+            doc_type="invoice", doc_id="INV-1",
+            modified_at="2026-01-01T00:00:00Z"))
+    s.commit()
+
+    client.post("/api/v1/data/sync", headers=_hdr(client), json={"full": True})
+
+    s.expire_all()
+    assert s.query(models.IngestedDocument).count() == 0
+    s.close()
+
+
 def test_an_organization_with_no_connections_still_pulls_once(client, monkeypatch):
     """The fixture source in development, and the legacy environment-variable
     credentials. Both want exactly one unattributed pass, which is what an empty
@@ -1040,3 +1172,73 @@ def test_a_salesperson_cannot_read_a_run_log(client):
     r = client.get(f"/api/v1/data/sync-runs/{run_id}/log",
                    headers=_hdr(client, SALES))
     assert r.status_code == 403
+
+
+# ── after an erasure ────────────────────────────────────────────────────────
+def _erase(client) -> None:
+    from app.trust import erasure
+
+    s = client.Maker()
+    erasure.erase(s, ORG, reason="We are leaving the service", actor_user_id="usr_owner")
+    s.commit()
+    s.close()
+
+
+def test_an_erased_company_is_not_pulled_again(client, monkeypatch):
+    """The pull reads customer names back in, in plaintext, under a receipt that
+    says they were destroyed."""
+    from app.ingestion import scheduler
+
+    monkeypatch.setattr(settings, "ZOHO_SOURCE", "api")
+    seen = _pulled_connections(client, monkeypatch)
+    _connect(client, ("conn_sls", "SLS Engineers", True))
+    _erase(client)
+
+    r = client.post("/api/v1/data/sync", headers=_hdr(client), json={})
+    assert r.status_code == 409
+    assert "erased" in r.json()["detail"]
+
+    s = client.Maker()
+    assert s.get(models.ZohoConnection, "conn_sls").enabled is False
+    assert scheduler.tick(s) == 0, "the schedule must leave it alone too"
+    assert s.query(models.SyncRun).count() == 0
+    s.close()
+    assert seen == []
+
+
+def test_switching_a_connection_back_on_does_not_restart_the_pull(client, monkeypatch):
+    from app.ingestion import scheduler
+
+    monkeypatch.setattr(settings, "ZOHO_SOURCE", "api")
+    monkeypatch.setattr(jobs, "thread_dispatch", client.inline)
+    _erase(client)
+    _connect(client, ("conn_new", "SLS Engineers", True))
+
+    assert client.post("/api/v1/data/sync", headers=_hdr(client),
+                       json={"connection_id": "conn_new"}).status_code == 409
+    s = client.Maker()
+    assert scheduler.tick(s) == 0, "and it must not stop the pass for the others"
+    s.close()
+
+
+def test_a_pull_already_running_stops_when_the_company_is_erased(client, monkeypatch):
+    class ErasedMidway(Empty):
+        def list_users(self):
+            raise AssertionError("the pull went on after the erasure")
+
+        def list_contacts(self):
+            _erase(client)
+            return []
+
+        list_invoices = list_bills = lambda self, skip=None: self.list_users()
+
+    monkeypatch.setattr("app.ingestion.sync.get_source",
+                        lambda session, org, since=None, **kw: ErasedMidway())
+    monkeypatch.setattr(jobs, "thread_dispatch", client.inline)
+    client.post("/api/v1/data/sync", headers=_hdr(client))
+
+    s = client.Maker()
+    run = s.query(models.SyncRun).one()
+    assert run.status == "FAILED"
+    assert run.error.startswith("OrganizationErased"), run.error
+    s.close()

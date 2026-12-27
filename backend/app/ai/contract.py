@@ -5,7 +5,8 @@ enforces, deterministically:
   1. schema validity,
   2. cited fact labels ⊆ context facts, cited signal ids ⊆ context signals,
   3. fact-grounding — every number in user-facing text must trace to a supplied
-     fact value (no fabricated financials),
+     fact value (no fabricated financials), every date to a supplied date, and
+     a movement must be told the way it went,
   4. a withheld recommendation carries no action text,
   5. priority_adjustment clamped to bounds,
   6. specificity — a surfaced reading of a bundle that contained figures must
@@ -30,18 +31,37 @@ is where a prompt that trips this too often becomes visible.
 from __future__ import annotations
 
 import json
+import re
 from typing import Optional
 
 from pydantic import BaseModel, Field, ValidationError
 
 from ..config import settings
-from ..context.bundle import ContextBundle
+from ..context.bundle import DATE_RE, ContextBundle, number_spans
 from ..context.bundle import numbers_in as _numbers_in
 from ..domain.enums import AiFailureReason
 
 # Scale factors a model plausibly confuses (ratio<->percent, and the ×100 money
 # inflation the grounding set deliberately refuses to admit).
 _SCALE_FACTORS = (100.0, 0.01, 1000.0, 0.001)
+
+_UP = (r"(?P<up>up|rose|risen|ris(?:es|ing)|increas\w*|grew|grow\w*|climb\w*|gain\w*"
+       r"|jump\w*|higher)")
+_DOWN = (r"(?P<down>down|fell|fall\w*|drop\w*|declin\w*|decreas\w*|shrank|shrunk"
+         r"|slipp\w*|lost|lower)")
+_WAY = rf"\b(?:{_UP}|{_DOWN})\b"
+_UNIT = r"\s*(?:%|per\s?cent\b|(?:percentage\s+)?points?\b|pp\b)?\s*"
+_MONEY = r"\s*(?:₹|\$|Rs\.?\s*|INR\s*)?$"
+#: A direction said *of* a figure: right before it, right after it, or before
+#: "from A to B". Only these, because a sentence about cost and price has two
+#: directions in it and the word nearest a figure is not always its own.
+_SAID_BEFORE = re.compile(
+    _WAY + r"(?:\s+(?:by|of|a|an|about|around|some|nearly|almost|roughly|just|over"
+    r"|more|than|another|further))*" + _MONEY, re.IGNORECASE)
+_SAID_AFTER = re.compile(
+    _UNIT + r"(?:(?:revenue|price|cost|margin|volume)\s+)?" + _WAY, re.IGNORECASE)
+_SAID_FROM = re.compile(_WAY + r"(?:\s+\w+ly)?\s+from" + _MONEY, re.IGNORECASE)
+_TO = re.compile(_UNIT + r"to" + _MONEY, re.IGNORECASE)
 
 
 class AIValidationError(ValueError):
@@ -73,7 +93,9 @@ class AIDecisionOutput(BaseModel):
 
 def _grounded(value: float, allowed: set[float]) -> bool:
     for a in allowed:
-        tol = max(0.05, abs(a) * 0.01)   # absolute floor + 1% relative
+        # 1% relative, with an absolute floor for figures large enough to have
+        # been rounded: beside a ratio of 0.04 the floor would admit nought.
+        tol = max(0.05 if abs(a) >= 1 else 0.0, abs(a) * 0.01)
         if abs(value - a) <= tol:
             return True
     return False
@@ -90,6 +112,26 @@ def _is_scale_error(value: float, allowed: set[float]) -> bool:
         if _grounded(value * f, allowed):
             return True
     return False
+
+
+def _told_the_wrong_way(text: str, bundle: ContextBundle) -> Optional[float]:
+    """A figure the text says went up when it went down, or the reverse."""
+    moves = bundle.moves()
+    spans = number_spans(text)
+    for i, (value, start, end) in enumerate(spans):
+        said = _SAID_BEFORE.search(text, 0, start) or _SAID_AFTER.match(text, end)
+        if said:
+            way = 1 if said["up"] else -1
+            real = {w for size, w in moves if _grounded(abs(value), {size})}
+            if real and way not in real:
+                return value
+        said = _SAID_FROM.search(text, 0, start)
+        if said and i + 1 < len(spans):
+            to, to_start, _ = spans[i + 1]
+            if (_TO.fullmatch(text, end, to_start) and to != value
+                    and (to > value) != bool(said["up"])):
+                return to
+    return None
 
 
 def validate_output(raw: str, bundle: ContextBundle,
@@ -136,6 +178,13 @@ def validate_output(raw: str, bundle: ContextBundle,
     allowed = bundle.allowed_numbers()
     text = " ".join(filter(None, [out.concise_title, out.explanation,
                                   out.recommended_action, out.caveat]))
+    unknown_dates = sorted(set(DATE_RE.findall(text)) - bundle.dates())
+    if unknown_dates:
+        raise AIValidationError("ungrounded_number",
+                                f"{unknown_dates[0]} not a supplied date",
+                                AiFailureReason.UNGROUNDED_NUMBER)
+    # A supplied date is one fact, not the three numbers written in it.
+    text = DATE_RE.sub(" ", text)
     cited = _numbers_in(text)
     for n in cited:
         if not _grounded(n, allowed):
@@ -144,6 +193,12 @@ def validate_output(raw: str, bundle: ContextBundle,
                 "ungrounded_number",
                 f"{n} {'is a supplied fact at the wrong scale' if scale else 'not traceable to a supplied fact'}",
                 AiFailureReason.SCALE_VIOLATION if scale else AiFailureReason.UNGROUNDED_NUMBER)
+
+    wrong_way = _told_the_wrong_way(text, bundle)
+    if wrong_way is not None:
+        raise AIValidationError("ungrounded_number",
+                                f"{wrong_way} is said to have moved the other way",
+                                AiFailureReason.UNGROUNDED_NUMBER)
 
     # 6) specificity — a surfaced reading of numeric facts must contain a number
     if out.should_surface and not out.cannot_recommend_reliably \

@@ -1,6 +1,6 @@
 """Write an inbound line, decide it later, export the lot.
 
-The whole surface of the inbound-demand record. Four writes and three reads, in
+The whole surface of the inbound-demand record: its writes and its reads, in
 one module rather than a class: these are functions over a session, which is
 what the rest of this codebase is (``attribution/ledger``, ``identity/service``),
 and a class here would hold no state worth holding.
@@ -10,9 +10,9 @@ Two rules run through all of it:
 * **Nothing is normalised on the way in.** ``capture`` stores the bytes it was
   given. It inspects ``raw_text`` to refuse an empty one, and inspecting is not
   storing — the value written is the argument, never a cleaned copy of it.
-* **Nothing is mutated.** A line is written once. A disposition is superseded by
-  a new row and the old one stays readable, which is the ``ValueEvent`` /
-  ``BusinessEvent`` rule and not a third pattern.
+* **Nothing anybody said is mutated.** A line is written once. A disposition is
+  superseded by a new row and the old one stays readable, which is the
+  ``ValueEvent`` / ``BusinessEvent`` rule and not a third pattern.
 """
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Optional, Sequence, Union
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
 from ..clock import now as utc_now
@@ -107,6 +107,23 @@ def capture(session: Session, organization_id: str, *,
     session.add(row)
     session.flush()
     return row
+
+
+def follow_quote(session: Session, organization_id: str, *,
+                 form_id: str, quote_id: str) -> None:
+    """Point the enquiries read on an unsaved form at the quote it became.
+
+    The one thing here that is changed after it is written, and it is a handle
+    and not a word anybody sent: ``quote:<id>`` marks which lines somebody chose
+    to work, and saving a form discards the id it was marked with.
+    """
+    was, now = f"quote:{form_id}", f"quote:{quote_id}"
+    for row in session.scalars(
+            select(models.InboundLine).where(
+                models.InboundLine.organization_id == organization_id,
+                or_(models.InboundLine.source_ref == was,
+                    models.InboundLine.source_ref.startswith(f"{was} ", autoescape=True)))):
+        row.source_ref = now + row.source_ref[len(was):]
 
 
 def set_disposition(session: Session, organization_id: str, inbound_line_id: str,

@@ -19,9 +19,10 @@ from fastapi import APIRouter, Depends, Query
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from .. import approvals, clock, groups
+from .. import approvals, groups
 from ..authz import Principal, can_view_customer, current_principal
-from ..commercial import ownership
+from ..commercial import ownership, policy
+from ..commercial.compute import window_end
 from ..db import get_session
 from ..domain import models
 from ..domain.enums import SubjectEntityType
@@ -163,18 +164,25 @@ def _trade_summary(session: Session, org: str,
     One grouped query for the whole list rather than one per row: the directory
     is the screen most likely to hold four hundred accounts, and an N+1 here is
     four hundred round trips before anybody has clicked anything.
+
+    An order is an invoice, counted the way ``insight/periods.orders_in`` counts
+    it: ``external_ref`` is unique per *line*, so counting that called three
+    invoices of eight lines twenty-four orders.
     """
     if not customer_ids:
         return {}
-    since = clock.today() - timedelta(days=365)
+    until = window_end(session, org, policy.load_for_org(session, org))
+    since = until - timedelta(days=365)
+    invoice = func.coalesce(models.SalesTxn.source_ref["record_id"].as_string(),
+                            models.SalesTxn.external_ref)
     rows = session.execute(
         select(models.SalesTxn.customer_id,
                func.max(models.SalesTxn.date),
-               func.count(func.distinct(models.SalesTxn.external_ref)),
+               func.count(func.distinct(invoice)),
                func.sum(models.SalesTxn.line_revenue))
         .where(models.SalesTxn.organization_id == org,
                models.SalesTxn.customer_id.in_(customer_ids),
-               models.SalesTxn.date >= since)
+               models.SalesTxn.date.between(since, until))
         .group_by(models.SalesTxn.customer_id)).all()
     recent = {
         cid: {"last_order": last.isoformat() if last else None,
@@ -189,7 +197,8 @@ def _trade_summary(session: Session, org: str,
         for cid, last in session.execute(
                 select(models.SalesTxn.customer_id, func.max(models.SalesTxn.date))
                 .where(models.SalesTxn.organization_id == org,
-                       models.SalesTxn.customer_id.in_(missing))
+                       models.SalesTxn.customer_id.in_(missing),
+                       models.SalesTxn.date <= until)
                 .group_by(models.SalesTxn.customer_id)).all():
             recent[cid] = {"last_order": last.isoformat() if last else None,
                            "orders_12m": 0, "revenue_12m": 0.0}

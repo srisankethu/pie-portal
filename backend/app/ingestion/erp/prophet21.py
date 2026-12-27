@@ -30,11 +30,11 @@ import time
 from datetime import date
 from typing import Any, Iterable, Iterator, Optional
 
-from ..errors import SourceAuthError
+from ..errors import IngestionError, SourceAuthError
 from ..source import SkipPredicate
 from .base import (ConnectorSpec, CredentialMaterial, DocumentTally, Field,
                    Permission, first, group_lines, in_window, iso_date,
-                   register)
+                   quote_literal, register)
 from .transport import RestTransport
 
 SYSTEM = "prophet21"
@@ -103,12 +103,15 @@ class Prophet21Client(RestTransport):
             if filter_:
                 params["$filter"] = filter_
             body = self.request("GET", url, params=params)
-            rows = body.get("value") if isinstance(body, dict) else None
-            rows = rows if isinstance(rows, list) else []
+            rows = self.rows(
+                body.get("value") if isinstance(body, dict) else None,
+                f"{self._prefix}{name}")
             yield from rows
-            if len(rows) < _PAGE:
+            # A server may cap a page below what was asked, and says so here.
+            more = bool(rows and body.get("@odata.nextLink"))
+            if len(rows) < _PAGE and not more:
                 return
-            skip += _PAGE
+            skip += len(rows)
 
     def ping(self) -> dict[str, Any]:
         next(self.view("customer"), None)
@@ -116,6 +119,11 @@ class Prophet21Client(RestTransport):
 
 
 # ── translators: P21 view rows → canonical payloads ──────────────────────────
+def _company(row: dict[str, Any]) -> str:
+    """Whose row this is. The views name the column both ways."""
+    return str(first(row, "company_id", "company_no") or "").strip()
+
+
 def translate_customer(row: dict[str, Any]) -> dict[str, Any]:
     return {
         "contact_id": str(first(row, "customer_id", "customer_no") or ""),
@@ -240,6 +248,7 @@ def translate_sales_order(row: dict[str, Any]) -> dict[str, Any]:
         "shipment_date": iso_date(row.get("requested_date")),
         "status": ("cancelled" if _flag(row.get("cancel_flag"))
                    else "closed" if completed else "open"),
+        "invoiced_status": "closed" if completed else None,
     }
 
 
@@ -264,8 +273,10 @@ class Prophet21Source:
     def __init__(self, client: Prophet21Client, *,
                  since: Optional[date] = None,
                  until: Optional[date] = None,
-                 server_filter: bool = True) -> None:
+                 server_filter: bool = True, company: str = "") -> None:
         self._client = client
+        self._company = company.strip()
+        self._names_a_company: Optional[bool] = None
         self._since = since
         self._until = until
         # The escape hatch for a site whose OData rejects the date grammar:
@@ -299,9 +310,45 @@ class Prophet21Source:
             parts.append(f"{column} le {self._until.isoformat()}T23:59:59Z")
         return " and ".join(parts)
 
+    def _ours(self, rows: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
+        """The rows of the company this connection names.
+
+        One database can hold several companies, and a customer or a document
+        says whose it is. A code no customer belongs to is only a label, which
+        is all this field used to be. It stands for the whole database while
+        that holds one company, and is refused once it holds more: nobody can
+        say which of them the connection means.
+        """
+        rows = list(rows)
+        stated = {_company(r) for r in rows} - {""}
+        if not self._company or stated <= {self._company}:
+            return rows
+        if self._company not in stated and not self._is_a_company():
+            if len(stated) == 1:
+                return rows
+            raise IngestionError(
+                f"This Prophet 21 database holds companies "
+                f"{', '.join(sorted(stated))}, and the company code on this "
+                f"connection is {self._company}, which is none of them. Nothing "
+                "was read or changed. Connect again with one of those codes.")
+        return [r for r in rows if _company(r) in ("", self._company)]
+
+    def _is_a_company(self) -> bool:
+        """Whether any customer belongs to it: a real one can have a quiet month."""
+        if self._names_a_company is None:
+            wanted = (f"company_id eq '{quote_literal(self._company)}'"
+                      if self._server_filter else "")
+            self._names_a_company = any(
+                _company(r) == self._company
+                for r in self._client.view("customer", filter_=wanted))
+        return self._names_a_company
+
     # ── the source protocol ──────────────────────────────────────────────────
     def list_contacts(self) -> Iterable[dict[str, Any]]:
-        return (translate_customer(r) for r in self._client.view("customer"))
+        return (translate_customer(r)
+                for r in self._ours(self._client.view("customer")))
+
+    # Suppliers and items belong to the database, not to one of its companies.
 
     def list_vendors(self) -> Iterable[dict[str, Any]]:
         return (translate_supplier(r) for r in self._client.view("supplier"))
@@ -312,7 +359,7 @@ class Prophet21Source:
     def list_invoices(self, skip: Optional[SkipPredicate] = None
                       ) -> Iterable[dict[str, Any]]:
         filter_ = self._date_filter("invoice_date")
-        headers = list(self._client.view("invoice_hdr", filter_=filter_))
+        headers = self._ours(self._client.view("invoice_hdr", filter_=filter_))
         lines = group_lines(
             self._client.view("invoice_line", filter_=filter_), "invoice_no")
         for header in headers:
@@ -330,7 +377,7 @@ class Prophet21Source:
     def list_bills(self, skip: Optional[SkipPredicate] = None
                    ) -> Iterable[dict[str, Any]]:
         filter_ = self._date_filter("invoice_date")
-        headers = list(self._client.view("apinv_hdr", filter_=filter_))
+        headers = self._ours(self._client.view("apinv_hdr", filter_=filter_))
         lines = group_lines(
             self._client.view("apinv_line", filter_=filter_), "invoice_no")
         for header in headers:
@@ -347,16 +394,18 @@ class Prophet21Source:
 
     def list_sales_orders(self) -> Iterable[dict[str, Any]]:
         filter_ = self._date_filter("order_date")
-        return (p for p in (translate_sales_order(r) for r in
-                            self._client.view("oe_hdr", filter_=filter_))
-                if p["status"] != "cancelled"
-                and in_window(p.get("date"), self._since, self._until))
+        return self._tally.listing("salesorder", "salesorder_id", (
+            p for p in (translate_sales_order(r) for r in
+                        self._ours(self._client.view("oe_hdr", filter_=filter_)))
+            if p["status"] != "cancelled"
+            and in_window(p.get("date"), self._since, self._until)))
 
     def list_purchase_orders(self) -> Iterable[dict[str, Any]]:
         filter_ = self._date_filter("order_date")
-        return (p for p in (translate_purchase_order(r) for r in
-                            self._client.view("po_hdr", filter_=filter_))
-                if in_window(p.get("date"), self._since, self._until))
+        return self._tally.listing("purchaseorder", "purchaseorder_id", (
+            p for p in (translate_purchase_order(r) for r in
+                        self._ours(self._client.view("po_hdr", filter_=filter_)))
+            if in_window(p.get("date"), self._since, self._until)))
 
 
 def _build_source(material: CredentialMaterial,
@@ -369,7 +418,7 @@ def _build_source(material: CredentialMaterial,
         view_prefix=material.value("view_prefix", "p21_view_"),
     )
     return Prophet21Source(
-        client, since=since,
+        client, since=since, company=material.value("company_id"),
         server_filter=material.value("filter", "server") != "client")
 
 
@@ -396,8 +445,9 @@ SPEC = register(ConnectorSpec(
     ),
     connection_fields=(
         Field("company_id", "Company code",
-              help="Your P21 company identifier — used to tell this "
-                   "connection apart, and shown on every imported row."),
+              help="Your P21 company identifier, as P21 writes it. Only this "
+                   "company's customers and documents are read, so a database "
+                   "holding several takes one connection for each."),
     ),
     external_id_field="company_id",
     setup_note=(

@@ -14,6 +14,14 @@ from typing import Optional
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
+#: The signing secret a development start uses when none is set.
+DEV_AUTH_SECRET = "dev-secret-change-me"
+#: Every value of it this repository prints: the default, and ``.env.example``'s.
+PUBLISHED_AUTH_SECRETS = frozenset({DEV_AUTH_SECRET, "change-me-in-production"})
+#: The digest it keys is 32 bytes, and both documented generators print 40 or more.
+AUTH_SECRET_MIN_CHARS = 32
+
+
 def _optional_positive_int(raw: Optional[str]) -> Optional[int]:
     """A positive int from the environment, or ``None`` when it does not say.
 
@@ -151,7 +159,7 @@ class Settings:
     APP_ENV: str = os.environ.get("APP_ENV", "development")
 
     # Demo auth secret (dev only). A real deployment injects this.
-    AUTH_SECRET: str = os.environ.get("AUTH_SECRET", "dev-secret-change-me")
+    AUTH_SECRET: str = os.environ.get("AUTH_SECRET", DEV_AUTH_SECRET)
 
     # ── session lifetime ─────────────────────────────────────────────────────
     # Two limits, because they answer different questions. The idle timeout ends
@@ -242,6 +250,42 @@ class Settings:
     @property
     def is_production(self) -> bool:
         return self.APP_ENV.strip().lower() == "production"
+
+    @property
+    def auth_secret_fault(self) -> Optional[str]:
+        """What is wrong with ``AUTH_SECRET`` as a production secret, or None.
+
+        Whoever knows it can sign a token, so a value anybody can read in this
+        repository is no secret, and a short one can be found by trying. Asked
+        only where it matters (``main`` refuses to start in production): a fresh
+        clone runs on the default with nothing to set up.
+        """
+        secret = self.AUTH_SECRET.strip()
+        if not secret:
+            return "is empty"
+        if secret in PUBLISHED_AUTH_SECRETS:
+            return "is a value published in this repository"
+        if len(secret) < AUTH_SECRET_MIN_CHARS:
+            return (f"is {len(secret)} characters long, and at least "
+                    f"{AUTH_SECRET_MIN_CHARS} are needed")
+        return None
+
+    @property
+    def quote_books(self) -> str:
+        """What the Quote Builder is allowed to treat as the books:
+        ``live``, ``stand-in`` or ``off``.
+
+        The stand-in invents: a price, a cost and a stock figure from a hash of
+        the item code, and an estimate number for a document nobody wrote. That
+        is what a fresh clone, the demo and the test suite need, and it is the
+        default — so a deployment that served real people and had not set
+        ``ZOHO_QUOTE_SERVICE`` quoted those prices to customers and answered
+        "estimate created" for quotes that went nowhere. In production, not live
+        is ``off``: the lines say the books are offline and the send says why.
+        """
+        if self.ZOHO_QUOTE_SERVICE.strip().lower() == "live":
+            return "live"
+        return "off" if self.is_production else "stand-in"
 
     @property
     def queue_dispatch(self) -> bool:
@@ -555,12 +599,14 @@ class Settings:
     DEFAULT_ORG_ID: str = os.environ.get("DEFAULT_ORG_ID", "org_pie")
     DEFAULT_ORG_NAME: str = os.environ.get("DEFAULT_ORG_NAME", "PIE")
     DEFAULT_CURRENCY: str = os.environ.get("DEFAULT_CURRENCY", "INR")
-    # Headline sales-tax rate and what the jurisdiction calls it, applied to a
-    # quote subtotal before any ERP has priced it. Defaults are Indian because
-    # the first deployment is; they are settings rather than constants because
-    # the next one will not be. A rate of 0 renders no tax line at all.
-    SALES_TAX_RATE: float = float(os.environ.get("SALES_TAX_RATE", "0.18"))
-    SALES_TAX_LABEL: str = os.environ.get("SALES_TAX_LABEL", "GST")
+    # Headline sales-tax rate and what the jurisdiction calls it, for a quote line
+    # no ERP has priced, in a company that has not set its own (``company.py``).
+    # The built-in rate is Indian GST and reaches Indian companies only. Set
+    # here, it reaches every company on the deployment that has none of its own.
+    # A rate of 0 renders no tax line at all.
+    SALES_TAX_RATE: float = float(os.environ.get("SALES_TAX_RATE") or "0.18")
+    SALES_TAX_RATE_IS_SET: bool = bool(os.environ.get("SALES_TAX_RATE"))
+    SALES_TAX_LABEL: str = os.environ.get("SALES_TAX_LABEL") or "GST"
 
     # There are deliberately no ZOHO_* credential settings. A Zoho grant (client
     # id, secret, refresh token, data centre, organization id) belongs to one
@@ -580,6 +626,8 @@ class Settings:
     # different questions: that one is where analysis *reads history* from, this
     # one is whether the quoting screen may *write*. Defaulting this to live
     # would mean a fresh clone could put an estimate in front of a customer.
+    # Read it through ``quote_books``: in production "not live" does not mean
+    # the stand-in, it means no books at all.
     ZOHO_QUOTE_SERVICE: str = os.environ.get("ZOHO_QUOTE_SERVICE", "mock")
     # How long a reachability probe stands for. ``available`` is read once per
     # quote line, so without a cache a fifty-line RFQ spends fifty calls of the

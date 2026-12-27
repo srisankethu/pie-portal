@@ -186,8 +186,8 @@ stock carrying rate lacks, since the drain is computed *from* cost.
 promote it to a general cost-of-capital parameter was rejected. `config.py`
 states the reason: monthly drain is `quantity x cost x rate / 12` and the
 quantity is on the row, so that one org-wide constant inverts every purchase
-cost in the catalogue, permanently — and `carrying_rate_is_published` exists to
-pull the drain column off the salesperson's screen the moment it becomes public.
+cost in the catalogue, permanently — which is why the drain column is kept off
+the salesperson's screen by default (`carrying_rate_is_published`).
 Using it at the desk *is* publishing it.
 
 Instead, `vendor.valuation.cost_of_capital_annual` was promoted to a top-level

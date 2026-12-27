@@ -27,7 +27,7 @@ from ..errors import (IngestionError, SourceAuthError, SourceScopeError,
 from ..source import SkipPredicate
 from ..write_settle import settle_by_read
 from .base import (EXTERNAL_REF_MAX, ConnectorSpec, CredentialMaterial, DocumentTally, Field,
-                   Permission, WrittenDocument, first, in_window, iso_date,
+                   Permission, WrittenDocument, closed_if, first, in_window, iso_date,
                    money, quote_literal, register, same_reference)
 from .transport import RestTransport
 
@@ -36,6 +36,9 @@ SYSTEM = "acumatica"
 #: Document statuses that are not trade.
 _EXCLUDED_STATUS = {"hold", "on hold", "voided", "canceled", "cancelled",
                     "pending approval", "rejected", "scheduled"}
+#: Orders with nothing left to ship or to arrive. "Invoiced" is left out: that
+#: invoice is not released, so it is in no ledger and the order is still open.
+_FINISHED_ORDER = {"completed", "closed"}
 
 _PAGE = 200
 
@@ -118,9 +121,8 @@ class AcumaticaClient(RestTransport):
                 params["$expand"] = expand
             if filter_:
                 params["$filter"] = filter_
-            rows = self.request("GET", f"{self._entity}/{name}", params=params)
-            if not isinstance(rows, list):
-                rows = []
+            rows = self.rows(
+                self.request("GET", f"{self._entity}/{name}", params=params), name)
             yield from rows
             if len(rows) < _PAGE:
                 return
@@ -306,6 +308,8 @@ def translate_payment(row: dict[str, Any]) -> dict[str, Any]:
         "customer_id": (str(row["CustomerID"]) if row.get("CustomerID") else None),
         "date": iso_date(row.get("ApplicationDate") or row.get("Date")),
         "amount": row.get("PaymentAmount"),
+        "currency_code": (str(row.get("CurrencyID")).upper()
+                          if row.get("CurrencyID") else None),
         "payment_mode": str(row.get("PaymentMethod") or "") or None,
         "unused_amount": row.get("AvailableBalance"),
         "last_modified_time": str(row.get("LastModifiedDateTime") or ""),
@@ -323,6 +327,7 @@ def translate_sales_order(row: dict[str, Any]) -> dict[str, Any]:
         "date": iso_date(row.get("Date")),
         "shipment_date": iso_date(row.get("RequestedOn")),
         "status": str(row.get("Status") or ""),
+        "invoiced_status": closed_if(row.get("Status"), _FINISHED_ORDER),
         "total": row.get("OrderTotal"),
         "currency_code": (str(row.get("CurrencyID")).upper()
                           if row.get("CurrencyID") else None),
@@ -389,7 +394,10 @@ def translate_purchase_order(row: dict[str, Any]) -> dict[str, Any]:
         "date": iso_date(row.get("Date")),
         "expected_delivery_date": iso_date(row.get("PromisedOn")) or "",
         "status": str(row.get("Status") or ""),
+        "received_status": closed_if(row.get("Status"), _FINISHED_ORDER),
         "total": row.get("OrderTotal"),
+        "currency_code": (str(row.get("CurrencyID")).upper()
+                          if row.get("CurrencyID") else None),
         "receives": [],
     }
 
@@ -657,6 +665,13 @@ class AcumaticaSource:
             yield payload
         self._tally.complete(kind)
 
+    def _headers(self, kind: str, id_key: str,
+                 payloads: Iterable[dict[str, Any]]) -> Iterator[dict[str, Any]]:
+        """A kind read from its header rows alone, windowed and tallied."""
+        return self._tally.listing(kind, id_key, (
+            p for p in payloads if _is_trade(p)
+            and in_window(p.get("date"), self._since, self._until)))
+
     # ── the source protocol ──────────────────────────────────────────────────
     def list_contacts(self) -> Iterable[dict[str, Any]]:
         return (translate_customer(r) for r in self._rows("Customer"))
@@ -677,13 +692,9 @@ class AcumaticaSource:
 
     def list_customer_payments(self, skip: Optional[SkipPredicate] = None
                                ) -> Iterable[dict[str, Any]]:
-        for row in self._rows("Payment", expand="DocumentsToApply"):
-            payload = translate_payment(row)
-            if not _is_trade(payload):
-                continue
-            if not in_window(payload.get("date"), self._since, self._until):
-                continue
-            yield payload
+        return self._headers("customerpayment", "payment_id", (
+            translate_payment(r)
+            for r in self._rows("Payment", expand="DocumentsToApply")))
 
     def list_quotes(self, skip: Optional[SkipPredicate] = None
                     ) -> Iterable[dict[str, Any]]:
@@ -713,17 +724,13 @@ class AcumaticaSource:
         # Quotes live in this entity too and are read by ``list_quotes``.
         # Without this exclusion one document would arrive twice under two
         # kinds, and an offer nobody accepted would be counted as demand.
-        return (p for p in (translate_sales_order(r)
-                            for r in self._rows("SalesOrder")
-                            if not _is_quote(r))
-                if _is_trade(p)
-                and in_window(p.get("date"), self._since, self._until))
+        return self._headers("salesorder", "salesorder_id", (
+            translate_sales_order(r) for r in self._rows("SalesOrder")
+            if not _is_quote(r)))
 
     def list_purchase_orders(self) -> Iterable[dict[str, Any]]:
-        return (p for p in (translate_purchase_order(r)
-                            for r in self._rows("PurchaseOrder"))
-                if _is_trade(p)
-                and in_window(p.get("date"), self._since, self._until))
+        return self._headers("purchaseorder", "purchaseorder_id", (
+            translate_purchase_order(r) for r in self._rows("PurchaseOrder")))
 
 
 def _build_source(material: CredentialMaterial,

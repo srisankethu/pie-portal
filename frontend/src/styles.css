@@ -1171,9 +1171,9 @@ textarea.input { min-height: 160px; resize: vertical; font-family: ui-monospace,
 
 /* A margin below the floor, or a quantity we cannot cover. */
 .ag-shell .qb-thin { color: var(--danger-fg); font-weight: 700; }
-/* The one cell on the screen somebody types into. Marked, because a grid where
- * one column is editable and nothing says which is a grid people double-click
- * at random to find out. */
+/* The cells somebody types into. Marked, because a grid where two columns are
+ * editable and nothing says which is a grid people double-click at random to
+ * find out. */
 .ag-shell .qb-editable {
   background: color-mix(in srgb, var(--color-accent) 6%, transparent);
   box-shadow: inset 1px 0 0 color-mix(in srgb, var(--color-accent) 45%, transparent);

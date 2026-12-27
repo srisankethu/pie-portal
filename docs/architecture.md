@@ -169,7 +169,9 @@ Every response is validated deterministically before it can be shown:
 
 1. Strict JSON matching a fixed schema.
 2. Cited fact labels ⊆ supplied facts; cited signal ids ⊆ supplied signals.
-3. **Every number in user-facing text must trace to a supplied fact value.**
+3. **Every number in user-facing text must trace to a supplied fact value**,
+   in its own unit and with a margin's sign; a movement must be told the way it
+   went, and a date must be one that was supplied.
 4. Priority adjustment clamped to a bounded range.
 5. A withheld recommendation is stripped of any action text.
 
@@ -191,7 +193,8 @@ redirect the system.
 ### Cost control
 
 Bounded output tokens, temperature 0, and a context hash: unchanged context
-means the stored interpretation is reused rather than re-inferred.
+means the stored interpretation is reused rather than re-inferred, whether or
+not somebody has opened or answered the card.
 
 ---
 

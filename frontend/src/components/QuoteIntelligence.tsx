@@ -3,8 +3,9 @@ import MenuItem from "@mui/material/MenuItem";
 import TextField from "@mui/material/TextField";
 import { useState } from "react";
 import type { Line, LineIntelligence, QuoteException } from "../types";
+import type { ApprovalStanding } from "./lineProblems";
 import { Labelled, Tip } from "../Tip";
-import { money } from "../money";
+import { exactMoney, money } from "../money";
 import { since } from "../when";
 
 /**
@@ -57,6 +58,7 @@ export function QuoteIntelligence({
   onOverride,
   onRequestApproval,
   approvalStatus,
+  approval,
   onDrilldown }: {
   line: Line;
   intel: LineIntelligence | null;
@@ -73,6 +75,9 @@ export function QuoteIntelligence({
     requested_at?: string | null;
     decided_by?: string | null;
   } | null;
+  /** Where it stands against what the line says *now* — a price signed and
+   *  then lowered is `needed` again, whatever `approvalStatus` last said. */
+  approval: ApprovalStanding;
   onDrilldown: (customerId: string, productId: string) => void;
 }) {
   const [reasonCode, setReasonCode] = useState(OVERRIDE_REASONS[0][0]);
@@ -111,7 +116,7 @@ export function QuoteIntelligence({
   const confidence =
     dq.data_sufficiency === "SUFFICIENT" ? "High" : dq.data_sufficiency === "PARTIAL" ? "Medium" : "Low";
 
-  const needsApproval = intel?.requires_approval ?? false;
+  const needsApproval = approval === "needed" || approval === "waiting";
 
   async function save() {
     setSaveError(null);
@@ -177,7 +182,11 @@ export function QuoteIntelligence({
             * the state a salesperson is most exposed in, and it was the
             * thinnest sentence on the screen. Every field below was already
             * in the response; the client's own type dropped them. */}
-          {approvalStatus.status === "PENDING" && (
+          {approvalStatus.status === "PENDING" && approval === "needed" && (
+            <>Asked{approvalStatus.requested_at ? ` ${since(approvalStatus.requested_at)}` : ""}, and the
+              line has changed since. It needs asking for again.</>
+          )}
+          {approvalStatus.status === "PENDING" && approval !== "needed" && (
             <>
               Waiting on {approvalStatus.required_authority === "OWNER" ? "an owner" : "a manager"} to
               approve this price.
@@ -187,9 +196,14 @@ export function QuoteIntelligence({
               )}
             </>
           )}
-          {approvalStatus.status === "APPROVED" && (
+          {approvalStatus.status === "APPROVED" && (needsApproval ? (
+            /* What was signed is not what is on the line any more. This said
+               "Approved at this price" beside a send that was refusing it. */
+            <>Approved{approvalStatus.decided_by ? ` by ${approvalStatus.decided_by}` : ""}, and
+              the line has changed since. It needs asking for again.</>
+          ) : (
             <>Approved at this price{approvalStatus.decided_by ? ` by ${approvalStatus.decided_by}` : ""}.</>
-          )}
+          ))}
           {approvalStatus.status === "REJECTED" && (
             <>Rejected{approvalStatus.decided_by ? ` by ${approvalStatus.decided_by}` : ""}. This price cannot be sent.</>
           )}
@@ -207,10 +221,10 @@ export function QuoteIntelligence({
         <div className="qi-section">
           <div className="qi-section-h">
             What to check
-            {intel.requires_approval && (
+            {needsApproval && (
               <span className="qi-approval-badge">
                 Approval needed
-                <Tip text="This line crosses a policy boundary, so the quote cannot be sent until someone with the authority answers. An approval covers the price it was granted at — re-pricing lower means asking again." />
+                <Tip text="This line crosses a policy boundary, so the quote cannot be sent until someone with the authority answers. An approval covers the item, quantity and price it was granted at — change one and it means asking again." />
               </span>
             )}
           </div>
@@ -238,9 +252,9 @@ export function QuoteIntelligence({
                       {r.label}
                       <span className="qi-ref-basis">{r.basis}</span>
                     </th>
-                    <td className="num">{money(r.value)}</td>
+                    <td className="num">{exactMoney(r.value)}</td>
                     <td className={"num qi-delta " + (delta === null ? "" : delta < 0 ? "under" : "over")}>
-                      {delta === null ? "—" : `${delta < 0 ? "−" : "+"}${money(Math.abs(delta))}`}
+                      {delta === null ? "—" : `${delta < 0 ? "−" : "+"}${exactMoney(Math.abs(delta))}`}
                     </td>
                   </tr>
                 );
@@ -269,19 +283,35 @@ export function QuoteIntelligence({
           <dl className="qi-econ">
             <div>
               <dt>
-                <Labelled tip="Purchase cost per unit from the bills, after landed costs and supplier discounts. “Not recorded” means no bill covers this item — the margin is then absent rather than assumed to be full.">
-                  Effective cost
-                </Labelled>
+                {intel.economics.cost_desk_only ? (
+                  <Labelled tip="A salesperson typed this cost on the line, and nothing on record backs it. The margin here rests on it. Enter the cost yourself if you know it, and the line is judged on yours.">
+                    Cost typed by the desk
+                  </Labelled>
+                ) : (
+                  <Labelled tip="Purchase cost per unit from the bills, after landed costs and supplier discounts. “Not recorded” means no bill covers this item — the margin is then absent rather than assumed to be full.">
+                    Effective cost
+                  </Labelled>
+                )}
               </dt>
-              <dd>{intel.economics.unit_cost === null ? "not recorded" : money(intel.economics.unit_cost)}</dd>
+              <dd>{intel.economics.unit_cost === null ? "not recorded" : exactMoney(intel.economics.unit_cost)}</dd>
             </div>
+            {intel.economics.cost_set_aside != null && (
+              <div>
+                <dt>
+                  <Labelled tip="A salesperson entered this cost on the line. It is lower than the cost on record, so the line is still judged on the one on record. Enter it yourself if it is right, and it will be used.">
+                    Entered by the desk, not used
+                  </Labelled>
+                </dt>
+                <dd>{exactMoney(intel.economics.cost_set_aside)}</dd>
+              </div>
+            )}
             <div>
               <dt>Line revenue</dt>
-              <dd>{money(intel.economics.line_revenue)}</dd>
+              <dd>{exactMoney(intel.economics.line_revenue)}</dd>
             </div>
             <div>
               <dt>Gross profit</dt>
-              <dd>{intel.economics.gross_profit === null ? "—" : money(intel.economics.gross_profit)}</dd>
+              <dd>{intel.economics.gross_profit === null ? "—" : exactMoney(intel.economics.gross_profit)}</dd>
             </div>
             <div>
               <dt>

@@ -13,10 +13,12 @@ from app.config import settings
 from app.domain import models
 from app.ingestion.connections import (
     CredentialNotUsable,
+    add_connection,
     clear_zoho_connection,
     connect_with_credential,
     list_connections,
     create_credential,
+    delete_connection,
     delete_credential,
     get_zoho_credentials,
     has_zoho_connection,
@@ -103,6 +105,30 @@ def test_clear_removes_the_connection_and_reports_whether_one_existed(session):
                          client_secret="s", refresh_token="r")
     assert clear_zoho_connection(session, org) is True
     assert get_zoho_credentials(session, org) is None
+
+
+@pytest.mark.parametrize("remove", [
+    lambda s, org, row: delete_connection(s, org, row.connection_id),
+    lambda s, org, row: clear_zoho_connection(s, org),
+], ids=["one", "all"])
+def test_a_company_connected_again_takes_back_the_id_its_rows_name(session, remove):
+    """Removing a connection leaves what it synced, under its id. A new id would
+    import the same book a second time beside it and double every figure."""
+    org = _org(session)
+    first = set_zoho_credentials(session, org, zoho_organization_id="1",
+                                 client_id="cid", client_secret="s",
+                                 refresh_token="r")
+    held, credential = first.connection_id, first.credential_id
+    remove(session, org, first)
+    session.commit()
+
+    other = add_connection(session, org, credential_id=credential,
+                           zoho_organization_id="2")
+    assert other.connection_id != held, "another company is another book"
+    session.delete(other)
+    again = add_connection(session, org, credential_id=credential,
+                           zoho_organization_id="1")
+    assert again.connection_id == held
 
 
 def test_two_organizations_do_not_see_each_other_s_connection(session):

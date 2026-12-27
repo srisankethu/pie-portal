@@ -64,8 +64,16 @@ def cost_basis_asof(costs: list[CostRow], as_of: date) -> Optional[CostRow]:
     (``signals.aggregates.cost_basis_asof``) — there must be exactly one answer
     to "what did this item cost us then", or two screens will disagree.
     ``costs`` must be date-ascending.
+
+    A zero or negative record is skipped rather than returned. It is a
+    placeholder — a free sample, a bill keyed before the rate was known — and
+    every caller already refused to read it as a price. Refusing it *after* it
+    had been chosen left the item with no cost at all, so one ₹0 bill line hid
+    the real purchase the month before and a quote under that cost went out as
+    "no cost on record".
     """
-    applicable = [c for c in costs if c.date <= as_of]
+    applicable = [c for c in costs
+                  if c.date <= as_of and Decimal(c.unit_cost) > _ZERO]
     return applicable[-1] if applicable else None
 
 

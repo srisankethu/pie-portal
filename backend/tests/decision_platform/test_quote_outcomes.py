@@ -462,6 +462,28 @@ def test_a_quote_the_erp_decided_counts_with_its_source_and_no_reason(
     assert reasons["PRICE"]["count"] == 5
 
 
+def test_a_quote_goes_by_the_number_people_know_it_by(client_with_erp_decisions):
+    """Both lists named a quote made here by its internal id, which is in no
+    document anybody holds. The books' number first, then the workspace's."""
+    client = client_with_erp_decisions
+    with client.Maker() as s:
+        for number, quote_id, status in ((1, "q-won", "WON"), (2, "q-open", "SENT")):
+            s.add(models.QuoteDraft(
+                quote_id=quote_id, organization_id=ORG, sequence=number,
+                number=f"QB-000{number}", reference=f"QB-000{number}-x",
+                customer_id="c1", customer_name="Acme Engineering"))
+            _decide(s, quote_id, customer="c1", won=True)
+            s.flush()
+            row = s.query(models.QuoteOutcome).filter_by(quote_id=quote_id).one()
+            row.status = status
+        s.commit()
+    body = client.get("/api/v1/insight/quote-outcomes",
+                      headers=_hdr(client, OWNER)).json()
+    shown = {q["quote_id"]: q["reference"] for q in body["quotes"] + body["awaiting"]}
+    assert (shown["e1"], shown["q-won"], shown["q-open"]) == (
+        "EST-e1", "QB-0001", "QB-0002")
+
+
 def _erp_raised_and_recorded(s, ref: str, *, customer: str, lost_to: str,
                              connection_id: str = "cx1",
                              number: str | None = None) -> None:
@@ -670,6 +692,100 @@ def test_an_erp_raised_quote_a_person_marked_sent_follows_the_erp_too(client):
     assert window["quotes_won"] == 7 and window["decided_quotes_ever_sent"] == 12
 
 
+def _erp_only(s, ref: str, *, customer: str, outcome: str,
+              amount: str = "1000", connection_id: str = "cx1") -> None:
+    """A quote raised in the ERP and never touched here: no draft, no row a
+    person wrote, one priced line."""
+    decided = (datetime.now(timezone.utc) - timedelta(days=2)).date()
+    s.add(models.QuoteDoc(
+        organization_id=ORG, connector="zoho", connection_id=connection_id,
+        external_ref=ref, number=f"EST-{ref}", customer_id=customer,
+        customer_ref="Acme Engineering", date=decided - timedelta(days=5),
+        source_status={"WON": "invoiced", "LOST": "declined"}.get(outcome, "sent"),
+        outcome=outcome, decided_on=decided if outcome != "UNRECORDED" else None,
+        total=Decimal("1180")))
+    s.add(models.ErpQuoteLine(
+        organization_id=ORG, connector="zoho", connection_id=connection_id,
+        external_ref=f"{ref}:1", quote_ref=ref, line_number=1, item_code="X",
+        qty=Decimal("10"), rate=Decimal(amount) / 10, amount=Decimal(amount)))
+
+
+def test_quotes_won_in_the_books_are_in_the_win_rate_beside_the_losses(client):
+    """Recording a loss used to lower the win rate and a win in the books never
+    raised it, because only rows written here were read. The rate now covers
+    both, on this screen, on the ERP tab and in the trial report."""
+    from app.attribution import evaluator
+
+    with client.Maker() as s:
+        for i in range(20):
+            _erp_only(s, f"won-{i}", customer="c1", outcome="WON")
+        _erp_only(s, "gone", customer="c1", outcome="LOST")
+        _erp_only(s, "silent", customer="c1", outcome="UNRECORDED")
+        _erp_only(s, "theirs", customer="c2", outcome="WON")
+        _erp_raised_and_recorded(s, "said-lost", customer="c1", lost_to="Iscar")
+        s.commit()
+
+    body = client.get("/api/v1/insight/quote-outcomes",
+                      headers=_hdr(client, OWNER)).json()
+    # 6 won, 5 lost in the base book; 21 won, 2 lost in the ERP's.
+    assert (body["won"], body["lost"], body["decided"]) == (27, 7, 34)
+    assert body["win_rate"] == pytest.approx(27 / 34, abs=1e-4)
+    assert body["erp_decided_quotes"] == 22
+    # Priced from the ERP's own lines, before tax, and counting them.
+    won = next(q for q in body["quotes"] if q["reference"] == "EST-won-0")
+    assert (won["value"], won["lines"]) == (1000, 1)
+    # The one nobody has answered is said, and is in neither count.
+    assert body["unanswered_in_books"] == 1
+    ids = [q["row_id"] for q in body["quotes"]]
+    assert len(set(ids)) == len(ids)
+
+    # A salesperson's copy is their accounts, as it was.
+    mine = client.get("/api/v1/insight/quote-outcomes",
+                      headers=_hdr(client, SALES)).json()
+    assert (mine["won"], mine["lost"]) == (26, 6)
+    assert "EST-theirs" not in {q["reference"] for q in mine["quotes"]}
+
+    with client.Maker() as s:
+        window = evaluator._quote_outcomes(
+            s, ORG, datetime.now(timezone.utc) - timedelta(days=30),
+            datetime.now(timezone.utc) + timedelta(days=1))
+    assert (window["quotes_won"], window["quotes_lost"]) == (27, 7)
+
+
+def test_one_deal_counts_once_however_many_records_it_has(client):
+    """A sent quote is a row here and a document in the books, and an amended
+    one is two documents. Each is one deal."""
+    from app.commercial import quote_service
+
+    with client.Maker() as s:
+        _sent_and_read_back(s, "e1", customer="c1", erp_outcome="LOST")
+        # The customer declined that document and took revision 2 of the quote.
+        quote_service.record_document(
+            s, ORG, quote_id="e1", external_system="zoho", number="EST-e1-r2",
+            document_id="est-e1-r2", line_count=1, fingerprint="f-e1-r2")
+        _erp_only(s, "est-e1-r2", customer="c1", outcome="WON")
+        s.commit()
+    body = client.get("/api/v1/insight/quote-outcomes",
+                      headers=_hdr(client, OWNER)).json()
+    assert (body["won"], body["lost"], body["decided"]) == (7, 5, 12)
+
+
+def test_a_price_the_customer_accepted_in_the_books_is_a_winning_price(client):
+    """The panel read the person's row, which still says SENT, and filed every
+    such price among the losses: here it answered that the losing price was 90,
+    below the winning one."""
+    with client.Maker() as s:
+        for i in range(8):
+            _sent_and_read_back(s, f"p{i}", customer="c1", erp_outcome="WON",
+                                price="90")
+        s.commit()
+    [comparison] = client.get("/api/v1/insight/quote-pricing",
+                              headers=_hdr(client, MANAGER)).json()["comparisons"]
+    assert (comparison["won_observations"], comparison["lost_observations"]) == (14, 5)
+    assert comparison["won_median_price"] == 90
+    assert comparison["lost_median_price"] == 112
+
+
 def test_an_erp_decision_without_a_date_is_not_a_decision(client):
     """The line ``classify_outcome`` already draws, held here too: a decided
     quote with no date is not usable as evidence, so the quote stays open."""
@@ -740,7 +856,7 @@ def test_a_quote_awaiting_an_answer_is_listed_but_counted_nowhere(client):
     Counting it as one would turn the win rate into a measure of how fast
     customers reply.
     """
-    _outcome(client, MANAGER, "pending", "SENT", customer="Acme Engineering")
+    _outcome(client, MANAGER, _raised(client, "pending"), "SENT", customer="Acme Engineering")
     body = client.get("/api/v1/insight/quote-outcomes",
                       headers=_hdr(client, MANAGER)).json()
     assert body["decided"] == 11
@@ -772,6 +888,12 @@ def test_a_quote_lands_under_its_principal_and_its_product_line(client):
 
 
 # ── recording the reason ────────────────────────────────────────────────────
+def _raised(c, quote_id: str) -> str:
+    with c.Maker() as s:
+        dbsupport.a_quote(s, ORG, quote_id)
+    return quote_id
+
+
 def _outcome(c, email, quote_id, status, **body):
     return c.post("/api/v1/quote-intelligence/outcome",
                   json={"quote_id": quote_id, "status": status, **body},
@@ -779,7 +901,7 @@ def _outcome(c, email, quote_id, status, **body):
 
 
 def test_a_quote_cannot_be_marked_lost_without_saying_why(client):
-    _outcome(client, MANAGER, "new1", "SENT")
+    _outcome(client, MANAGER, _raised(client, "new1"), "SENT")
     r = _outcome(client, MANAGER, "new1", "LOST")
     assert r.status_code == 422
     assert "reason" in r.json()["detail"].lower()
@@ -791,7 +913,7 @@ def test_a_quote_cannot_be_marked_lost_without_saying_why(client):
 
 
 def test_the_recorded_reason_reaches_the_analysis(client):
-    _outcome(client, MANAGER, "new2", "SENT", customer="Acme Engineering")
+    _outcome(client, MANAGER, _raised(client, "new2"), "SENT", customer="Acme Engineering")
     r = _outcome(client, MANAGER, "new2", "LOST", customer="Acme Engineering",
                  loss_reason="DELIVERY", note="Six weeks, they needed two")
     assert r.status_code == 200
@@ -810,7 +932,7 @@ def test_a_won_quote_cannot_carry_a_loss_reason(client):
     and refusing would break the case main wrote it for: a form that still
     holds a reason from an earlier attempt, switched to WON before sending.
     """
-    _outcome(client, MANAGER, "new3", "SENT")
+    _outcome(client, MANAGER, _raised(client, "new3"), "SENT")
     r = _outcome(client, MANAGER, "new3", "WON", loss_reason="PRICE")
     assert r.status_code == 200
     assert r.json()["loss_reason"] is None
@@ -819,7 +941,7 @@ def test_a_won_quote_cannot_carry_a_loss_reason(client):
 def test_a_mistyped_reason_can_be_corrected_without_touching_the_snapshot(client):
     """The outcome is mutable because it is learned late; the priced snapshot
     is not, and correcting one must not rewrite the other."""
-    _outcome(client, MANAGER, "new4", "SENT")
+    _outcome(client, MANAGER, _raised(client, "new4"), "SENT")
     _outcome(client, MANAGER, "new4", "LOST", loss_reason="PRICE")
     r = _outcome(client, MANAGER, "new4", "LOST", loss_reason="COMPETITOR")
     assert r.status_code == 200 and r.json()["loss_reason"] == "COMPETITOR"

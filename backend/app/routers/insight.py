@@ -17,21 +17,22 @@ honest 403.
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass, field
+from collections import defaultdict
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from typing import Any, Iterable, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, or_, select, true
 from sqlalchemy.orm import Session
 
 from ..authz import (Principal, can_view_customer, current_principal,
                      decision_queue_scope, require_manager_or_owner,
                      require_owner)
 from ..repositories import DecisionRepository
-from .. import approvals, clock, groups, memberships
+from .. import approvals, clock, erp_fields, groups, memberships
 from ..commercial import (economics, jurisdiction, ownership,
                           policy, portfolio, principals, quote_service)
 from ..commercial.compute import compute_for
@@ -52,6 +53,7 @@ from ..commercial.insight import (absence, adoption, bonds, cadence, capital,
                                   story, supply, terms as vendor_terms, wallet,
                                   weather, withholding)
 from ..db import get_session
+from ..decisions.service import follow_owner
 from ..domain import models
 from ..domain.enums import (LOSS_REASON_NOT_RECORDED,
                             DecisionStatus,
@@ -59,6 +61,8 @@ from ..domain.enums import (LOSS_REASON_NOT_RECORDED,
                             MsmeEvidence, QuoteLossReason,
                             QuoteOutcomeStatus, Role)
 from ..domain.origin import Companies, index_of
+from ..ingestion.jobs import ACTIVE as SYNC_IN_PROGRESS
+from ..ingestion.jobs import COMPANIES_NOTE
 from ..signals.aggregates import label_for, load_snapshot
 from ..signals.base import group_by as agg_group
 from ..commercial.insight import series
@@ -193,10 +197,11 @@ def _flow_from_lines(session: Session, principal: Principal):
 def _flow_rows(session: Session, principal: Principal):
     """Rows for the period-comparison screens, and which path produced them.
 
-    These screens decompose one period against the one before it, and every
-    period here is a whole calendar month — so a month's total answers the same
-    question the month's lines do, and reading the fold removes an unbounded
-    scan of the organization's entire sales history. ``test_series_equality``
+    These screens decompose one period against the one before it, and a period
+    here is whole calendar months — so a month's total answers the same question
+    the month's lines do, and reading the fold removes an unbounded scan of the
+    organization's entire sales history. (A caller comparing part of a month
+    reads that month's lines, as ``revenue_flow`` does.) ``test_series_equality``
     runs both paths against one fixture and compares the whole decomposition,
     not just the totals.
 
@@ -387,9 +392,10 @@ def revenue_flow(months: int = Query(3, ge=MIN_MONTHS, le=MAX_MONTHS),
 
     Reads the monthly fold rather than the sale lines. This screen wants
     nothing from a line — not a product, not a quantity, not an invoice
-    reference — only revenue per customer per period, and every period here is
-    a whole calendar month. It was loading the organization's entire trading
-    history to add up twelve numbers.
+    reference — only revenue per customer per period, and the periods are
+    calendar months. It was loading the organization's entire trading history
+    to add up twelve numbers. The exception is the one month the earlier period
+    is cut inside while the current month is running: that month's lines.
     """
     th = policy.load_for_org(session, principal.organization_id)
     rows, names, as_of, folded = _flow_rows(session, principal)
@@ -397,6 +403,14 @@ def revenue_flow(months: int = Query(3, ge=MIN_MONTHS, le=MAX_MONTHS),
         return _no_data(th, "the revenue waterfall")
 
     comparison = periods.comparison(as_of, months=months)
+    cut = periods.month_end(comparison.previous.end)
+    if folded and comparison.previous.end != cut:
+        first = periods.month_start(cut)
+        rows = series.with_month_in_lines(rows, first, cut, session.execute(
+            select(models.SalesTxn.customer_id, models.SalesTxn.date,
+                   models.SalesTxn.line_revenue)
+            .where(models.SalesTxn.organization_id == principal.organization_id,
+                   models.SalesTxn.date.between(first, cut))).all())
     movement = flow.compute(rows, names, comparison)
     result = movement.to_dict()
     # Which path answered. Not decoration: if this ever reads "lines" on a
@@ -517,26 +531,23 @@ def customer_timeline(customer_id: str,
     # ``rows`` and the name dictionaries, and ``as_of`` comes from the loader's
     # own whole-book query — so the rest of the organization cannot change this
     # answer, and used to be loaded anyway.
-    # One customer's lines, and no costs at all: the margin series on this
-    # screen is built from ``CustomerItemMetric`` below, not from cost records.
+    # Costs only for what they bought, and only for a reader who may see a
+    # margin: each month is costed at what the items cost that month.
+    restricted_ok = principal.role in (Role.SALES_MANAGER, Role.OWNER)
+    bought = list(session.scalars(
+        select(models.SalesTxn.product_id).distinct()
+        .where(models.SalesTxn.organization_id == principal.organization_id,
+               models.SalesTxn.customer_id == customer_id))) if restricted_ok else []
     org, snapshot, th = _context(session, principal,
                                  sales_for_customers=[customer_id],
-                                 costs_for_products=[])
+                                 costs_for_products=bought)
     _require_visible_customer(session, customer_id, principal)
     as_of = _as_of(snapshot)
     rows = snapshot.sales_for_customer(customer_id)
     if as_of is None or not rows:
         return _no_data(th, "this customer's history")
 
-    restricted_ok = principal.role in (Role.SALES_MANAGER, Role.OWNER)
-    costs: dict[str, Any] = {}
-    if restricted_ok:
-        for row in session.scalars(
-                select(models.CustomerItemMetric).where(
-                    models.CustomerItemMetric.organization_id == org,
-                    models.CustomerItemMetric.customer_id == customer_id)).all():
-            if row.current_effective_cost is not None:
-                costs[row.product_id] = float(row.current_effective_cost)
+    costs = {pid: snapshot.costs_for_product(pid) for pid in bought}
 
     # Days-to-pay, where this customer has any settled invoices. Passing None
     # rather than an empty list matters: none synced is a gap the screen should
@@ -1380,32 +1391,6 @@ def _scoped_outcomes(session: Session, org: str, principal: Principal,
     return list(session.scalars(stmt).all())
 
 
-def _latest_lines(session: Session, org: str,
-                  quote_ids: list[str]) -> dict[str, list[models.QuoteDecision]]:
-    """The last snapshot of each line, per quote.
-
-    ``quote_decisions`` is append-only, so a line re-priced three times has
-    three rows and the customer answered the third. Taking the latest is not
-    discarding the earlier ones — they stay in the audit trail, where the
-    negotiation is the point; they are simply not the price that was accepted
-    or refused, and summing all three would triple that line's value.
-    """
-    if not quote_ids:
-        return {}
-    rows = session.scalars(
-        select(models.QuoteDecision)
-        .where(models.QuoteDecision.organization_id == org,
-               models.QuoteDecision.quote_id.in_(quote_ids))
-        .order_by(models.QuoteDecision.created_at)).all()
-    latest: dict[tuple[str, str], models.QuoteDecision] = {}
-    for row in rows:
-        latest[(row.quote_id, row.quote_line_id)] = row
-    out: dict[str, list[models.QuoteDecision]] = {}
-    for (quote_id, _line), row in latest.items():
-        out.setdefault(quote_id, []).append(row)
-    return out
-
-
 def _line_value(row: models.QuoteDecision) -> Decimal:
     """What this line was quoted at, in money.
 
@@ -1420,15 +1405,15 @@ def _line_value(row: models.QuoteDecision) -> Decimal:
     return Decimal(row.quantity or 0) * Decimal(row.quoted_unit_price)
 
 
-def _decided_quotes(outcomes: list[models.QuoteOutcome],
+def _decided_quotes(decided: list[quote_service.OutcomeOfRecord],
                     lines_by_quote: dict[str, list[models.QuoteDecision]],
                     customer_names: dict[str, str],
                     principal_of: dict[str, str],
                     line_of: dict[str, str],
-                    records: dict[str, quote_service.OutcomeOfRecord],
-                    erp_values: Optional[dict[str, Decimal]] = None,
+                    erp_values: Optional[dict[str, tuple[Decimal, int]]] = None,
+                    numbers: Optional[dict[str, str]] = None,
                     ) -> list[outcomes_view.DecidedQuote]:
-    """Outcome rows and their priced lines, as the grain the view computes on.
+    """Decided quotes and their priced lines, as the grain the view computes on.
 
     A quote with no snapshot behind it is skipped rather than counted at zero.
     That is a quote somebody marked won or lost without ever recording what it
@@ -1442,16 +1427,20 @@ def _decided_quotes(outcomes: list[models.QuoteOutcome],
     wallet's lost asks still value from snapshots alone; that asymmetry is
     recorded in the plan rather than papered over here.)
 
-    Which way a quote went, when, and why come off the outcome of record
-    (``records``), never off the row alone: a row still reading SENT whose
-    document the ERP marked accepted is a win here, source ERP.
+    Which way a quote went, when, and why come off the outcome of record, never
+    off the row alone: a row still reading SENT whose document the ERP marked
+    accepted is a win here, source ERP. A quote raised and decided in the ERP
+    has no row at all, and its document names the customer instead.
     """
     out = []
-    for row in outcomes:
-        rec = records[row.quote_outcome_id]
+    for rec in decided:
         if rec.decided_on is None:
             continue
-        lines = lines_by_quote.get(row.quote_id) or []
+        row = rec.human
+        party = row if row is not None else rec.erp
+        quote_id = row.quote_id if row is not None else None
+        lines = lines_by_quote.get(quote_id or "") or []
+        line_count = len(lines)
         if lines:
             value = sum((_line_value(ln) for ln in lines), Decimal("0"))
             # Only a fully-costed quote carries a profit. See ``DecidedQuote``.
@@ -1459,15 +1448,17 @@ def _decided_quotes(outcomes: list[models.QuoteOutcome],
             gross_profit = (sum((Decimal(p) for p in profits), Decimal("0"))
                             if all(p is not None for p in profits) else None)
         elif rec.erp is not None and (erp_values or {}).get(rec.erp.quote_document_id) is not None:
-            value, gross_profit = erp_values[rec.erp.quote_document_id], None
+            (value, line_count), gross_profit = erp_values[rec.erp.quote_document_id], None
         else:
             continue
         won = rec.status is QuoteOutcomeStatus.WON
         out.append(outcomes_view.DecidedQuote(
-            quote_id=row.quote_id,
-            # Readable: the ERP's own number for a quote it raised, which is
-            # what a person can search for in their own book.
-            reference=(row.quote_id
+            quote_id=quote_id,
+            # Readable: the number the quote goes by (``_quote_numbers``), or the
+            # ERP's own for a quote it raised, which is what a person can search
+            # for in their own book.
+            reference=((numbers or {}).get(quote_id or "")
+                       or quote_id
                        or (rec.erp.number or rec.erp.external_ref if rec.erp else None)
                        or row.quote_document_ref
                        or row.quote_outcome_id),
@@ -1477,19 +1468,19 @@ def _decided_quotes(outcomes: list[models.QuoteOutcome],
             # the null ``quote_id`` caused, one level up. The company qualifies
             # it, exactly as it qualifies every other pointer on this branch,
             # and ``quote_outcome_id`` is the last resort so it cannot be blank.
-            row_id=(row.quote_id
-                    or (f"{row.quote_document_connection_id or rec.erp.connection_id}:"
-                        f"{rec.erp.external_ref}" if rec.erp else None)
+            row_id=(quote_id
+                    or (f"{rec.erp.connection_id}:{rec.erp.external_ref}"
+                        if rec.erp else None)
                     or row.quote_outcome_id),
-            customer_id=row.customer_id or "",
-            customer_label=(customer_names.get(row.customer_id or "")
-                            or row.customer_ref or "Unattributed"),
+            customer_id=party.customer_id or "",
+            customer_label=(customer_names.get(party.customer_id or "")
+                            or party.customer_ref or "Unattributed"),
             won=won,
             ever_sent=rec.ever_sent,
             loss_reason=("" if won
                          else (rec.loss_reason or LOSS_REASON_NOT_RECORDED)),
             decided_on=rec.decided_on,
-            lines=len(lines),
+            lines=line_count,
             value=value,
             gross_profit=gross_profit,
             source=rec.source.value if rec.source else "",
@@ -1509,7 +1500,7 @@ def _decided_quotes(outcomes: list[models.QuoteOutcome],
     return out
 
 
-def _priced_lines(outcomes: list[models.QuoteOutcome],
+def _priced_lines(decided: list[quote_service.OutcomeOfRecord],
                   lines_by_quote: dict[str, list[models.QuoteDecision]],
                   product_names: dict[str, str],
                   paid_before: dict[tuple[str, str], Decimal],
@@ -1521,10 +1512,18 @@ def _priced_lines(outcomes: list[models.QuoteOutcome],
     observed per line. Folding both into one loader would put the line grain in
     front of the win rate, which is the mistake the module docstring exists to
     prevent.
+
+    Won or lost is the outcome of record, as it is one function up. The row's
+    own status still reads SENT on a quote the customer accepted in the ERP, and
+    reading it filed those winning prices among the losing ones. A quote with no
+    row here has no priced snapshot either, so it adds no line.
     """
     out = []
-    for row in outcomes:
-        won = row.status == "WON"
+    for rec in decided:
+        row = rec.human
+        if row is None:
+            continue
+        won = rec.status is QuoteOutcomeStatus.WON
         for line in lines_by_quote.get(row.quote_id) or []:
             if not line.product_id or line.quoted_unit_price is None:
                 continue
@@ -1572,15 +1571,18 @@ class _QuoteEvidence:
     snapshot: Any
     th: Any
     as_of: date
-    decided: list[models.QuoteOutcome]
+    #: The outcome of record for every decided quote — the one answer
+    #: ``quote_service.decide`` gives, which is what sorts a quote into this or
+    #: into ``awaiting``. Quotes only the ERP holds are in here too.
+    decided: list[quote_service.OutcomeOfRecord]
     awaiting: list[models.QuoteOutcome]
     lines_by_quote: dict[str, list[models.QuoteDecision]]
+    #: What each quote made here is called. See ``_quote_numbers``.
+    numbers: dict[str, str]
     principal_names: dict[str, str]
     quotes: list[outcomes_view.DecidedQuote]
-    #: The outcome of record per row, keyed by ``quote_outcome_id`` — the one
-    #: answer ``quote_service.decide`` gives, which is what sorts a row into
-    #: ``decided`` or ``awaiting`` above.
-    records: dict[str, quote_service.OutcomeOfRecord] = field(default_factory=dict)
+    #: The accounts the ERP's own quotes were narrowed to, ``None`` for the book.
+    erp_customer_ids: Optional[frozenset[str]] = None
 
 
 def _records_of(session: Session, org: str,
@@ -1594,9 +1596,33 @@ def _records_of(session: Session, org: str,
     return quote_service.records_for_rows(session, org, rows)
 
 
-def _erp_line_values(session: Session, org: str,
-                     docs: list[models.QuoteDoc]) -> dict[str, Decimal]:
-    """Σ of each ERP document's *priced* line amounts, keyed by its id.
+def _quote_numbers(session: Session, org: str,
+                   rows: list[models.QuoteOutcome],
+                   records: dict[str, quote_service.OutcomeOfRecord],
+                   ) -> dict[str, str]:
+    """What a person calls each quote made here, keyed by its id.
+
+    The number on the document in the books where there is one, since that is
+    what the customer quotes back, else the workspace's own ``QB-0001``. A quote
+    neither knows is left out and goes by its id.
+    """
+    ids = {r.quote_id for r in rows if r.quote_id}
+    if not ids:
+        return {}
+    drafts = {quote_id: number for quote_id, number in session.execute(
+        select(models.QuoteDraft.quote_id, models.QuoteDraft.number)
+        .where(models.QuoteDraft.organization_id == org,
+               models.QuoteDraft.quote_id.in_(ids)))}
+    in_books = {r.quote_id: records[r.quote_outcome_id].erp.number for r in rows
+                if r.quote_id and records[r.quote_outcome_id].erp is not None}
+    return {qid: name for qid in ids
+            if (name := in_books.get(qid) or drafts.get(qid))}
+
+
+def _erp_line_values(session: Session, org: str, docs: list[models.QuoteDoc],
+                     ) -> dict[str, tuple[Decimal, int]]:
+    """Σ of each ERP document's *priced* line amounts and how many there are,
+    keyed by its id.
 
     The value a decided quote counts at when this platform holds no snapshot
     for it. Pre-tax line amounts, summed — the same grain as ``line_revenue``
@@ -1609,18 +1635,20 @@ def _erp_line_values(session: Session, org: str,
     refs = {d.external_ref for d in docs}
     if not refs:
         return {}
-    out: dict[str, Decimal] = {}
-    for ref, connection_id, amount in session.execute(
+    by_key: dict[tuple[str, Optional[str]], list[str]] = defaultdict(list)
+    for d in docs:
+        by_key[(d.external_ref, d.connection_id)].append(d.quote_document_id)
+    out: dict[str, tuple[Decimal, int]] = {}
+    for ref, connection_id, amount, priced in session.execute(
             select(models.ErpQuoteLine.quote_ref, models.ErpQuoteLine.connection_id,
-                   func.sum(models.ErpQuoteLine.amount))
+                   func.sum(models.ErpQuoteLine.amount), func.count())
             .where(models.ErpQuoteLine.organization_id == org,
                    models.ErpQuoteLine.quote_ref.in_(refs),
                    models.ErpQuoteLine.amount.is_not(None))
             .group_by(models.ErpQuoteLine.quote_ref,
                       models.ErpQuoteLine.connection_id)):
-        for d in docs:
-            if d.external_ref == ref and d.connection_id == connection_id:
-                out[d.quote_document_id] = Decimal(str(amount))
+        for quote_document_id in by_key.get((ref, connection_id), ()):
+            out[quote_document_id] = (Decimal(str(amount)), priced)
     return out
 
 
@@ -1633,24 +1661,34 @@ def _quote_evidence(session: Session, principal: Principal,
     # "awaiting an answer" on this screen and won on the ERP tab.
     rows = _scoped_outcomes(session, org, principal, _DECIDED + _AWAITING, group)
     records = _records_of(session, org, rows)
-    decided = [r for r in rows if records[r.quote_outcome_id].decided]
     awaiting = [r for r in rows if not records[r.quote_outcome_id].decided]
-    lines_by_quote = _latest_lines(
-        session, org, [o.quote_id for o in decided + awaiting])
+    lines_by_quote = quote_service.lines_as_sent(
+        session, org, [r.quote_id for r in rows])
+    # And the quotes raised and decided in the ERP, which have no row to read.
+    # Narrowed as ``_scoped_outcomes`` narrows: the reader's accounts, then the
+    # group, each only ever removing.
+    scope = _assigned_customer_ids(session, principal)
+    if group is not None:
+        members = frozenset(group.entity_ids)
+        scope = members if scope is None else scope & members
+    decided = [records[r.quote_outcome_id] for r in rows
+               if records[r.quote_outcome_id].decided]
+    decided += quote_book_view.decided_only_in_the_erp(session, org,
+                                                       customer_ids=scope)
     principal_names, principal_of, line_of = _quote_facets(session, org, th)
     # The ERP's priced lines, for the decided quotes this platform never
     # snapshotted — one query, only for the rows that need it.
     erp_values = _erp_line_values(session, org, [
-        records[r.quote_outcome_id].erp for r in decided
-        if records[r.quote_outcome_id].erp is not None
-        and not lines_by_quote.get(r.quote_id or "")])
+        rec.erp for rec in decided if rec.erp is not None
+        and not (rec.human and lines_by_quote.get(rec.human.quote_id or ""))])
+    numbers = _quote_numbers(session, org, rows, records)
     return _QuoteEvidence(
         org=org, snapshot=snapshot, th=th, as_of=clock.today(th.timezone),
         decided=decided, awaiting=awaiting, lines_by_quote=lines_by_quote,
-        principal_names=principal_names,
+        numbers=numbers, principal_names=principal_names,
         quotes=_decided_quotes(decided, lines_by_quote, snapshot.customer_names,
-                               principal_of, line_of, records, erp_values),
-        records=records)
+                               principal_of, line_of, erp_values, numbers),
+        erp_customer_ids=scope)
 
 
 @router.get("/quote-outcomes")
@@ -1693,6 +1731,7 @@ def quote_outcomes(months: int = Query(12, ge=1, le=36),
     result["awaiting"] = [
         {
             "quote_id": row.quote_id,
+            "reference": ev.numbers.get(row.quote_id or "") or row.quote_id,
             "customer_id": row.customer_id,
             "customer_label": (snapshot.customer_names.get(row.customer_id or "")
                                or row.customer_ref or "Unattributed"),
@@ -1728,6 +1767,13 @@ def quote_outcomes(months: int = Query(12, ge=1, le=36),
     #: recorded why. Real decisions, counted — and named, because a loss with
     #: no reason is one the loss mix cannot learn from.
     result["erp_decided_quotes"] = sum(1 for q in quotes if q.source == "ERP")
+    #: Quotes in the books nobody has said the end of — the Unanswered list, in
+    #: this reader's scope. In neither count above, and named because the books
+    #: record a win far more readily than a loss: a rate with none of these
+    #: beside it reads as complete when it is not.
+    result["unanswered_in_books"] = len(unrecorded_view.build(
+        session, org, as_of=as_of, customer_names=snapshot.customer_names,
+        customer_ids=ev.erp_customer_ids))
     return _envelope(
         result, th=th, group=group_scope.ref(group),
         empty_reason=(None if quotes else
@@ -1853,7 +1899,9 @@ def quote_book_list(limit: int = Query(200, ge=1, le=1000),
     Every role, for the reason ``/unrecorded-quotes`` is: nothing here is
     derived from cost. ``value`` is each quote's own selling total, and the rest
     is dates, the ERP's own status word and the outcome read off it. A
-    salesperson is narrowed to their own accounts by the same rule.
+    salesperson is narrowed to their own accounts by the same rule, and is sent
+    a field the ERP's administrator added only where an owner has said they may
+    be (``erp_fields``): nothing else here could be a cost, and one of those can.
 
     Thin, by rule. The read, the ordering and the counts are
     ``commercial/insight/quote_book``; this maps the page size, applies role
@@ -1875,7 +1923,9 @@ def quote_book_list(limit: int = Query(200, ge=1, le=1000),
     # badge says the same thing, and a column of identical badges is decoration
     # that costs width.
     result["companies"] = companies.count
-    result["quotes_listed"] = [row.to_dict() for row in rows[:limit]]
+    fields = erp_fields.readable_by(session, org,
+                                    management=principal.is_manager_or_owner)
+    result["quotes_listed"] = [row.to_dict(fields=fields) for row in rows[:limit]]
     result["listed"] = len(result["quotes_listed"])
     return _envelope(
         result, th=th,
@@ -2374,16 +2424,14 @@ def stock_position(item_group: Optional[groups.ResolvedGroup] =
     carrying = stock.Carrying(annual_pct=th.carrying_cost_annual_pct,
                               dead_days=th.dead_stock_days,
                               slow_days=th.slow_stock_days,
-                              rate_is_published=th.carrying_rate_is_published)
+                              drain_withheld=th.carrying_rate_is_published)
     result = stock.build(lines, as_of, carrying, with_cost=with_cost)
     if not with_cost:
         result["unavailable"].append({
             "series": "inventory_value_and_carrying_rate",
             "kind": absence.WITHHELD,
             "reason": ("What the stock cost and what rate it is carried at are "
-                       "management information. What it costs you to keep it "
-                       "each month is not — that is the number this screen is "
-                       "for, and it is on every row."),
+                       "management information."),
         })
         # And what each line *returns* on that cash, which is the other question
         # about the same shelf. Named here rather than only on the endpoint that
@@ -2640,6 +2688,27 @@ def _bills_by_vendor(session: Session,
             for vid, n in counts.items()}
 
 
+def _supplier_order(po: models.PurchaseOrderDoc,
+                    vendors: dict[str, models.Vendor]) -> supply.SupplierOrder:
+    return supply.SupplierOrder(
+        vendor_id=po.vendor_id,
+        vendor_label=(vendors[po.vendor_id].name if po.vendor_id in vendors
+                      # An order whose supplier the vendor pull did not return
+                      # is still an order. Named honestly rather than dropped
+                      # or attributed to somebody else.
+                      else "Supplier not in the contact list"),
+        number=po.number,
+        ordered_on=po.date,
+        expected_on=po.expected_date,
+        received_on=po.received_on,
+        pending_qty=(float(po.pending_qty) if po.pending_qty is not None else None),
+        ordered_qty=(float(po.ordered_qty) if po.ordered_qty is not None else None),
+        total=(float(po.total) if po.total is not None else None),
+        status=po.status or "",
+        received_status=po.received_status,
+    )
+
+
 def _item_cost_ranges(session: Session, org: str) -> list[supply.ItemCostRange]:
     """How far each repeat-bought item's unit cost has ranged, per supplier.
 
@@ -2727,22 +2796,7 @@ def supplier_position(
                         missing="purchase order", group=group)
 
     orders = [
-        supply.SupplierOrder(
-            vendor_id=po.vendor_id,
-            vendor_label=(vendors[po.vendor_id].name if po.vendor_id in vendors
-                          # An order whose supplier the vendor pull did not
-                          # return is still an order. Named honestly rather
-                          # than dropped or attributed to somebody else.
-                          else "Supplier not in the contact list"),
-            number=po.number,
-            ordered_on=po.date,
-            expected_on=po.expected_date,
-            received_on=po.received_on,
-            pending_qty=float(po.pending_qty or 0),
-            ordered_qty=float(po.ordered_qty or 0),
-            total=(float(po.total) if po.total is not None else None),
-            status=po.status or "",
-        )
+        _supplier_order(po, vendors)
         for po in rows
     ]
     # The agreed term where one was recorded, the ERP's otherwise. A supplier
@@ -3047,16 +3101,7 @@ def _vendor_bonds(session: Session, org: str,
     # Reliability comes from orders, not from bills: a bill is what arrived, and
     # "did they leave an order hanging" is only answerable from the order.
     orders = [
-        supply.SupplierOrder(
-            vendor_id=po.vendor_id,
-            vendor_label=(vendors[po.vendor_id].name if po.vendor_id in vendors
-                          else "Supplier not in the contact list"),
-            number=po.number, ordered_on=po.date, expected_on=po.expected_date,
-            received_on=po.received_on,
-            pending_qty=float(po.pending_qty or 0),
-            ordered_qty=float(po.ordered_qty or 0),
-            total=(float(po.total) if po.total is not None else None),
-            status=po.status or "")
+        _supplier_order(po, vendors)
         for po in session.scalars(
             select(models.PurchaseOrderDoc)
             .where(models.PurchaseOrderDoc.organization_id == org)).all()
@@ -3343,22 +3388,16 @@ def _lost_asks(session: Session, org: str,
                customer_id: str) -> list[wallet.LostAsk]:
     """Quotes this customer did not give us, valued from their own snapshots.
 
-    The value comes from the `QuoteDecision` rows the quote carried, summed per
-    quote — that is what was actually put in front of the customer, and it is
-    already frozen against the day it was priced. Re-pricing today's catalogue
+    The value is that of the lines they were last sent (``lines_as_sent``) —
+    what was actually put in front of the customer, already frozen against the
+    day it was priced. Every row the quote ever wrote used to be summed, so one
+    re-priced three times was lost three times over. Re-pricing today's catalogue
     to value a quote lost in March would be valuing a thing that never happened.
 
     ``line_revenue`` only. The snapshot also holds cost, COGS and margin, and
     none of the three is touched here — which is what keeps this endpoint
     readable by a salesperson.
     """
-    values = dict(session.execute(
-        select(models.QuoteDecision.quote_id,
-               func.sum(models.QuoteDecision.line_revenue))
-        .where(models.QuoteDecision.organization_id == org,
-               models.QuoteDecision.customer_id == customer_id)
-        .group_by(models.QuoteDecision.quote_id)).all())
-
     # Every row on the account, then the outcome of record picks the losses:
     # a quote the ERP recorded as declined is a lost ask here too, with no
     # reason and therefore on neither side of the went-elsewhere split.
@@ -3367,12 +3406,13 @@ def _lost_asks(session: Session, org: str,
             models.QuoteOutcome.organization_id == org,
             models.QuoteOutcome.customer_id == customer_id)).all()
     records = _records_of(session, org, rows)
+    lost = [r for r in rows
+            if records[r.quote_outcome_id].status is QuoteOutcomeStatus.LOST]
+    values = _values_as_sent(session, org, [r.quote_id for r in lost])
 
     out: list[wallet.LostAsk] = []
-    for row in rows:
+    for row in lost:
         rec = records[row.quote_outcome_id]
-        if rec.status is not QuoteOutcomeStatus.LOST:
-            continue
         value = values.get(row.quote_id)
         if value is None:
             # A lost quote with no priced snapshot behind it has no value to
@@ -3388,7 +3428,7 @@ def _lost_asks(session: Session, org: str,
         went_elsewhere = (QuoteLossReason(rec.loss_reason).went_elsewhere
                           if rec.loss_reason else None)
         out.append(wallet.LostAsk(
-            quote_id=row.quote_id, value=Decimal(str(value)),
+            quote_id=row.quote_id, value=value,
             decided_on=rec.decided_on,
             went_elsewhere=went_elsewhere))
     return out
@@ -3406,13 +3446,19 @@ def _quoted_revenue(session: Session, org: str, customer_id: str) -> Decimal:
             models.QuoteOutcome.organization_id == org,
             models.QuoteOutcome.customer_id == customer_id,
             models.QuoteOutcome.status == QuoteOutcomeStatus.WON.value)).all()
-    if not won:
-        return Decimal("0")
-    total = session.scalar(
-        select(func.sum(models.QuoteDecision.line_revenue))
-        .where(models.QuoteDecision.organization_id == org,
-               models.QuoteDecision.quote_id.in_(won)))
-    return Decimal(str(total)) if total is not None else Decimal("0")
+    return sum(_values_as_sent(session, org, won).values(), Decimal("0"))
+
+
+def _values_as_sent(session: Session, org: str,
+                    quote_ids: Iterable[Optional[str]]) -> dict[str, Decimal]:
+    """What each quote came to as the customer last had it. A quote with no
+    priced line is absent rather than nought."""
+    out: dict[str, Decimal] = {}
+    for quote_id, lines in quote_service.lines_as_sent(session, org, quote_ids).items():
+        priced = [ln.line_revenue for ln in lines if ln.line_revenue is not None]
+        if priced:
+            out[quote_id] = sum((Decimal(v) for v in priced), Decimal("0"))
+    return out
 
 
 def _tender_observations(session: Session, org: str,
@@ -4264,6 +4310,7 @@ def set_account_owner(body: AccountOwnerIn,
     row.note = body.note
     row.set_by_user_id = principal.user_id
     session.flush()
+    follow_owner(session, customer)
     return {"customer_id": row.customer_id, "owner_user_id": row.user_id,
             "owner_name": user.name, "owner_source": ownership.TYPED,
             "synced_user_id": customer.assigned_user_id}
@@ -4291,6 +4338,8 @@ def clear_account_owner(customer_id: str,
     session.delete(row)
     session.flush()
     customer = session.get(models.Customer, customer_id)
+    if customer is not None:
+        follow_owner(session, customer)
     fell_back = ownership.effective(None,
                                     customer.assigned_user_id if customer else None)
     return {"customer_id": customer_id, "cleared": True,
@@ -4804,6 +4853,8 @@ class SimulationRequest(BaseModel):
     price_change_pct: Optional[float] = Field(None, ge=-0.9, le=2.0)
     assumed_volume_change: float = Field(0.0, ge=-1.0, le=2.0)
     floor: Optional[float] = Field(None, ge=0.0, lt=1.0)
+    #: Who to win back. Empty means everybody who has gone quiet: the customers
+    #: the home page counts, whose "Model it" opens this scenario.
     customer_ids: list[str] = Field(default_factory=list)
     recovery_share: float = Field(1.0, ge=0.0, le=1.0)
     # Scope: leaving both unset simulates the whole book.
@@ -4851,7 +4902,7 @@ def _state_scenario(session: Session, org: str, th, body: "SimulationRequest",
     carrying = stock.Carrying(annual_pct=th.carrying_cost_annual_pct,
                               dead_days=th.dead_stock_days,
                               slow_days=th.slow_stock_days,
-                              rate_is_published=th.carrying_rate_is_published)
+                              drain_withheld=th.carrying_rate_is_published)
 
     if body.scenario == simulate.INVENTORY_CHANGE:
         states = state_engine.load(session, org, INVENTORY, on)
@@ -4895,6 +4946,14 @@ def _state_scenario(session: Session, org: str, th, body: "SimulationRequest",
         days=body.delay_days, as_of=as_of)
 
 
+def _quiet_customers(session: Session, principal: Principal) -> list[str]:
+    rows, names, as_of, _folded = _flow_rows(session, principal)
+    if as_of is None:
+        return []
+    quiet = cohorts.dormancy(rows, names, as_of, limit=None)
+    return [c["customer_id"] for c in quiet["customers"]]
+
+
 @router.post("/simulate")
 def run_simulation(body: SimulationRequest,
                    principal: Principal = Depends(require_manager_or_owner),
@@ -4927,11 +4986,9 @@ def run_simulation(body: SimulationRequest,
         result = simulate.margin_floor(
             lines, floor=body.floor if body.floor is not None else th.margin_floor)
     elif body.scenario == simulate.CUSTOMER_RECOVERY:
-        if not body.customer_ids:
-            raise HTTPException(status.HTTP_400_BAD_REQUEST,
-                                "customer_ids is required for CUSTOMER_RECOVERY.")
         result = simulate.customer_recovery(
-            lines, customer_ids=body.customer_ids,
+            lines, customer_ids=body.customer_ids or _quiet_customers(
+                session, principal),
             recovery_share=body.recovery_share)
     else:
         raise HTTPException(
@@ -4951,34 +5008,67 @@ def run_simulation(body: SimulationRequest,
 # it starts working a number out for itself is the moment this page and the
 # Cash screen can disagree about what "overdue" means.
 
-def _last_two_syncs(session: Session, org: str) -> tuple[Optional[dict], Optional[dict]]:
-    """The most recent completed sync and the one before it.
+def _sync_dict(run: Optional[models.SyncRun],
+               status: Optional[str] = None) -> Optional[dict]:
+    if run is None:
+        return None
+    return {
+        "status": status or run.status,
+        "started_at": clock.iso(run.started_at),
+        "finished_at": clock.iso(run.finished_at),
+    }
+
+
+def _syncs(session: Session, org: str,
+           company: Optional[models.ZohoConnection] = None, name: str = "",
+           ) -> tuple[Optional[dict], Optional[dict], daily_view.CompanySync]:
+    """The most recent sync, the one before it, and where that leaves the books.
 
     Two, because the "what moved" band reports the window *between* them: the
     rows the latest run brought in that the run before it had not.
+
+    Of one ``company``: its own runs, and the runs that read every company at
+    once and started after it was connected. Such a run records how each
+    company's own part of it ended, and that is the word taken here: one company
+    refusing its sign-in says nothing about the others. Where the run recorded
+    none — it stopped before reaching the company, or is from before this was
+    kept — its own status stands. Without ``company``, every run of the
+    organization.
     """
-    rows = session.scalars(
-        select(models.SyncRun)
-        .where(models.SyncRun.organization_id == org)
-        .order_by(models.SyncRun.started_at.desc())
-        .limit(2)).all()
-
-    def _d(run: Optional[models.SyncRun]) -> Optional[dict]:
-        if run is None:
-            return None
-        return {
-            "status": run.status,
-            "started_at": clock.iso(run.started_at),
-            "finished_at": clock.iso(run.finished_at),
-        }
-
-    return (_d(rows[0] if rows else None), _d(rows[1] if len(rows) > 1 else None))
+    ended_as: Any = models.SyncRun.status
+    runs = (select(models.SyncRun)
+            .where(models.SyncRun.organization_id == org)
+            .order_by(models.SyncRun.started_at.desc()))
+    if company is not None:
+        ended_as = func.coalesce(
+            models.SyncRun.notes[
+                (COMPANIES_NOTE, company.connection_id, "status")].as_string(),
+            models.SyncRun.status)
+        runs = runs.where(or_(
+            models.SyncRun.connection_id == company.connection_id,
+            and_(models.SyncRun.connection_id.is_(None),
+                 models.SyncRun.started_at >= company.created_at)))
+    latest = session.scalars(runs.limit(2)).all()
+    ended = session.execute(
+        runs.add_columns(ended_as)
+        .where(models.SyncRun.status.not_in(SYNC_IN_PROGRESS)).limit(1)).first()
+    good = session.scalars(runs.where(
+        models.SyncRun.status.not_in(SYNC_IN_PROGRESS), ended_as == "OK")
+        .limit(1)).first()
+    return (
+        _sync_dict(latest[0] if latest else None),
+        _sync_dict(latest[1] if len(latest) > 1 else None),
+        daily_view.CompanySync(
+            company=name, last_sync=_sync_dict(*ended) if ended else None,
+            good_at=clock.iso(good.finished_at or good.started_at) if good else None,
+            running=bool(latest) and latest[0].status in SYNC_IN_PROGRESS))
 
 
 def _moved_since(session: Session, org: str, since: datetime,
                  companies: Companies,
                  until: Optional[datetime] = None,
-                 on_document_dates: bool = False) -> dict[str, Any]:
+                 on_document_dates: bool = False,
+                 since_by_company: Optional[dict[str, datetime]] = None) -> dict[str, Any]:
     """What moved in the window, by kind and by company — with two calendars.
 
     The default reading is keyed on ``created_at`` — when PIE first wrote the
@@ -4997,6 +5087,11 @@ def _moved_since(session: Session, org: str, since: datetime,
     when nobody chose one. Customers and items stay on ``created_at`` in both
     modes — a master record has no business date to be counted by — and their
     tiles say "first seen" either way.
+
+    ``since_by_company`` starts each company's ingest window at its own previous
+    sync, ``since`` being for rows of none of them. Three companies pulled one
+    after another each finish minutes apart, and one window for all three opened
+    when the second had finished and counted only the last.
 
     Counted per company here rather than split out of a builder's list: those
     lists are capped, so a breakdown taken from one would not add up to its own
@@ -5033,7 +5128,13 @@ def _moved_since(session: Session, org: str, since: datetime,
             if until is not None:
                 bounds.append(business_date <= until.date())
         else:
-            bounds.append(model.created_at >= since)
+            own = since_by_company or {} if has_conn else {}
+            bounds.append(or_(
+                *(and_(model.connection_id == conn, model.created_at >= start)
+                  for conn, start in own.items()),
+                and_(or_(model.connection_id.is_(None),
+                         model.connection_id.not_in(list(own))) if own else true(),
+                     model.created_at >= since)))
             # Inclusive at the top: ``until`` already carries end-of-day when
             # the caller chose a date, so a strict `<` here would drop
             # everything that arrived on the last day of the range asked for.
@@ -5097,7 +5198,13 @@ def daily(moved_from: Optional[date] = Query(None),
     org, snapshot, th = _labels_only(session, principal)
     as_of = _as_of(snapshot) or clock.today(th.timezone)
     companies = Companies(session, org)
-    last_sync, previous_sync = _last_two_syncs(session, org)
+    last_sync, previous_sync, whole_book = _syncs(session, org)
+    by_company = {
+        c.connection_id: _syncs(session, org, c, companies.label_for(c.connection_id))
+        for c in session.scalars(
+            select(models.ZohoConnection)
+            .where(models.ZohoConnection.organization_id == org,
+                   models.ZohoConnection.enabled.is_(True)))}
 
     # ── each band's source, loaded the way its own screen loads it ──────────
     cash: dict[str, Any] = {}
@@ -5120,7 +5227,7 @@ def daily(moved_from: Optional[date] = Query(None),
             stock.Carrying(annual_pct=th.carrying_cost_annual_pct,
                            dead_days=th.dead_stock_days,
                            slow_days=th.slow_stock_days,
-                           rate_is_published=th.carrying_rate_is_published),
+                           drain_withheld=th.carrying_rate_is_published),
             with_cost=True)
 
     vendors = {v.vendor_id: v for v in session.scalars(
@@ -5129,16 +5236,7 @@ def daily(moved_from: Optional[date] = Query(None),
         select(models.PurchaseOrderDoc)
         .where(models.PurchaseOrderDoc.organization_id == org)).all()
     supply_result = supply.build(
-        [supply.SupplierOrder(
-            vendor_id=po.vendor_id,
-            vendor_label=(vendors[po.vendor_id].name if po.vendor_id in vendors
-                          else "Supplier not in the contact list"),
-            number=po.number, ordered_on=po.date, expected_on=po.expected_date,
-            received_on=po.received_on,
-            pending_qty=float(po.pending_qty or 0),
-            ordered_qty=float(po.ordered_qty or 0),
-            total=(float(po.total) if po.total is not None else None),
-            status=po.status or "") for po in po_rows],
+        [_supplier_order(po, vendors) for po in po_rows],
         as_of) if po_rows else {}
 
     # Cadence needs the lines, and is the one genuinely expensive read here.
@@ -5187,13 +5285,18 @@ def daily(moved_from: Optional[date] = Query(None),
     # A chosen day means business dates; no choice means "since the last
     # sync", by ingest. See `_moved_since` for why the two calendars exist.
     moved = (_moved_since(session, org, since, companies, until=until,
-                          on_document_dates=moved_from is not None)
+                          on_document_dates=moved_from is not None,
+                          since_by_company=None if moved_from is not None else {
+                              conn: daily_view.window_since(last, previous, now=clock.now())[0]
+                              for conn, (last, previous, _) in by_company.items()})
              if since else {})
 
     return _envelope(
         daily_view.assemble(
             now=clock.now(), as_of=as_of, state_on=cash_on or stock_on,
-            last_sync=last_sync, approvals_pending=int(approvals_pending),
+            last_sync=last_sync,
+            companies=[standing for _, _, standing in by_company.values()] or [whole_book],
+            approvals_pending=int(approvals_pending),
             decisions_by_band=decisions_by_band, stock=stock_result,
             supply=supply_result, cadence=cadence_result, cash=cash,
             moved=moved, moved_window=(moved_from, moved_to),
@@ -5522,6 +5625,34 @@ def withholding_crossings(principal: Principal = Depends(require_manager_or_owne
                        "No supplier is near the threshold this financial year.")))
 
 
+def _sales_on_file_from(session: Session, org: str) -> dict[str, date]:
+    """The day each company's sales are on file from, by connection.
+
+    The earliest start date a finished sync of it asked for, because a book read
+    from 1 April whose first invoice is dated the 3rd is complete. Its first
+    invoice where that is earlier, or where no such sync is on record.
+    """
+    asked = session.execute(
+        select(models.SyncRun.connection_id, func.min(models.SyncRun.since))
+        .where(models.SyncRun.organization_id == org,
+               models.SyncRun.status == "OK",
+               models.SyncRun.connection_id.is_not(None),
+               models.SyncRun.since.is_not(None))
+        .group_by(models.SyncRun.connection_id)).all()
+    sold = session.execute(
+        select(models.Customer.connection_id, func.min(models.SalesTxn.date))
+        .join(models.SalesTxn,
+              models.SalesTxn.customer_id == models.Customer.customer_id)
+        .where(models.SalesTxn.organization_id == org,
+               models.SalesTxn.line_revenue > 0,
+               models.Customer.connection_id.is_not(None))
+        .group_by(models.Customer.connection_id)).all()
+    out: dict[str, date] = {}
+    for connection_id, day in (*asked, *sold):
+        out[connection_id] = min(day, out.get(connection_id, day))
+    return out
+
+
 @router.get("/self-funding")
 def self_funding(principal: Principal = Depends(require_owner),
                  session: Session = Depends(get_session)) -> dict:
@@ -5565,7 +5696,7 @@ def self_funding(principal: Principal = Depends(require_owner),
                 for c in _companies(session, org) if c["customers"]}
 
     built = selffunding.reading(
-        rows, entities=entities,
+        rows, entities=entities, on_file_from=_sales_on_file_from(session, org),
         # Today rather than the book's own last trading day: which financial
         # years have *closed* is a fact about the calendar, not about when this
         # business last raised an invoice.

@@ -354,6 +354,19 @@ def test_the_browser_and_the_server_agree_what_an_own_book_candidate_is_called()
         f"sends {SELLABLE_LABEL!r}; every own-book candidate would go unmarked")
 
 
+def test_the_settings_form_knows_every_kind_of_setting_the_server_serves():
+    """A kind the browser had not heard of fell to the rule for a plain ratio,
+    which refuses an empty box — and the two settings that kind was made for are
+    the two that start out empty. So the whole form refused to save."""
+    from app.commercial import policy
+
+    source = _COMMENTS.sub("", PLATFORM_TYPES_TS.read_text())
+    declared = re.search(r"export type PolicyKind\s*=([^;]+);", source)
+    assert declared, "PolicyKind is not where this test looks for it"
+    assert ({policy._kind(name) for name in policy.EDITABLE}
+            == set(re.findall(r'"(\w+)"', declared.group(1))))
+
+
 # ── the send, the outcome, the worklist ──────────────────────────────────────
 # Three shapes the first version of this file did not check, each read by a
 # screen that would break in a browser and nowhere else: the send's reply is

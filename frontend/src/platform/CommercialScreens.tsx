@@ -18,7 +18,7 @@ import type {
   PeerRow,
   PlatformSession } from "./types";
 import { Bp, Labelled, typeLabel } from "./ui";
-import { money, count } from "../money";
+import { count, exactMoney, money } from "../money";
 import { pct, signedPct } from "./format";
 
 /**
@@ -387,9 +387,9 @@ export function CustomerItemScreen({
         <Kpi label="Change" value={pp(h.margin_change_pp)}
              tip="Percentage points, not percent. A move from 24% to 20% is −4 pp."
              tone={(h.margin_change_pp ?? 0) < 0 ? "warn" : undefined} />
-        <Kpi label="Net selling price" value={money(h.current_sell_price)} sub="per unit"
+        <Kpi label="Net selling price" value={exactMoney(h.current_sell_price)} sub="per unit"
              tip="What the customer actually paid per unit — the invoice rate after line discounts, not the list price." />
-        <Kpi label="Effective cost" value={money(h.current_effective_cost)} sub="per unit"
+        <Kpi label="Effective cost" value={exactMoney(h.current_effective_cost)} sub="per unit"
              tip="Purchase cost per unit from the bills, after landed costs and supplier discounts. Where no bill covers a sale, the margin is absent rather than assumed." />
         <Kpi label="Historical margin gap" value={money(h.historical_margin_gap)}
              sub={h.annualized_historical_margin_gap
@@ -466,7 +466,7 @@ export function CustomerItemScreen({
                     Median selling price
                   </Labelled>
                 </dt>
-                <dd>{money(data.peers.median_price)}</dd>
+                <dd>{exactMoney(data.peers.median_price)}</dd>
               </div>
               <div><dt>Median margin</dt><dd>{pct(data.peers.median_margin)}</dd></div>
               <div>
@@ -518,7 +518,7 @@ export function CustomerItemScreen({
                   </span>
                 ) : null,
             },
-            numeric<PeerRow>("net_sell_price", "Selling price", money),
+            numeric<PeerRow>("net_sell_price", "Selling price", exactMoney),
             numeric<PeerRow>("margin", "Margin", (v) => pct(v)),
             numeric<PeerRow>("qty", "Volume", num),
             numeric<PeerRow>("txn_count", "Orders", (v) => String(v)),
@@ -581,16 +581,16 @@ export function CustomerItemScreen({
               cellClass: "mono", minWidth: 130,
               valueFormatter: (p) => p.value || "—" },
             numeric<CustomerItemTxn>("qty", "Qty", num),
-            numeric<CustomerItemTxn>("rate", "Rate", money),
+            numeric<CustomerItemTxn>("rate", "Rate", exactMoney),
             numeric<CustomerItemTxn>("discount_percent", "Disc",
                                      (v) => pct(v / 100)),
-            numeric<CustomerItemTxn>("net_sell_price", "Net price", money),
+            numeric<CustomerItemTxn>("net_sell_price", "Net price", exactMoney),
             {
-              ...numeric<CustomerItemTxn>("effective_cost", "Eff. cost", money),
+              ...numeric<CustomerItemTxn>("effective_cost", "Eff. cost", exactMoney),
               // "no cost" rather than an em dash: an uncosted line is a gap in
               // the bill history, not a missing value, and the two are acted on
               // differently.
-              valueFormatter: (p) => (p.value == null ? "no cost" : money(Number(p.value))),
+              valueFormatter: (p) => (p.value == null ? "no cost" : exactMoney(Number(p.value))),
             },
             numeric<CustomerItemTxn>("gross_profit", "GP", money),
             numeric<CustomerItemTxn>("margin", "Margin", (v) => pct(v)),
@@ -689,11 +689,11 @@ function PriceCostChart({ series }: { series: CustomerItemDetail["series"] }) {
             <>
               <strong>{when(p.date)}</strong>
               <br />
-              Price {money(p.net_sell_price as number)}
+              Price {exactMoney(p.net_sell_price as number)}
               <br />
               {p.effective_cost == null
                 ? <span style={{ opacity: 0.8 }}>No purchase cost on record</span>
-                : <>Cost {money(p.effective_cost)}</>}
+                : <>Cost {exactMoney(p.effective_cost)}</>}
             </>
           }
         >

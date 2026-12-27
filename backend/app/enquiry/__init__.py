@@ -39,6 +39,7 @@ from .capture import (  # noqa: F401
     capture,
     disposition_history,
     export,
+    follow_quote,
     live_disposition,
     set_disposition,
 )

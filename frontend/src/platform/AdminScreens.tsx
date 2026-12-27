@@ -38,8 +38,10 @@ import { DataGrid, type ColDef } from "./DataGrid";
 import { EmptyState, ErrorState, LoadingState, MetricCard, StatusChip, type Tone } from "./kit";
 import { policyProblems } from "./policySchema";
 import { Bp, Labelled } from "./ui";
+import { CompanySection } from "./CompanySection";
+import { ErpFieldsSection } from "./ErpFieldsSection";
 import { QuoteFieldsSection } from "./QuoteFieldsSection";
-import { money, moneySymbol } from "../money";
+import { exactMoney, money, moneySymbol } from "../money";
 import { pct } from "./format";
 
 /**
@@ -80,6 +82,7 @@ function ApprovalCard({
   const [busy, setBusy] = useState(false);
   const [open, setOpen] = useState(false);
   const s = (req.subject ?? {}) as Record<string, number | string | null>;
+  const deskCost = req.subject?.cost_desk_only === true;
   const isMine = req.requested_by_user_id === session.user_id;
 
   async function act(status: string) {
@@ -117,14 +120,20 @@ function ApprovalCard({
           whole subject for a salesperson, including on their own request. */}
       {req.subject && req.kind === "QUOTE_LINE_PRICE" && (
         <dl className="ap-econ">
-          <div><dt>Quoted</dt><dd>{money(s.quoted_unit_price)}</dd></div>
+          <div><dt>Quoted</dt><dd>{exactMoney(s.quoted_unit_price)}</dd></div>
           <div>
             <dt>
-              <Labelled tip="Purchase cost after landed costs and supplier discounts — what this piece actually cost to put on the shelf, not the list price of the item.">
-                Effective cost
-              </Labelled>
+              {deskCost ? (
+                <Labelled tip="The person quoting typed this cost, and nothing on record backs it. The margin here rests on it.">
+                  Cost typed by the desk
+                </Labelled>
+              ) : (
+                <Labelled tip="Purchase cost after landed costs and supplier discounts — what this piece actually cost to put on the shelf, not the list price of the item.">
+                  Effective cost
+                </Labelled>
+              )}
             </dt>
-            <dd>{money(s.unit_cost)}</dd>
+            <dd>{exactMoney(s.unit_cost)}</dd>
           </div>
           <div>
             <dt>
@@ -280,7 +289,8 @@ export function ApprovalsScreen({ session }: { session: PlatformSession }) {
                   A request is raised when a price crosses a policy boundary — under the
                   approval floor, or under cost. It is not advisory: a quote with an
                   unapproved line is refused at the point it would be sent, and an approval
-                  covers the price it was granted at, so re-pricing lower needs asking again.
+                  covers the item, quantity and price it was granted at, so changing one of
+                  them needs asking again.
                 </>
               }
             >
@@ -412,13 +422,19 @@ function num(v: unknown): number {
   return typeof v === "number" ? v : Number(v);
 }
 
+/** Stored as 0.24 and typed as 24, whether or not it may be left empty. */
+function isRatio(f: PolicyField): boolean {
+  return f.kind === "ratio" || f.kind === "optional_ratio";
+}
+
 /** A stored value rendered into the box the user types in.
  *
  * Ratios are the only kind that scale — a ratio is stored as 0.24 and typed as
  * 24. A day count that fell through to this branch was shown as "36500" for a
  * 365-day threshold, so the kinds are exhaustive here rather than defaulting. */
 function toInput(f: PolicyField): string {
-  if (f.kind === "ratio") return String(Math.round(num(f.value) * 10000) / 100);
+  if (f.kind === "optional_ratio" && f.value === null) return "";
+  if (isRatio(f)) return String(Math.round(num(f.value) * 10000) / 100);
   if (f.kind === "money") return String(num(f.value));
   if (f.kind === "days") return String(Math.round(num(f.value)));
   if (f.kind === "flag") return f.value ? "true" : "false";
@@ -436,13 +452,14 @@ function toFamilies(f: PolicyField | undefined): Families {
 function unitFor(f: PolicyField): string {
   // The symbol follows the organization's currency; it was "₹" regardless.
   if (f.kind === "money") return moneySymbol();
-  if (f.kind === "ratio") return PP_FIELDS.has(f.field) ? "pp" : "%";
+  if (isRatio(f)) return PP_FIELDS.has(f.field) ? "pp" : "%";
   if (f.kind === "days") return "days";
   return "";
 }
 
 /** "reset to 24%", "reset to ₹500", "reset to 365 days", "reset to off". */
 function resetLabel(f: PolicyField): string {
+  if (f.default === null) return "not set";
   if (f.kind === "flag") return f.default ? "on" : "off";
   const value = toInput({ ...f, value: f.default });
   const unit = unitFor(f);
@@ -530,7 +547,7 @@ function FloorBacktestPanel({ token, minMargin, marginFloor, ready }: {
           <Typography variant="body2" component="div">
             Out of {report.lines_examined} priced here.
             {report.revenue_newly_gated
-              ? ` They are worth ₹${report.revenue_newly_gated} between them.`
+              ? ` They are worth ${money(report.revenue_newly_gated)} between them.`
               : ""}
             {report.no_longer_requires_approval > 0
               ? ` ${report.no_longer_requires_approval} line(s) would no longer have needed one.`
@@ -572,7 +589,7 @@ function FloorBacktestPanel({ token, minMargin, marginFloor, ready }: {
 }
 
 
-function MarginPolicySection({
+export function MarginPolicySection({
   token,
   policy,
   fixed,
@@ -633,7 +650,7 @@ function MarginPolicySection({
     scalars.forEach((f) => {
       const raw = Number(draft[f.field]);
       if (!Number.isFinite(raw)) return;
-      out[f.field] = f.kind === "ratio" ? raw / 100 : raw;
+      out[f.field] = isRatio(f) ? raw / 100 : raw;
     });
     return out;
   }, [draft, scalars]);
@@ -691,6 +708,10 @@ function MarginPolicySection({
           patch.quantity_band_edges = edges.map((n) => Math.round(n));
         } else if (f.kind === "flag") {
           (patch as Record<string, unknown>)[f.field] = raw === "true";
+        } else if (f.kind === "optional_ratio" && raw.trim() === "") {
+          // Emptied on purpose: back to not decided. Sent as a number it would
+          // be 0%, which is a claim.
+          clear.push(f.field);
         } else {
           const n = Number(raw);
           if (!Number.isFinite(n)) throw new Error(`${f.label}: not a number.`);
@@ -698,7 +719,7 @@ function MarginPolicySection({
             throw new Error(`${f.label}: must be at least one day.`);
           }
           (patch as Record<string, unknown>)[f.field] =
-            f.kind === "ratio" ? n / 100
+            isRatio(f) ? n / 100
               : f.kind === "days" ? Math.round(n)
               : n;
         }
@@ -842,7 +863,7 @@ function MarginPolicySection({
                     id={`mp-${f.field}`}
                     className="input"
                     type={f.kind === "band_edges" ? "text" : "number"}
-                    step={f.kind === "ratio" ? "0.5" : "1"}
+                    step={isRatio(f) ? "0.5" : "1"}
                     // A day count has no fractional part and the spinner should
                     // not offer one.
                     min={f.kind === "days" ? 1 : undefined}
@@ -1895,9 +1916,12 @@ function SessionsSection({ onSignedOutEverywhere }: { onSignedOutEverywhere: () 
 }
 
 export function SettingsScreen(
-  { session, onToken, onSignedOutEverywhere }: {
+  { session, onToken, onTimezone, onSignedOutEverywhere }: {
     session: PlatformSession;
     onToken: (token: string) => void;
+    /** Every time on screen is drawn in the company's zone, so the shell is told
+     *  when it moves and does not wait for the next reload. */
+    onTimezone: (zone: string) => void;
     /** "Sign out everywhere" ends this session too, so the shell must be told
      *  rather than left drawing a signed-in frame over a dead cookie. */
     onSignedOutEverywhere: () => void;
@@ -2060,6 +2084,9 @@ export function SettingsScreen(
           salesperson's sessions are as much theirs to end as an owner's. */}
       <SessionsSection onSignedOutEverywhere={onSignedOutEverywhere} />
 
+      {/* ── the company ── */}
+      {!isSales && <CompanySection token={session.token} onTimezone={onTimezone} />}
+
       {/* ── users and roles ── */}
       {!isSales && (
         <Bp className="st-section">
@@ -2165,6 +2192,9 @@ export function SettingsScreen(
       {!isSales && policy && (
         <QuoteFieldsSection token={session.token} canManage={canManage} />
       )}
+
+      {/* ── the ERP's own quote fields (owner decides who sees them) ── */}
+      {!isSales && policy && <ErpFieldsSection token={session.token} />}
 
       {/* ── margin policy (owner-editable) ── */}
       {!isSales && margin && (

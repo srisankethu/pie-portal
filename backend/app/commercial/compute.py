@@ -21,7 +21,9 @@ from typing import Iterable, Optional
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from .. import clock
 from ..domain import models
+from ..signals.aggregates import last_sale_date
 from ..signals.base import UNRECORDED_SOURCE, CostRow, SaleRow
 from .benchmark import ItemBenchmark, compute_benchmark, peer_margin_gap
 from .config import CommercialThresholds
@@ -59,6 +61,18 @@ class RecomputeReport:
 
 
 # ── loading ─────────────────────────────────────────────────────────────────
+def window_end(session: Session, org: str, th: CommercialThresholds) -> date:
+    """The day every window in this package ends: the last day the organization
+    traded, or today for a book that has never sold.
+
+    Not the newest sale among the rows a caller loaded. That gave the whole-book
+    run, one customer's page and the quote screen three different twelve-month
+    windows, so one relationship had three "current" margins.
+    """
+    today = clock.today(th.timezone)
+    return last_sale_date(session, org, until=today) or today
+
+
 def _sale_rows(session: Session, org: str, *, customer_ids: Optional[set[str]] = None,
                product_ids: Optional[set[str]] = None) -> list[SaleRow]:
     stmt = select(models.SalesTxn).where(models.SalesTxn.organization_id == org)
@@ -148,17 +162,17 @@ def compute_for(session: Session, org: str, *, customer_ids: Optional[set[str]] 
     """
     th = th or load_for_org(session, org)
 
+    reference = as_of or window_end(session, org, th)
+
     subject_sales = _sale_rows(session, org, customer_ids=customer_ids)
     if not subject_sales:
-        return [], as_of or date.today()
+        return [], reference
 
     # Only the items actually in scope need their full cross-customer history.
     product_ids = {s.product_id for s in subject_sales}
     peer_sales = (subject_sales if customer_ids is None
                   else _sale_rows(session, org, product_ids=product_ids))
     costs = _costs_by_product(session, org, product_ids=product_ids)
-
-    reference = as_of or max((s.date for s in peer_sales), default=date.today())
 
     # Cost every line once, then index it two ways: by relationship (for the
     # metrics) and by product→customer (for the benchmark).
@@ -186,15 +200,21 @@ def compute_for(session: Session, org: str, *, customer_ids: Optional[set[str]] 
 
 
 # ── persistence ─────────────────────────────────────────────────────────────
+def _stored_rows(session: Session, org: str, customer_ids: Optional[set[str]]
+                 ) -> dict[tuple[str, str], models.CustomerItemMetric]:
+    """Every metric row in scope, by pair. One read rather than one per
+    relationship: a sync rebuilds the whole book."""
+    stmt = select(models.CustomerItemMetric).where(
+        models.CustomerItemMetric.organization_id == org)
+    if customer_ids is not None:
+        stmt = stmt.where(models.CustomerItemMetric.customer_id.in_(list(customer_ids)))
+    return {(r.customer_id, r.product_id): r for r in session.scalars(stmt)}
+
+
 def _upsert(session: Session, org: str, c: ComputedRelationship,
-            th: CommercialThresholds, signal_types: list[str]) -> models.CustomerItemMetric:
+            row: Optional[models.CustomerItemMetric], th: CommercialThresholds,
+            signal_types: list[str]) -> models.CustomerItemMetric:
     m, bm = c.metrics, c.benchmark
-    row = session.scalar(
-        select(models.CustomerItemMetric).where(
-            models.CustomerItemMetric.organization_id == org,
-            models.CustomerItemMetric.customer_id == m.customer_id,
-            models.CustomerItemMetric.product_id == m.product_id,
-        ))
     if row is None:
         row = models.CustomerItemMetric(organization_id=org, customer_id=m.customer_id,
                                         product_id=m.product_id)
@@ -251,11 +271,17 @@ def _upsert(session: Session, org: str, c: ComputedRelationship,
 
 def recompute(session: Session, org: str, *, customer_ids: Optional[set[str]] = None,
               as_of: Optional[date] = None, emit_signals: bool = True,
+              signals_for: Optional[set[str]] = None,
               th: Optional[CommercialThresholds] = None) -> RecomputeReport:
     """Recompute metrics (and optionally signals) for an organization or a subset.
 
     Idempotent: metric rows are upserted on (org, customer, product), so running
-    it twice produces the same rows. Source transactions are never touched.
+    it twice produces the same rows. Source transactions are never touched. A
+    row whose sales are all gone — the invoice was voided — goes with them:
+    nothing would ever rewrite it, and the book's totals would keep its revenue.
+
+    ``signals_for`` limits which customers' findings are written to the decision
+    queue, not which rows are rebuilt. A row's own flags are always current.
     """
     from ..config import settings
     from ..repositories import SignalRepository
@@ -268,18 +294,21 @@ def recompute(session: Session, org: str, *, customer_ids: Optional[set[str]] = 
     computed, _reference = compute_for(session, org, customer_ids=customer_ids,
                                        as_of=as_of, th=th)
     repo = SignalRepository(session, org)
+    stored = _stored_rows(session, org, customer_ids)
 
     for c in computed:
+        row = stored.pop((c.metrics.customer_id, c.metrics.product_id), None)
         try:
-            drafts = detect(c.metrics, c.benchmark, th, _evidence(c.lines)) \
-                if emit_signals else []
-            for d in drafts:
-                d.detector_version = settings.DETECTOR_VERSION
-                repo.add(d.to_model(org))
-                report.signals_by_type[d.signal_type] = \
-                    report.signals_by_type.get(d.signal_type, 0) + 1
+            drafts = detect(c.metrics, c.benchmark, th, _evidence(c.lines))
+            if emit_signals and (signals_for is None
+                                 or c.metrics.customer_id in signals_for):
+                for d in drafts:
+                    d.detector_version = settings.DETECTOR_VERSION
+                    repo.add(d.to_model(org))
+                    report.signals_by_type[d.signal_type] = \
+                        report.signals_by_type.get(d.signal_type, 0) + 1
 
-            _upsert(session, org, c, th, [d.signal_type for d in drafts])
+            _upsert(session, org, c, row, th, [d.signal_type for d in drafts])
             report.relationships += 1
             if c.metrics.cost_covered_txns:
                 report.with_cost += 1
@@ -294,6 +323,8 @@ def recompute(session: Session, org: str, *, customer_ids: Optional[set[str]] = 
                 "error": f"{type(e).__name__}: {e}"[:300],
             })
 
+    for orphan in stored.values():
+        session.delete(orphan)
     session.flush()
     report.duration_seconds = time.monotonic() - started
     # Counts and durations only — never a customer's actual prices or margins.

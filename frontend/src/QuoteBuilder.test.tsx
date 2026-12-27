@@ -17,7 +17,7 @@ import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { SnackbarProvider } from "notistack";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import QuoteBuilder from "./QuoteBuilder";
+import QuoteBuilder, { laterAnswer } from "./QuoteBuilder";
 import type { PlatformSession, Role } from "./platform/types";
 import type { Line, Quote, QuoteFieldDefinition } from "./types";
 
@@ -26,6 +26,8 @@ const fieldDefinitions = vi.fn();
 const saveQuote = vi.fn();
 const discardQuoteForm = vi.fn();
 const createQuoteForm = vi.fn();
+const confirmReading = vi.fn();
+const setQuantity = vi.fn();
 const navigate = vi.fn();
 
 vi.mock("./api", async () => {
@@ -38,6 +40,8 @@ vi.mock("./api", async () => {
       saveQuote: (...a: unknown[]) => saveQuote(...a),
       discardQuoteForm: (...a: unknown[]) => discardQuoteForm(...a),
       createQuoteForm: (...a: unknown[]) => createQuoteForm(...a),
+      confirmReading: (...a: unknown[]) => confirmReading(...a),
+      setQuantity: (...a: unknown[]) => setQuantity(...a),
     },
   };
 });
@@ -68,6 +72,8 @@ afterEach(() => {
   saveQuote.mockReset();
   discardQuoteForm.mockReset();
   createQuoteForm.mockReset();
+  confirmReading.mockReset();
+  setQuantity.mockReset();
   navigate.mockReset();
   vi.unstubAllGlobals();
   // The economics toggle is remembered in `localStorage`, which jsdom keeps for
@@ -93,7 +99,7 @@ function quote(over: Partial<Quote> = {}): Quote {
     savedAt: "2026-09-02T08:00:00Z",
     system: "", systemLabel: "your books", systemShort: "books",
     documentTerm: "quote", booksLive: false,
-    ownerId: "u1", owner: { id: "u1", name: "R. Nair" }, canEdit: true,
+    ownerId: "u1", owner: { id: "u1", name: "R. Nair" }, canEdit: true, closed: null,
     fields: {}, missingFields: [], lines: [],
     summary: {
       subtotal: 0, tax: 0, taxLabel: "GST", taxRate: null,
@@ -164,6 +170,67 @@ function mount(role: Role = "OWNER") {
   );
 }
 
+describe("two answers about one quote", () => {
+  const at = (changedAt: string | null, over: Partial<Quote> = {}) =>
+    quote({ changedAt, ...over });
+
+  it("shows the later one, whichever arrives last", () => {
+    const early = at("2026-09-02T08:00:00.100000+00:00");
+    const late = at("2026-09-02T08:00:00.900000+00:00");
+    expect(laterAnswer(early, late)).toBe(late);
+    expect(laterAnswer(late, early)).toBe(late);
+    // A read of the same row is not older than the write that made it.
+    expect(laterAnswer(late, at(late.changedAt!))).not.toBe(late);
+  });
+
+  it("reads an offset rather than comparing the text of it", () => {
+    const utc = at("2026-09-02T08:00:01+00:00");
+    const ist = at("2026-09-02T13:30:00+05:30");
+    expect(laterAnswer(utc, ist)).toBe(utc);
+  });
+
+  it("does not let another quote's answer onto this one", () => {
+    const here = at("2026-09-02T08:00:00Z");
+    expect(laterAnswer(here, at("2026-09-02T09:00:00Z", { id: "q2" }))).toBe(here);
+  });
+
+  it("shows the quote as it stands after a change that met another", async () => {
+    getQuote.mockResolvedValueOnce(quote({
+      saved: true, changedAt: "2026-09-02T08:00:00Z",
+      lines: [{ ...line(), proposed: true }], filterCounts: { ALL: 1 } }));
+    getQuote.mockResolvedValue(quote({
+      changedAt: "2026-09-02T08:00:05Z", customer: "Beta Works",
+      lines: [line()], filterCounts: { ALL: 1 } }));
+    fieldDefinitions.mockResolvedValue([]);
+    confirmReading.mockRejectedValue(Object.assign(
+      new Error("Line 1 was changed at the same moment"), { status: 409 }));
+    mount();
+
+    fireEvent.click(await screen.findByRole("button", { name: "That is right" }));
+    expect(await screen.findByText(/changed at the same moment/)).toBeInTheDocument();
+    expect(await screen.findByText(/Beta Works/)).toBeInTheDocument();
+  });
+});
+
+describe("a change the server refused", () => {
+  it("does not stay on screen looking saved", async () => {
+    pretendViewportIs(412);
+    getQuote.mockResolvedValue(quote({ lines: [line()], filterCounts: { ALL: 1 } }));
+    fieldDefinitions.mockResolvedValue([]);
+    setQuantity.mockRejectedValue(Object.assign(
+      new Error("A quantity must be a whole number"), { status: 400 }));
+    mount();
+
+    const field = await screen.findByLabelText(/^Quantity for/);
+    const saved = (field as HTMLInputElement).value;
+    fireEvent.focus(field);
+    fireEvent.change(field, { target: { value: "2.5" } });
+    fireEvent.blur(field);
+    expect(await screen.findByText(/must be a whole number/)).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByLabelText(/^Quantity for/)).toHaveValue(saved));
+  });
+});
+
 describe("opening a quote", () => {
   it("renders the draft once it arrives", async () => {
     getQuote.mockResolvedValue(quote());
@@ -215,6 +282,55 @@ describe("opening a quote", () => {
     expect(screen.getByRole("list", { name: "Quote lines" })).toBeInTheDocument();
     expect(screen.getByText("CNMG 120408 MP KCP25")).toBeInTheDocument();
     expect(screen.getByText("Quotation total")).toBeInTheDocument();
+  });
+
+  // The warning used to wait for a connected system, so a company that had
+  // connected nothing — every new one — read invented prices with no word on it.
+  it("says the figures are invented, with no system connected", async () => {
+    getQuote.mockResolvedValue(quote({ lines: [line()], filterCounts: { ALL: 1 } }));
+    fieldDefinitions.mockResolvedValue([]);
+    mount();
+    expect(await screen.findByText("These lines were not checked against your books"))
+      .toBeInTheDocument();
+    expect(screen.getByText(/stand-in figures, not real ones/)).toBeInTheDocument();
+  });
+
+  it("says no books are connected in the server's own words", async () => {
+    getQuote.mockResolvedValue(quote({
+      lines: [line()], filterCounts: { ALL: 1 },
+      booksOff: "Enter the prices yourself and mark it as sent.",
+    }));
+    fieldDefinitions.mockResolvedValue([]);
+    mount();
+    expect(await screen.findByText("Quoting is not connected to your books"))
+      .toBeInTheDocument();
+    expect(screen.getByText("Enter the prices yourself and mark it as sent."))
+      .toBeInTheDocument();
+    expect(screen.queryByText(/stand-in figures/)).not.toBeInTheDocument();
+  });
+
+  it("says a won quote is closed, and not that it is somebody else's", async () => {
+    const closed = "QB-0001 was won, so it can no longer be changed.";
+    getQuote.mockResolvedValue(quote({
+      canEdit: false, closed, lines: [line()], filterCounts: { ALL: 1 },
+    }));
+    fieldDefinitions.mockResolvedValue([]);
+    mount();
+
+    expect(await screen.findByText(closed)).toBeInTheDocument();
+    expect(screen.queryByText(/This quote belongs to/)).not.toBeInTheDocument();
+  });
+
+  it("names the details that will not reach the customer", async () => {
+    getQuote.mockResolvedValue(quote({ missingFields: ["Machine"] }));
+    fieldDefinitions.mockResolvedValue([
+      field({ key: "notes", label: "Notes", builtin: true }),
+      field({ key: "machine", label: "Machine", builtin: false }),
+    ]);
+    mount();
+
+    expect(await screen.findByText(/not written on the customer's quote: Machine\./))
+      .toBeInTheDocument();
   });
 
   it("says why a draft could not be opened", async () => {

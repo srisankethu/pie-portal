@@ -366,7 +366,7 @@ export function JourneyScreen({
     >
       <div ref={ref}>
         <Figure
-          caption="Each column is a month; each band is how many customers were in that state versus the month before."
+          caption="Each column is a month; each band is how many customers were in that state versus the month before. A month still running is held against the same days of the one before."
           summary={series.map((p) =>
             `${p.label}: ` + ORDER
               .filter((k) => (p.counts as Record<string, number>)[k])
@@ -608,6 +608,7 @@ export function SimulatorScreen({ session }: { session: PlatformSession }) {
   const [pctChange, setPctChange] = useState(5);
   const [volume, setVolume] = useState(0);
   const [floor, setFloor] = useState(20);
+  const [recovery, setRecovery] = useState(100);
   const [result, setResult] = useState<Envelope | null>(null);
   const [running, setRunning] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -638,13 +639,16 @@ export function SimulatorScreen({ session }: { session: PlatformSession }) {
         body.assumed_volume_change = volume / 100;
       }
       if (scenario === "MARGIN_FLOOR") body.floor = floor / 100;
+      // No customers named: the server takes everybody who has gone quiet, the
+      // same people the home page counted beside its "Model it".
+      if (scenario === "CUSTOMER_RECOVERY") body.recovery_share = recovery / 100;
       setResult(await papi.simulate(session.token, body));
     } catch (e) {
       setError((e as Error).message);
     } finally {
       setRunning(false);
     }
-  }, [session.token, scenario, pctChange, volume, floor]);
+  }, [session.token, scenario, pctChange, volume, floor, recovery]);
 
   useEffect(() => { void run(); }, [run]);
 
@@ -671,6 +675,7 @@ export function SimulatorScreen({ session }: { session: PlatformSession }) {
             {[
               ["PRICE_CHANGE", "Change prices"],
               ["MARGIN_FLOOR", "Lift to a margin floor"],
+              ["CUSTOMER_RECOVERY", "Win back quiet customers"],
             ].map(([id, label]) => (
               <label key={id} className={scenario === id ? "chip chip-on" : "chip"}>
                 <input type="radio" name="scenario" value={id}
@@ -694,6 +699,11 @@ export function SimulatorScreen({ session }: { session: PlatformSession }) {
         {scenario === "MARGIN_FLOOR" && (
           <Slider id="sim-floor" label="Margin floor" value={floor}
                   min={5} max={45} onChange={setFloor} suffix="%" />
+        )}
+        {scenario === "CUSTOMER_RECOVERY" && (
+          <Slider id="sim-recovery" label="Share of their trade that returns" value={recovery}
+                  min={5} max={100} onChange={setRecovery} suffix="%"
+                  hint="Your assumption. The platform has no basis for predicting it." />
         )}
       </div>
 
@@ -746,6 +756,38 @@ export function SimulatorScreen({ session }: { session: PlatformSession }) {
         </div>
       )}
 
+      {result?.scenario === "CUSTOMER_RECOVERY" && scenario === "CUSTOMER_RECOVERY" && (
+        <div className="sim-grid">
+          <div className="sim-col">
+            <h4>Customers gone quiet</h4>
+            <p className="sim-value">{String(result.customers_considered)}</p>
+            {Number(result.customers_without_recent_trade) > 0 && (
+              <p className="viz-muted">
+                {String(result.customers_without_recent_trade)} bought nothing in the
+                last twelve months, so no value is put on them.
+              </p>
+            )}
+          </div>
+          <div className="sim-col">
+            <h4>Revenue won back</h4>
+            <p className="sim-value">{money(Number(result.recovered_revenue ?? 0))}</p>
+          </div>
+          <div className="sim-col">
+            <h4>Gross profit won back</h4>
+            <p className="sim-value">
+              {result.recovered_profit == null
+                ? "not known" : money(Number(result.recovered_profit))}
+            </p>
+            {Number(result.uncosted_revenue) > 0 && (
+              <p className="viz-muted">
+                {money(Number(result.uncosted_revenue))} of the revenue has no cost on
+                record, so its profit is not in this figure.
+              </p>
+            )}
+          </div>
+        </div>
+      )}
+
       {result?.assumption_note ? (
         <p className="sim-note">{String(result.assumption_note)}</p>
       ) : null}
@@ -790,7 +832,8 @@ function Slider({
     <div className="sim-slider">
       <label htmlFor={id}>
         {label}
-        <output htmlFor={id}>{value > 0 ? "+" : ""}{value}{suffix}</output>
+        {/* A sign only where the scale runs both ways: a share is not "+100%". */}
+        <output htmlFor={id}>{value > 0 && min < 0 ? "+" : ""}{value}{suffix}</output>
       </label>
       <input id={id} type="range" min={min} max={max} value={value}
              onChange={(e) => onChange(Number(e.target.value))} />

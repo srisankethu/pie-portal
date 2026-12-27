@@ -60,6 +60,17 @@ function ruleFor(field: PolicyField): z.ZodTypeAny {
     return numberFrom(label).refine((n) => n >= 0,
                                     `${label} cannot be negative.`);
   }
+  if (kind === "optional_ratio") {
+    // Blank is "not decided", which is how both of these arrive on an
+    // organization that has never set them. Held to the ratio rule, two empty
+    // boxes nobody had touched kept Save disabled for every other setting on
+    // the form. Zero is refused, as the server refuses it: it is not the way to
+    // say "none".
+    return z.string().trim().refine(
+      (v) => v === "" || (Number(v) > 0 && Number(v) < 100),
+      `${label} is a percentage above 0 and below 100. Leave it empty if it has `
+        + "not been decided.");
+  }
   // A ratio, typed as a percentage. 0–100 rather than 0–1: the box says "%".
   return numberFrom(label).refine(
     (n) => n >= 0 && n <= 100,

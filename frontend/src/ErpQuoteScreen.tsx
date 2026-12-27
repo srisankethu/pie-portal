@@ -42,8 +42,9 @@ import { useEffect, useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 
 import { api } from "./api";
+import { FIELD_LABEL } from "./erpFieldLabels";
 import { intelligence } from "./intelligence";
-import { money } from "./money";
+import { exactMoney } from "./money";
 import { LOSS_REASON_LABELS, RecordOutcomeDialog } from "./platform/RecordOutcomeDialog";
 import { DataGrid, numeric, text } from "./platform/DataGrid";
 import type { ColDef } from "./platform/DataGrid";
@@ -114,19 +115,6 @@ export function outcomeOfRecord(q: Pick<ErpQuote, "outcome" | "outcome_of_record
   }
   return o;
 }
-
-/** The organization's own field names, as a person reads them.
- *
- *  A key the ERP set that nobody has a label for is shown under its own name
- *  rather than dropped: it is a fact somebody typed, and hiding it because this
- *  file has not heard of it would be this screen's own bug repeated. */
-const FIELD_LABEL: Record<string, string> = {
-  cf_quote_type: "Quote type",
-  cf_pricing_type: "Pricing type",
-  cf_procurement_type: "Procurement type",
-  branch_id: "Branch",
-  branch_name: "Branch",
-};
 
 /** Keys whose only reader is another machine, dropped once a readable field
  *  says the same thing.
@@ -678,9 +666,10 @@ function ErpQuoteSummary({ quote, lines }: {
       <Stat
         label="Lines total"
         value={sum.total}
+        exact
         note={held ? sum.note : "the breakdown has not been read yet"}
       />
-      <Stat label="Quotation total" value={quote.value} strong />
+      <Stat label="Quotation total" value={quote.value} strong exact />
       <Box sx={{ flex: 1 }} />
       <Typography variant="body2" color="text.secondary" sx={{ maxWidth: "52ch" }}>
         The quotation total is the ERP&rsquo;s own figure for the whole document,
@@ -773,10 +762,10 @@ export function ErpQuoteLineGrid({ lines }: { lines?: ErpQuoteLines }) {
     // `null` is not zero on either of these: a line the ERP never priced is a
     // line nobody priced, which is a different fact from a line priced at
     // nothing — and only the second is something a reader would act on.
-    numeric("rate", "Rate", (v) => (v === null || v === undefined ? "—" : money(v)),
+    numeric("rate", "Rate", (v) => (v === null || v === undefined ? "—" : exactMoney(v)),
             { width: 130, flex: 0 }),
     numeric("amount", "Amount",
-            (v) => (v === null || v === undefined ? "—" : money(v)),
+            (v) => (v === null || v === undefined ? "—" : exactMoney(v)),
             { width: 140, flex: 0 }),
   ];
 
@@ -802,9 +791,9 @@ export function ErpQuoteLineGrid({ lines }: { lines?: ErpQuoteLines }) {
             <Meta>
               {ln.qty === null ? "—" : `${ln.qty}${ln.unit ? ` ${ln.unit}` : ""}`}
             </Meta>
-            <Meta>{ln.rate === null ? "—" : money(ln.rate)}</Meta>
+            <Meta>{ln.rate === null ? "—" : exactMoney(ln.rate)}</Meta>
             <Box sx={{ ml: "auto", fontWeight: 600 }}>
-              {ln.amount === null ? "—" : money(ln.amount)}
+              {ln.amount === null ? "—" : exactMoney(ln.amount)}
             </Box>
           </Stack>
         </Box>

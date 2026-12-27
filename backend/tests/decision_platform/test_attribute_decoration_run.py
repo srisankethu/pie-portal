@@ -464,7 +464,7 @@ def quiet_analysis(monkeypatch):
     monkeypatch.setattr(state, "build", lambda *a, **k: _State())
     monkeypatch.setattr(opportunities, "generate_from_state", lambda *a, **k: {})
     monkeypatch.setattr(decisions, "DecisionService",
-                        lambda *a, **k: type("_D", (), {"generate": lambda self: {}})())
+                        lambda *a, **k: type("_D", (), {"generate": lambda self, *a: {}})())
 
 
 @pytest.mark.requires_pie

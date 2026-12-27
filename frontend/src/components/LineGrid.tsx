@@ -11,9 +11,9 @@
  *
  * What the grid buys, beyond looking like the rest of the product: sort by
  * margin to bring the thin lines together, or by status to bring the blocked
- * ones; real multi-row selection with a header select-all; and a rate cell that
- * is an editor rather than a text box that saves on blur — Enter commits, Tab
- * moves down the quote, Escape abandons.
+ * ones; real multi-row selection with a header select-all; and rate and quantity
+ * cells that are editors rather than text boxes that save on blur — Enter
+ * commits, Tab moves down the quote, Escape abandons.
  *
  * **No column filters here**, though every other grid in the product has them:
  * the toolbar above already searches across code, description and supply
@@ -38,7 +38,7 @@
  * *some* lines is a strip under the line it is true of, carrying the fix as a
  * button. `lineProblems.ts` decides what a problem is; this draws it.
  */
-import { useCallback, useMemo, useRef } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Box from "@mui/material/Box";
 import Button from "@mui/material/Button";
 import Card from "@mui/material/Card";
@@ -50,10 +50,12 @@ import Tooltip from "@mui/material/Tooltip";
 import Typography from "@mui/material/Typography";
 import DeleteOutlineOutlined from "@mui/icons-material/DeleteOutlineOutlined";
 
+import type { QuoteGate } from "../intelligence";
 import type { Line, LineIntelligence } from "../types";
-import { problemsFor, type Fix, type LineProblem, type ProblemTone } from "./lineProblems";
+import { approvalStanding, problemsFor, type Fix, type LineProblem, type ProblemTone }
+  from "./lineProblems";
 import { relTone } from "../rel";
-import { money } from "../money";
+import { exactMoney } from "../money";
 import { formatDate } from "../when";
 import { DataGrid, numeric, type ColDef } from "../platform/DataGrid";
 import { EmptyState, StatusChip, TOUCH, type Tone } from "../platform/kit";
@@ -227,15 +229,15 @@ const CARD_TINT: Record<"blocked" | "attention", string> = {
  *  on a laptop are hidden here too: `#` identifies nothing the code beside it
  *  does not, and shortage is availability restated as a subtraction.
  *
- *  **The price is a real field, not a cell that becomes one.** ag-grid's
+ *  **The price and the quantity are real fields, not cells that become one.** ag-grid's
  *  editable cell is the right control with a keyboard and the wrong one with a
  *  thumb: it needs a second tap to enter edit mode, and Escape and Tab — the
  *  two things that make it good on a desktop — have no touch equivalent. So
- *  this is a `TextField`, always open, committing on blur and on Enter.
+ *  these are `CardNumber`s, always open, committing on blur and on Enter.
  */
 function LineCard({
   line, intel, problems, mgmt, econ, readOnly = false, systemShort,
-  selected, onToggle, onOpen, onSetPrice, onDeleteLine, onFix,
+  selected, onToggle, onOpen, onSetPrice, onSetQuantity, onDeleteLine, onFix,
 }: {
   line: Line;
   intel?: LineIntelligence;
@@ -245,8 +247,8 @@ function LineCard({
   problems: LineProblem[];
   mgmt: boolean;
   econ: boolean;
-  /** The reader may not change this quote — see `Quote.canEdit`. The rate
-   *  field and the remove control are withheld, because a control that only
+  /** The reader may not change this quote — see `Quote.canEdit`. The rate and
+   *  quantity fields and the remove control are withheld, because a control that only
    *  ever answers 403 is worse than none. */
   readOnly?: boolean;
   systemShort: string;
@@ -254,16 +256,12 @@ function LineCard({
   onToggle: (id: string) => void;
   onOpen: (id: string) => void;
   onSetPrice: (id: string, price: number | null) => void;
+  onSetQuantity: (id: string, quantity: number) => void;
   onDeleteLine: (id: string) => void;
   onFix: (line: Line, fix: Fix) => void;
 }) {
   const margin = marginOf(line, intel);
   const tone = lineTone(line);
-  const commit = (raw: string) => {
-    const v = raw.replace(/[^0-9.]/g, "");
-    const next = v === "" ? null : Number.parseFloat(v);
-    if (next !== line.quoted) onSetPrice(line.id, Number.isNaN(next!) ? null : next);
-  };
 
   return (
     <Card
@@ -331,39 +329,34 @@ function LineCard({
 
       <Stack direction="row" spacing={1.5}
              sx={{ mt: 1.5, alignItems: "flex-end", flexWrap: "wrap", rowGap: 1 }}>
-        <Field label="Qty" inline>
-          <Typography variant="body2">{line.reqQty}</Typography>
-        </Field>
-        <TextField
+        <CardNumber
+          label="Qty"
+          name={`Quantity for ${line.reqCode}`}
+          line={line}
+          value={line.reqQty}
+          read={(raw) => typedNumber(raw) ?? line.reqQty}
+          onCommit={(next) => onSetQuantity(line.id, next!)}
+          disabled={readOnly}
+          width={84}
+        />
+        <CardNumber
           // Says whose number is in the field, in the label, because the card
           // has no header row to carry it and no tooltip a thumb can reach.
           label={line.priceSource === "LIST" ? "Rate (list)" : "Rate"}
-          size="small"
-          defaultValue={line.quoted ?? ""}
-          // Remounts when the server sends a different price back, which it does
-          // after a bulk discount. Without it the field keeps the old number.
-          key={`${line.id}-${line.quoted}`}
-          placeholder="—"
-          slotProps={{
-            htmlInput: {
-              inputMode: "decimal",
-              "aria-label": `Quoted rate for ${line.reqCode}`,
-              "data-line-price": line.id,
-            },
-          }}
-          onBlur={(e) => commit(e.target.value)}
+          name={`Quoted rate for ${line.reqCode}`}
+          line={line}
+          value={line.quoted}
+          read={typedNumber}
+          onCommit={(next) => onSetPrice(line.id, next)}
           disabled={readOnly}
-          onKeyDown={(e) => {
-            if (e.key === "Enter") (e.target as HTMLInputElement).blur();
-          }}
-          sx={{ width: 130, "& .MuiInputBase-root": TOUCH }}
+          width={130}
         />
         <Box sx={{ pb: 0.75 }}>
           <Typography variant="caption" color="text.secondary" sx={{ display: "block" }}>
             Line total
           </Typography>
           <Typography variant="body2" sx={{ fontVariantNumeric: "tabular-nums" }}>
-            {money(line.lineTotal)}
+            {exactMoney(line.lineTotal)}
           </Typography>
         </Box>
         {mgmt && econ && margin !== null && (
@@ -399,6 +392,65 @@ function LineCard({
         </Stack>
       )}
     </Card>
+  );
+}
+
+/** What somebody typed, as a number — or `null` where there is none in it.
+ *  "1,200", "₹ 1200" and "Rs. 1200/-" are all 1200. A minus sign is kept: the server refuses
+ *  a negative one and says why, where dropping the sign would save another number. */
+function typedNumber(raw: string): number | null {
+  // Words first, each with the full stop that belongs to it: in "Rs. 450" the
+  // stop abbreviates "Rupees", and left behind it made the rate 0.45.
+  const written = raw.split(/[A-Za-z]+\.?/).find((part) => /[0-9]/.test(part));
+  const n = Number.parseFloat((written ?? "").replace(/[^0-9.-]/g, ""));
+  return Number.isNaN(n) ? null : n;
+}
+
+/** A number on a card: always open, committing on blur and on Enter.
+ *
+ *  It shows what the line says except while somebody is in it. That is what puts
+ *  the saved number back after a change the server refused, and brings in one
+ *  made elsewhere — a bulk discount, a colleague — without taking away what is
+ *  being typed. */
+function CardNumber({ label, name, line, value, read, onCommit, disabled, width }: {
+  label: string;
+  name: string;
+  line: Line;
+  value: number | null;
+  /** What was typed, as the value to save. The field's own answer to an empty
+   *  box: no price is a price somebody can mean, and no quantity is not. */
+  read: (raw: string) => number | null;
+  onCommit: (next: number | null) => void;
+  disabled: boolean;
+  width: number;
+}) {
+  const [text, setText] = useState(String(value ?? ""));
+  const typing = useRef(false);
+  useEffect(() => {
+    if (!typing.current) setText(String(value ?? ""));
+  }, [line, value]);
+
+  return (
+    <TextField
+      label={label}
+      size="small"
+      value={text}
+      placeholder="—"
+      disabled={disabled}
+      slotProps={{ htmlInput: { inputMode: "decimal", "aria-label": name } }}
+      onFocus={() => { typing.current = true; }}
+      onChange={(e) => setText(e.target.value)}
+      onBlur={() => {
+        typing.current = false;
+        const next = read(text);
+        setText(String(next ?? ""));
+        if (next !== value) onCommit(next);
+      }}
+      onKeyDown={(e) => {
+        if (e.key === "Enter") (e.target as HTMLInputElement).blur();
+      }}
+      sx={{ width, "& .MuiInputBase-root": TOUCH }}
+    />
   );
 }
 
@@ -465,24 +517,6 @@ function ProblemStrip({
   );
 }
 
-/** A label above its value, inside a card. The card's answer to a column
- *  header — without it a bare product code has nothing saying which of the two
- *  codes on the card it is. */
-function Field({
-  label, inline = false, children,
-}: { label: string; inline?: boolean; children: React.ReactNode }) {
-  return (
-    <Box sx={{ mt: inline ? 0 : 1.5, minWidth: 0 }}>
-      <Typography variant="caption" color="text.secondary"
-                  sx={{ display: "block", textTransform: "uppercase",
-                        letterSpacing: "0.06em" }}>
-        {label}
-      </Typography>
-      {children}
-    </Box>
-  );
-}
-
 export function LineGrid({
   lines,
   mgmt,
@@ -490,11 +524,12 @@ export function LineGrid({
   readOnly = false,
   systemShort,
   intel,
-  approvalPendingFor,
+  gate = null,
   selectedIds,
   onSelectionChange,
   onOpen,
   onSetPrice,
+  onSetQuantity,
   onDeleteLine,
   onFix }: {
   lines: Line[];
@@ -510,13 +545,14 @@ export function LineGrid({
    *  ERP. */
   systemShort: string;
   intel: Record<string, LineIntelligence>;
-  /** Whether an approval has already been asked for on this line, so the strip
-   *  says it is waiting instead of offering to ask a second time. */
-  approvalPendingFor?: (lineId: string) => boolean;
+  /** The send's own answer about this quote: which prices are still waiting
+   *  for a signature. Null until it arrives. */
+  gate?: QuoteGate | null;
   selectedIds: string[];
   onSelectionChange: (ids: string[]) => void;
   onOpen: (id: string) => void;
   onSetPrice: (id: string, price: number | null) => void;
+  onSetQuantity: (id: string, quantity: number) => void;
   onDeleteLine: (id: string) => void;
   /** A fix pressed on one line's strip. The screen owns what each one does —
    *  see `lineProblems.Fix` — because every one of them is an existing action
@@ -564,10 +600,10 @@ export function LineGrid({
       cost: intel[l.id]?.economics?.unit_cost ?? l.economics?.cost ?? null,
       problems: problemsFor(l, intel[l.id], {
         mgmt, systemShort, readOnly,
-        approvalPending: approvalPendingFor?.(l.id) ?? false,
+        approval: approvalStanding(l.id, intel[l.id], gate),
       }),
     })),
-    [lines, intel, mgmt, systemShort, readOnly, approvalPendingFor],
+    [lines, intel, mgmt, systemShort, readOnly, gate],
   );
 
   const columns = useMemo<ColDef<Row>[]>(() => [
@@ -633,12 +669,21 @@ export function LineGrid({
     },
     numeric<Row>("reqQty", "Qty", (n) => String(n), {
       ...fixed(70), filter: false,
+      // Editable for the same reason the rate is, and with the same keys: what
+      // was read from an enquiry is sometimes wrong, and customers change their
+      // minds. An emptied cell is an abandoned edit, not a quantity.
+      editable: !readOnly,
+      cellClass: readOnly ? "ag-num" : "ag-num qb-editable",
+      context: { noRowClick: true },
+      headerTooltip: "How many they asked for. Type over it if it was read "
+        + "wrongly or they have changed it — the product and the rate stay.",
+      valueParser: (p) => typedNumber(String(p.newValue ?? "")) ?? p.oldValue,
     }),
     {
       field: "quoted", headerName: "Rate", ...fixed(132),
       type: "numericColumn",
-      // The one editable cell on the screen, and the whole point of it: the
-      // price is the human's to set. Enter commits, Tab moves down the quote,
+      // The whole point of the screen: the price is the human's to set. Enter
+      // commits, Tab moves down the quote,
       // Escape abandons.
       editable: !readOnly,
       cellClass: readOnly ? "ag-num" : "ag-num qb-editable",
@@ -647,10 +692,7 @@ export function LineGrid({
         + "catalogue rate so a long tender is not a column of typing — that is "
         + "a starting point, marked “list”, not a recommendation. Type over it "
         + "and the mark goes.",
-      valueParser: (p) => {
-        const raw = String(p.newValue ?? "").replace(/[^0-9.]/g, "");
-        return raw === "" ? null : Number.parseFloat(raw);
-      },
+      valueParser: (p) => typedNumber(String(p.newValue ?? "")),
       cellRenderer: (p: { data?: Row; value?: number | null }) => {
         const l = p.data;
         /* What the platform would price this line at, under the rate rather
@@ -668,7 +710,7 @@ export function LineGrid({
         return (
           <Stack sx={{ alignItems: "flex-end", lineHeight: 1.2 }}>
             <Stack direction="row" spacing={0.5} sx={{ alignItems: "center" }}>
-              <span>{p.value == null ? "—" : money(Number(p.value))}</span>
+              <span>{p.value == null ? "—" : exactMoney(Number(p.value))}</span>
               {l?.priceSource === "LIST" && (
                 <StatusChip
                   label="list" tone="neutral" dense
@@ -679,14 +721,14 @@ export function LineGrid({
             {under && (
               <Typography variant="caption" color="text.secondary" sx={{ lineHeight: 1.2 }}
                           title="What this line would be priced at from this customer's history and the organisation's policy. Guidance — the rate that goes out is the one you set.">
-                rec {money(l!.recommended)}
+                rec {exactMoney(l!.recommended)}
               </Typography>
             )}
           </Stack>
         );
       },
     },
-    numeric<Row>("lineTotal", "Line total", money, {
+    numeric<Row>("lineTotal", "Line total", exactMoney, {
       ...fixed(120), filter: false,
     }),
     /* The economics, for a reader who has them and has asked to see them.
@@ -697,7 +739,7 @@ export function LineGrid({
      * that role these were two columns of em-dashes explaining nothing. */
     ...(mgmt && econ
       ? [
-          numeric<Row>("cost", "Cost", money, {
+          numeric<Row>("cost", "Cost", exactMoney, {
             ...fixed(104), filter: false,
             headerTooltip: "The landed cost this line's margin is measured "
               + "against — the recorded purchase cost where one has synced, the "
@@ -777,14 +819,17 @@ export function LineGrid({
           onToggle={toggle}
           onOpen={onOpen}
           onSetPrice={onSetPrice}
+          onSetQuantity={onSetQuantity}
           onDeleteLine={onDeleteLine}
           onFix={onFix}
         />
       )}
       onRowClick={(r) => onOpen(r.id)}
       onRowActivate={(r) => onOpen(r.id)}
-      onCellValueChanged={(row, field, value) =>
-        field === "quoted" && onSetPrice(row.id, value as number | null)}
+      onCellValueChanged={(row, field, value) => {
+        if (field === "quoted") onSetPrice(row.id, value as number | null);
+        if (field === "reqQty") onSetQuantity(row.id, value as number);
+      }}
       empty={
         <EmptyState
           title="No lines match this view"

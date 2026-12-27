@@ -40,6 +40,7 @@ turns 200 probes into one request.
 """
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import date
 from decimal import Decimal
 from typing import Optional
@@ -73,6 +74,7 @@ from ..commercial.quote_service import (
 from ..db import get_session
 from ..domain import models
 from ..domain.enums import QuoteLossReason, QuoteOutcomeStatus
+from ..store import Quote
 
 router = APIRouter(prefix="/api/v1/quote-intelligence", tags=["quote-intelligence"])
 
@@ -278,8 +280,8 @@ def _holds_platform_quote(session: Session, principal: Principal,
 
     Cross-*tenant* was never the hole here and is not fixed here: ``set_outcome``
     filters on the ``organization_id`` taken from the principal and never from
-    the body, and ``store.line_cost`` refuses a foreign ``quote_id`` on the one
-    seam that reads a cost. This is the *desk* axis inside one book.
+    the body, and ``quote_workspace.load`` refuses a foreign ``quote_id`` on the
+    one seam that reads a cost. This is the *desk* axis inside one book.
 
     **What scopes a platform quote, and in what order.** There is no single
     column to read, so three facts are consulted and the first that attributes
@@ -351,7 +353,7 @@ def _holds_platform_quote(session: Session, principal: Principal,
     that pass False deliberately do not. It costs a probe a written, attributed,
     auditable row of their own each time and discloses no name, and the
     alternative — letting a snapshot be appended to a stranger's trail — hands
-    ``insight._latest_lines`` a price the customer never saw as the price they
+    ``quote_service.lines_as_sent`` a price the customer never saw as the price they
     answered.
 
     ``POST /outcome`` passed the ERP half's answer here for one round: a
@@ -367,8 +369,8 @@ def _holds_platform_quote(session: Session, principal: Principal,
     opens is attributed by clause 2 from the moment it exists.
 
     A manager or owner is not narrowed to any subset of the book, so nothing is
-    resolved for them at all and they keep today's behaviour exactly —
-    including opening a row for a quote id nothing has recorded yet.
+    resolved for them at all. Whether the quote exists is a separate question,
+    and ``POST /outcome`` asks it of everybody (``_is_on_record``).
     """
     if not principal.is_salesperson:
         return True
@@ -383,6 +385,21 @@ def _holds_platform_quote(session: Session, principal: Principal,
         if snapshot.customer_id:
             return _holds_account(session, principal, snapshot.customer_id)
     return when_unattributed
+
+
+def _is_on_record(session: Session, org: str, quote_id: str) -> bool:
+    """Whether this organization has a quote by that id, removed ones included.
+
+    Asked of every role. A manager is narrowed to no subset of the book, but the
+    book is still where the quote has to be: a win recorded on a mistyped id, or
+    on one from another company, opened a row about nothing and counted in this
+    organization's win rate. The outcome and the trail are asked too, for quotes
+    from before drafts were kept.
+    """
+    draft = session.get(models.QuoteDraft, quote_id)
+    return ((draft is not None and draft.organization_id == org)
+            or get_outcome(session, org, quote_id) is not None
+            or bool(snapshots_for_quote(session, org, quote_id)))
 
 
 def _holds_account(session: Session, principal: Principal,
@@ -436,20 +453,20 @@ def _validate(body: AssessRequest | SnapshotRequest, *, what: str) -> None:
     _reject_price_sweep(list(body.lines))
 
 
-def _inputs(session: Session, body: "AssessRequest | SnapshotRequest", org: str, *,
-            holds_quote: bool) -> list[QuoteLineInput]:
+def _inputs(body: "AssessRequest | SnapshotRequest",
+            quote: Optional[Quote]) -> list[QuoteLineInput]:
     """The assessment's line inputs, including the server-held cost per line.
 
-    ``holds_quote`` decides whether the named quote's costs are read at all, and
-    it is a required keyword because getting it wrong is silent. ``line_cost``
-    is scoped to the *organization* and says so — it refuses another tenant's
-    ``quote_id`` — but the workspace is shared across the organization
-    (``quote_workspace``), so inside one book a salesperson
-    could name any desk's quote and borrow the cost sitting on its line.
+    ``quote`` is the saved quote these lines are on, and ``None`` unless the
+    caller **holds** it — a required argument because getting it wrong is
+    silent. A line's cost is scoped to the *organization* by the load, but the
+    workspace is shared across the organization (``quote_workspace``), so inside
+    one book a salesperson could name any desk's quote and borrow the cost
+    sitting on its line.
 
     That is not the accepted residual §1 licenses. The accepted one is that a
     salesperson who is entitled to a line's negotiation floor can do algebra on
-    it. This was different in kind: ``quote_intelligence`` takes
+    it. This was different in kind: ``approval_rule.judged_cost`` takes
     ``item_master_cost`` as the *fallback* used when the books hold no cost for
     the product, so borrowing another desk's line **manufactured a boundary
     where none existed**. Measured before the fix, on a product with no
@@ -466,25 +483,40 @@ def _inputs(session: Session, body: "AssessRequest | SnapshotRequest", org: str,
     choice ``_visible_customer_ref`` makes one line down and for the same
     reason — a refusal that stood out would confirm the quote exists.
     """
-    quote_id = (body.quote_id or "").strip()
+    saved = {ln.id: quote_workspace.line_input(ln)
+             for ln in (quote.lines if quote is not None else [])}
     out = []
     for ln in body.lines:
-        # Only when the caller named a quote they hold. Without one there is no
-        # server-held line to read a cost from and the assessment falls back to
-        # bills alone, which is exactly what a caller who does not hold it now
-        # gets. The hand-entered cost is withheld on the same condition and for
-        # the same reason: it is a second cost sitting on somebody's line, and
-        # borrowing it manufactures the same boundary measured above.
-        #
-        # One read per line, not one per cost: `line_cost_basis` walks the whole
-        # quote, and asking it twice would double that on a forty-line request.
-        basis = (quote_workspace.line_cost_basis(session, org, quote_id, ln.line_id)
-                 if holds_quote and quote_id else quote_workspace.LineCostBasis())
-        out.append(QuoteLineInput(
-            line_id=ln.line_id, product_ref=ln.product, qty=ln.qty,
-            proposed_price=ln.proposed_price, family=ln.family,
-            item_master_cost=basis.system, custom_cost=basis.custom))
+        asked = QuoteLineInput(line_id=ln.line_id, product_ref=ln.product,
+                               qty=ln.qty, proposed_price=ln.proposed_price,
+                               family=ln.family)
+        held = saved.get(ln.line_id)
+        if held is not None and held.product_ref == ln.product:
+            # The price and quantity are what the person is trying out, so they
+            # are the body's. What the item costs, who said so and which family
+            # sets its target are facts about the line, and the server has them
+            # — the family especially: the screen never sent it, so every target
+            # price it showed was the default family's.
+            asked = replace(held, qty=ln.qty, proposed_price=ln.proposed_price,
+                            family=held.family or ln.family)
+        out.append(asked)
     return out
+
+
+def _started_by(quote: Optional[Quote], principal: Principal) -> bool:
+    """Whether this person owns the draft — what attributes a quote nobody has
+    recorded anything about yet.
+
+    An unsent quote has no outcome row and no snapshot trail, so the three facts
+    ``_holds_platform_quote`` reads all miss and it answered "not yours" to the
+    person typing it. Their own line's cost was then withheld from their own
+    assessment: it reported no cost and nothing to approve, with no button to
+    ask, on a line the send went on to refuse. Ownership is also what lets them
+    change the quote at all (``quote_workspace.may_edit``), so it discloses no
+    more here than pressing Send already does. A draft with no owner on record
+    attributes nobody.
+    """
+    return quote is not None and quote.ownerId == principal.user_id
 
 
 @router.post("/assess")
@@ -502,13 +534,17 @@ def assess(
     # guarding only the outcome echoed at the bottom of this handler — so the
     # cost on another desk's line had already been read into the assessment by
     # the time anybody asked whether the caller held the quote. See ``_inputs``.
+    quote = (quote_workspace.load(session, org, body.quote_id.strip(),
+                                  user_id=principal.user_id)
+             if body.quote_id else None)
     holds_quote = bool(body.quote_id) and _holds_platform_quote(
-        session, principal, body.quote_id, when_unattributed=False)
+        session, principal, body.quote_id,
+        when_unattributed=_started_by(quote, principal))
     result = assess_quote(
         session, org,
         customer_ref=_visible_customer_ref(session, principal,
                                            body.customer.strip()),
-        lines=_inputs(session, body, org, holds_quote=holds_quote), as_of=body.as_of)
+        lines=_inputs(body, quote if holds_quote else None), as_of=body.as_of)
     refs = {ln.line_id: ln.product for ln in body.lines}
 
     # Withheld unless this reader holds the quote. ``_visible_customer_ref``
@@ -576,7 +612,7 @@ def snapshot(
     # ``customer_ref`` and ``updated_by_user_id`` on the colleague's row —
     # DRAFT over DRAFT, so the lifecycle never objected — and then walk in the
     # front door and file the loss into their own numbers. The trail is the
-    # other half: ``insight._latest_lines`` reads the newest snapshot per quote
+    # other half: ``quote_service.lines_as_sent`` reads the newest snapshot per quote
     # as the price the customer answered, so an appended line is a price nobody
     # quoted counted as one that was.
     #
@@ -589,7 +625,8 @@ def snapshot(
 
     org = principal.organization_id
     customer_ref = _visible_customer_ref(session, principal, body.customer.strip())
-    quote = quote_workspace.load(session, org, body.quote_id.strip())
+    quote = quote_workspace.load(session, org, body.quote_id.strip(),
+                                 user_id=principal.user_id)
     result, rows = assess_and_record(
         session, org, quote_id=body.quote_id.strip(), customer_ref=customer_ref,
         # The company whose catalogue resolved these lines, read off the quote
@@ -598,19 +635,24 @@ def snapshot(
         connection_id=quote.connectionId if quote is not None else None,
         # The same builder the assessment path uses — one answer to "where does
         # a quote line's cost come from", which is the question that had two.
-        lines=_inputs(session, body, org, holds_quote=True),
+        lines=_inputs(body, quote),
         user_id=principal.user_id,
         overrides={ln.line_id: (ln.override_reason, ln.override_reason_code)
                    for ln in body.lines},
         as_of=body.as_of)
 
+    # A line re-priced back within policy should not leave an unanswerable
+    # request sitting in an approver's queue. Asked of the quote where there is
+    # one: the lines posted here are a price somebody is trying, and trying a
+    # good one must not withdraw the request about the bad one still on it.
+    needed = ({ln.line_id for ln in result.lines if ln.requires_approval}
+              if quote is None else
+              quote_workspace.approval_needs(session, org, [quote]).get(quote.id, {}))
     for intel in result.lines:
-        # A line re-priced back within policy should not leave an unanswerable
-        # request sitting in an approver's queue.
         approvals.release_if_no_longer_needed(
             session, principal, quote_id=body.quote_id.strip(),
             line_id=intel.line_id,
-            still_requires_approval=intel.requires_approval)
+            still_requires_approval=intel.line_id in needed)
 
     # A recorded quote is at least a draft, so the outcome path has a start.
     set_outcome(session, org, quote_id=body.quote_id.strip(),
@@ -722,8 +764,10 @@ def quote_outcome(
     # empty one, one request per id. ``_holds_platform_quote``'s last
     # paragraphs have the walk.
     quote_key = (body.quote_id or "").strip() or None
-    if quote_key is not None and not _holds_platform_quote(
-            session, principal, quote_key, when_unattributed=False):
+    if quote_key is not None and not (
+            _is_on_record(session, org, quote_key)
+            and _holds_platform_quote(session, principal, quote_key,
+                                      when_unattributed=False)):
         raise HTTPException(status.HTTP_404_NOT_FOUND, _NO_SUCH_PLATFORM_QUOTE)
     try:
         row = set_outcome(
@@ -793,7 +837,6 @@ def thresholds(principal: Principal = Depends(current_principal),
             "target_margin_by_family": dict(th.target_margin_by_family),
             "min_margin": th.min_margin,
             "margin_floor": th.margin_floor,
-            "sales_discretion_band": th.sales_discretion_band,
             "min_quote_exception_impact": th.min_quote_exception_impact,
         })
     return out

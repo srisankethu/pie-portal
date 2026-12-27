@@ -223,6 +223,42 @@ def test_a_salesperson_cannot_ask_whether_a_line_is_below_the_floor(
     assert "economics" not in sales_view["lines"][0]
 
 
+@pytest.mark.requires_pie
+def test_a_quantity_can_be_corrected_without_losing_the_line(client, sales_hdr):
+    """Read wrongly, or changed by the customer. Removing the line and pasting it
+    again was the only way, and it took the chosen product and the price with it."""
+    qid = client.post("/api/v1/quotes", json={"customer": "Pitti"},
+                      headers=sales_hdr).json()["id"]
+    before = client.post(f"/api/v1/quotes/{qid}/intake", json={"text": "2001174, 10"},
+                         headers=sales_hdr).json()["lines"][0]
+    line = f"/api/v1/quotes/{qid}/lines/{before['id']}"
+    client.post(f"{line}/price", json={"price": 1000}, headers=sales_hdr)
+
+    r = client.post(f"{line}/quantity", json={"quantity": 2500}, headers=sales_hdr)
+    assert r.status_code == 200, r.text
+    # Read back, not only answered.
+    after = client.get(f"/api/v1/quotes/{qid}", headers=sales_hdr).json()["lines"][0]
+    assert (after["reqQty"], after["lineTotal"]) == (2500, 2_500_000)
+    assert (after["supplyCode"], after["quoted"], after["priceSource"]) == (
+        before["supplyCode"], 1000, "USER")
+
+
+@pytest.mark.requires_pie
+@pytest.mark.parametrize("quantity", (0, -5, 2.5))
+def test_a_quantity_nobody_can_supply_is_refused_and_changes_nothing(
+        client, sales_hdr, quantity):
+    qid = client.post("/api/v1/quotes", json={"customer": "Pitti"},
+                      headers=sales_hdr).json()["id"]
+    line = client.post(f"/api/v1/quotes/{qid}/intake", json={"text": "2001174, 10"},
+                       headers=sales_hdr).json()["lines"][0]
+    r = client.post(f"/api/v1/quotes/{qid}/lines/{line['id']}/quantity",
+                    json={"quantity": quantity}, headers=sales_hdr)
+    assert r.status_code == 400
+    assert r.json()["detail"].startswith("A quantity must be a whole number")
+    after = client.get(f"/api/v1/quotes/{qid}", headers=sales_hdr).json()["lines"][0]
+    assert after["reqQty"] == 10
+
+
 # ── the second cost basis ───────────────────────────────────────────────────
 #
 # The books answer "what have we paid for this item". On a first-time part they

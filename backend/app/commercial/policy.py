@@ -64,7 +64,6 @@ EDITABLE: tuple[str, ...] = (
     "target_margin_by_family",
     "min_margin",
     "margin_floor",
-    "sales_discretion_band",
     "quantity_band_edges",
     "min_quote_exception_impact",
     "min_material_gap",
@@ -120,14 +119,10 @@ FIELD_HELP: dict[str, tuple[str, str]] = {
         "approving it. This is the number with teeth."),
     "margin_floor": (
         "Review floor",
-        "Below this a line is flagged for review but can still go out. Sits "
-        "between the target and the approval floor; a warning nobody can act on "
-        "is noise, so keep the gap meaningful."),
-    "sales_discretion_band": (
-        "Sales discretion",
-        "How far off the recommended price a salesperson may move without "
-        "asking. Widen it and fewer approvals are raised; narrow it and the "
-        "queue fills."),
+        "Below this a line is flagged for review. It can still go out unless "
+        "the approval policy says lines below this floor need a signature too. "
+        "Sits between the target and the approval floor; a warning nobody can "
+        "act on is noise, so keep the gap meaningful."),
     "quantity_band_edges": (
         "Quantity bands",
         "Where one price bracket ends and the next begins. The same item at 5 "
@@ -162,18 +157,15 @@ FIELD_HELP: dict[str, tuple[str, str]] = {
         "insurance, obsolescence — as a fraction. Everything the Stock screen "
         "says about cash drain is this number times the value on the shelf, so "
         "it is worth arguing about once rather than guessing at monthly. It is "
-        "never shown to a salesperson: with it, the drain figure they do see "
-        "divides back into the purchase cost."),
+        "never shown to a salesperson: with it, a monthly holding cost divides "
+        "back into the purchase cost."),
     "carrying_rate_is_published": (
-        "The carrying rate is public",
-        "Has the rate above been written down anywhere a salesperson could "
-        "read it — a policy document, a training deck, an email? Leave it off "
-        "while it is confidential. Turn it on and the Monthly Cash Drain "
-        "column comes off the salesperson's Stock screen the same moment, "
-        "because the drain is quantity x cost x rate / 12 and the quantity is "
-        "on every row: anyone holding the rate can divide back to the purchase "
-        "cost of everything in the catalogue. An owner keeps the column either "
-        "way."),
+        "Hide monthly holding cost from salespeople",
+        "On, a salesperson's Stock screen leaves out what each line costs to "
+        "keep for a month, and lists the longest unsold first. Managers and "
+        "owners see it either way. Turn it off only while the annual carrying "
+        "cost above is confidential: anyone who knows that rate can work back "
+        "from the monthly figure to what we paid for the item."),
     "dead_stock_days": (
         "Dead after",
         "Days with no sale before a line is called dead rather than slow. A "
@@ -203,7 +195,9 @@ FIELD_HELP: dict[str, tuple[str, str]] = {
         "Recommended prices are rounded to a multiple of this, because quoting "
         "an exact 1,847.31 invites an argument about the 31. Scale it to the "
         "currency — a tick that is sensible on a ₹2,000 insert is a 5% "
-        "distortion on a $100 one. Set 0 to quote the unrounded number."),
+        "distortion on a $100 one. An item so cheap that rounding would take it "
+        "below your margin floor is recommended to two decimals instead. Set 0 "
+        "to quote the unrounded number."),
     "msme_default_days": (
         "MSME limit without a written agreement",
         "How long you have to pay a registered micro or small supplier when no "
@@ -401,8 +395,7 @@ def validate(th: CommercialThresholds) -> None:
     a price can be under the review floor while clearing the approval floor it
     is supposed to sit above, and the quote screen contradicts itself.
     """
-    for name in ("target_margin_default", "min_margin", "margin_floor",
-                 "sales_discretion_band"):
+    for name in ("target_margin_default", "min_margin", "margin_floor"):
         value = getattr(th, name)
         if not (0 <= value < 1):
             raise PolicyError(
@@ -607,7 +600,12 @@ def save_for_org(session: Session, organization_id: str, updates: dict,
     # is about to be overwritten in place and there is no other copy of it.
     before = load_for_org(session, organization_id)
     row = session.get(models.CommercialPolicy, organization_id)
-    current = dict(row.overrides or {}) if row is not None else {}
+    # Only what an owner can still set, as ``load_for_org`` reads it. A field
+    # that has left Settings would otherwise go on being carried into the policy
+    # saved here while the one in force ignored it, and the two would stamp
+    # rows with different versions of the same policy.
+    current = ({f: v for f, v in (row.overrides or {}).items() if f in EDITABLE}
+               if row is not None else {})
 
     for field, value in updates.items():
         if field not in EDITABLE:

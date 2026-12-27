@@ -1228,11 +1228,13 @@ export interface CompanyCatalogue {
   union: CatalogueUnion | null;
 }
 
-/** One remembered phrase: what a customer asked for in their own words and
- *  the product a person put on the quote for it. Offered back beneath the
- *  engine's ranking on a similar line; never an identity. */
+/** One thing remembered for a customer: what they wrote, and the product a
+ *  person put on the quote for it. */
 export interface PhraseAlias {
   alias_id: string;
+  /** A `code` is one a person confirmed, and resolves on its own; a `phrase` is
+   *  only offered. */
+  kind: "code" | "phrase";
   identity_id: string;
   customer: string;
   phrase: string;
@@ -1542,13 +1544,41 @@ export interface QuoteFieldSpec {
   builtin?: boolean;
 }
 
+/** Where a company is and what sales tax it charges. `null` is "nobody has
+ *  said", which no screen may read as an answer. */
+export interface CompanyDetails {
+  currency: string;
+  timezone: string | null;
+  /** ISO 3166-1 alpha-2. */
+  country: string | null;
+  sales_tax_label: string;
+  /** A ratio. 0 is a company that charges none; `null` is not set. */
+  sales_tax_rate: number | null;
+}
+
+export interface CompanySettings {
+  company: CompanyDetails;
+  /** What its days are measured in now, set or not. */
+  timezone_in_use: string;
+  can_manage: boolean;
+}
+
+/** One field this organization's ERP adds to its own quotes. */
+export interface ErpField {
+  key: string;
+  /** How many synced quotes carry it. */
+  quotes: number;
+  /** One value, to recognise the field by. */
+  example: string | null;
+  shown_to_sales: boolean;
+}
+
 export interface ThresholdView {
   version: string;
   target_margin_default: number;
   target_margin_by_family: Record<string, number>;
   min_margin: number;
   margin_floor: number;
-  sales_discretion_band: number;
   quantity_band_edges: number[];
   min_quote_exception_impact: number;
   recent_days: number;
@@ -1574,6 +1604,9 @@ export interface ThresholdView {
  * rendered as a ratio reads "36500 %". */
 export type PolicyKind =
   | "ratio" | "money" | "days" | "flag" | "band_edges" | "family_margins"
+  /** A ratio the owner may not have decided yet. Its value is `null` and its box
+   *  is empty, which is an answer and not a mistake. */
+  | "optional_ratio"
   /** Owner-confirmed retained profit: (entity, financial year, amount) rows.
    *  Its own editor, like `family_margins` — a row is three values and one of
    *  them names a company, which no scalar control can express. */
@@ -1589,8 +1622,8 @@ export interface PolicyField {
   field: string;
   label: string;
   help: string;
-  value: number | boolean | number[] | Record<string, number> | RetainedPatRow[];
-  default: number | boolean | number[] | Record<string, number> | RetainedPatRow[];
+  value: number | boolean | number[] | Record<string, number> | RetainedPatRow[] | null;
+  default: number | boolean | number[] | Record<string, number> | RetainedPatRow[] | null;
   overridden: boolean;
   kind: PolicyKind;
 }
@@ -1623,7 +1656,6 @@ export interface MarginPolicyPatch {
   target_margin_by_family?: Record<string, number>;
   min_margin?: number;
   margin_floor?: number;
-  sales_discretion_band?: number;
   quantity_band_edges?: number[];
   min_quote_exception_impact?: number;
   min_material_gap?: number;

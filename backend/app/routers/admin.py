@@ -37,9 +37,10 @@ from pydantic import BaseModel, Field, create_model, field_validator
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from .. import clock, approvals, memberships, quote_fields
+from .. import (approvals, clock, company, erp_fields, memberships, quote_fields,
+                tenancy)
 from ..authz import (Principal, current_principal, open_session,
-                     require_manager_or_owner, require_owner,
+                     require_manager_or_owner, require_owner, reset_login_failures,
                      revoke_all_sessions, set_session_cookie)
 from ..commercial import policy as commercial_policy
 from ..db import get_session
@@ -51,6 +52,7 @@ from ..passwords import (
     password_problem,
     verify_password,
 )
+from ..trust import audit
 
 log = logging.getLogger("pie_portal.admin")
 
@@ -119,6 +121,13 @@ def _member_names(session: Session, org: str) -> dict[str, str]:
     return {u.user_id: u.name for u, _ in _members(session, org)}
 
 
+def _changes(before: dict, after: dict) -> dict[str, dict[str, Any]]:
+    """What moved, both sides, in the shape ``save_for_org`` records a margin
+    policy edit in."""
+    return {k: {"from": before[k], "to": after[k]}
+            for k in sorted(after) if after[k] != before[k]}
+
+
 # ── members ─────────────────────────────────────────────────────────────────
 @router.get("/users")
 def list_users(
@@ -180,7 +189,13 @@ def create_user(
     stored only as a hash. The account is flagged to change it at first sign-in.
     """
     email = body.email
-    if session.scalar(select(models.User).where(models.User.email == email)):
+    # As sign-up asks it, and with the answer it gave before row-level security
+    # hid the other company's user from this query.
+    taken = tenancy.email_registered(session, email)
+    if taken is None:
+        taken = session.scalar(
+            select(models.User).where(models.User.email == email)) is not None
+    if taken:
         raise HTTPException(http.HTTP_409_CONFLICT,
                             "An account already exists with that email")
 
@@ -199,6 +214,8 @@ def create_user(
     membership = memberships.add_member(
         session, organization_id=principal.organization_id, user_id=user.user_id,
         role=body.role, invited_by_user_id=principal.user_id)
+    _audit_member(session, principal, audit.MEMBER_ADDED, user,
+                  {"role": body.role.value})
     log.info("member added org=%s role=%s by=%s", principal.organization_id,
              body.role.value, principal.user_id)
     return {
@@ -206,6 +223,20 @@ def create_user(
         # Shown once, in the response to the owner who created the account.
         "temporary_password": password,
     }
+
+
+def _audit_member(session: Session, principal: Principal, action: str,
+                  user: models.User, detail: dict[str, Any]) -> None:
+    """Who did what to whose access. The id and never the address: this row
+    outlives an erasure. A password is not on it in any form."""
+    audit.append(session, organization_id=principal.organization_id, action=action,
+                 actor=principal, subject_type="USER", subject_id=user.user_id,
+                 detail=detail)
+
+
+def _access(user: models.User, membership: models.OrganizationMembership) -> dict:
+    return {"role": membership.role, "active": bool(user.active),
+            "member": membership.status == MembershipStatus.ACTIVE.value}
 
 
 class UpdateUser(BaseModel):
@@ -245,6 +276,7 @@ def update_user(
     session: Session = Depends(get_session),
 ) -> dict:
     user, membership = _require_member(session, principal, user_id)
+    before = _access(user, membership)
 
     if body.role is not None and body.role.value != membership.role:
         if user.user_id == principal.user_id:
@@ -292,6 +324,10 @@ def update_user(
         user.name = body.name.strip()
 
     session.flush()
+    after = _access(user, membership)
+    if after != before:
+        _audit_member(session, principal, audit.MEMBER_CHANGED, user,
+                      {"changes": _changes(before, after)})
     return _member_dict(user, membership,
                         _member_names(session, principal.organization_id))
 
@@ -311,7 +347,10 @@ def reset_password(
     # password because it may be compromised should not leave the compromised
     # session working.
     user.password_changed_at = clock.now()
+    # The wait was for guesses at the password this replaces.
+    reset_login_failures(user)
     session.flush()
+    _audit_member(session, principal, audit.PASSWORD_RESET, user, {})
     log.info("password reset org=%s user=%s by=%s", principal.organization_id,
              user.user_id, principal.user_id)
     return {"user_id": user.user_id, "temporary_password": password}
@@ -576,10 +615,19 @@ def update_policy(
     session: Session = Depends(get_session),
 ) -> dict:
     policy = approvals.get_policy(session, principal.organization_id)
-    for field, value in body.model_dump(exclude_none=True).items():
+    asked = body.model_dump(exclude_none=True)
+    before = {field: getattr(policy, field) for field in asked}
+    for field, value in asked.items():
         setattr(policy, field, value)
     policy.updated_by_user_id = principal.user_id
     session.flush()
+    changes = _changes(before, asked)
+    if changes:
+        audit.append(session, organization_id=principal.organization_id,
+                     action=audit.POLICY_CHANGED, actor=principal,
+                     subject_type="APPROVAL_POLICY",
+                     subject_id=principal.organization_id,
+                     detail={"changes": changes})
     log.info("policy updated org=%s by=%s", principal.organization_id,
              principal.user_id)
     return _policy_dict(policy)
@@ -632,3 +680,93 @@ def replace_quote_fields(
              principal.user_id, len(rows))
     return {"fields": [quote_fields.to_dict(d) for d in rows],
             "kinds": list(quote_fields.KINDS), "can_manage": True}
+
+
+# ── the company itself ──────────────────────────────────────────────────────
+class CompanyDetails(BaseModel):
+    """All of them at once, so a blank one is a decision and not an omission."""
+
+    timezone: Optional[str] = Field(max_length=64)
+    country: Optional[str] = Field(max_length=8)
+    sales_tax_label: str = Field(max_length=64)
+    #: A ratio (0.05, not 5). ``None`` is "not set", which adds no tax to a
+    #: quote and says so; 0 is a company that charges none.
+    sales_tax_rate: Optional[float]
+
+
+def _company_view(details: dict, principal: Principal) -> dict:
+    return {"company": details,
+            # The zone its days are measured in now, set or not. A company that
+            # has not said runs on the deployment's clock and is told whose.
+            "timezone_in_use": str(clock.zone(details["timezone"])),
+            "can_manage": principal.role is Role.OWNER}
+
+
+@router.get("/company")
+def get_company(
+    principal: Principal = Depends(require_manager_or_owner),
+    session: Session = Depends(get_session),
+) -> dict:
+    """The time zone, country and sales tax this organization's figures are read
+    under. Managers read; an owner sets them (``PUT``)."""
+    return _company_view(company.describe(session, principal.organization_id),
+                         principal)
+
+
+@router.put("/company")
+def update_company(
+    body: CompanyDetails,
+    principal: Principal = Depends(require_owner),
+    session: Session = Depends(get_session),
+) -> dict:
+    """Say where the company is and what it charges. The currency is not here:
+    every stored amount is in it, so it is fixed at sign-up."""
+    org = principal.organization_id
+    before = company.describe(session, org)
+    try:
+        after = company.save(session, org, **body.model_dump())
+    except company.CompanyError as e:
+        raise HTTPException(http.HTTP_400_BAD_REQUEST, str(e)) from e
+    changed = _changes(before, after)
+    if changed:
+        audit.append(session, organization_id=org, action=audit.COMPANY_CHANGED,
+                     actor=principal, subject_type="organization", subject_id=org,
+                     detail=changed)
+    return _company_view(after, principal)
+
+
+# ── the ERP's own fields ────────────────────────────────────────────────────
+class ShowErpFields(BaseModel):
+    shown: list[str]
+
+
+@router.get("/erp-fields")
+def get_erp_fields(
+    principal: Principal = Depends(require_manager_or_owner),
+    session: Session = Depends(get_session),
+) -> dict:
+    """The fields this organization's ERP puts on a quote, and which of them a
+    salesperson is shown. Managers read; an owner decides (``PUT``)."""
+    return {"fields": erp_fields.listing(session, principal.organization_id),
+            "can_manage": principal.role is Role.OWNER}
+
+
+@router.put("/erp-fields")
+def show_erp_fields(
+    body: ShowErpFields,
+    principal: Principal = Depends(require_owner),
+    session: Session = Depends(get_session),
+) -> dict:
+    """Say which of them a salesperson may see. Everything else stays with
+    management."""
+    org = principal.organization_id
+    before = erp_fields.marked(session, org)
+    try:
+        fields = erp_fields.show(session, org, body.shown)
+    except erp_fields.FieldError as e:
+        raise HTTPException(http.HTTP_400_BAD_REQUEST, str(e))
+    audit.append(session, organization_id=org, action="ERP_FIELDS_SHOWN",
+                 actor=principal, subject_type="organization", subject_id=org,
+                 detail={"from": sorted(before),
+                         "to": sorted(f["key"] for f in fields if f["shown_to_sales"])})
+    return {"fields": fields, "can_manage": True}

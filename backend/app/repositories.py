@@ -10,10 +10,11 @@ sync is idempotent and never duplicates a source record.
 """
 from __future__ import annotations
 
-from datetime import date, datetime, timezone
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta, timezone
 from typing import Any, Optional, Sequence
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import Session
 
 from . import clock
@@ -41,6 +42,55 @@ from .domain.schemas import (BillIn, CostRecordIn, CreditNoteApplicationIn,
 #: carrying no offset) do not match, which is what keeps them out of the
 #: high-water max below.
 _CANONICAL_STAMP_LIKE = "____-__-__T__:__:__Z"
+
+#: Where a finished run records which document kinds it listed to the end, keyed
+#: by the connection it listed them for. Written by ``jobs.execute_sync`` and
+#: read by ``finished_listing`` below. On the run row's notes rather than in a
+#: column for the reason ``jobs.CATALOGUE_READ_NOTE`` gives: it is a fact about
+#: one pull, and the run row is already the record of a pull.
+LISTED_NOTE = "listed_to_the_end"
+
+#: Beside it, the last document date those listings asked for.
+LISTED_UNTIL_NOTE = "listed_until"
+
+#: How many runs ``finished_listing`` looks back through. The answer is almost
+#: always the newest row; past this many the window is listed in full, which
+#: costs list calls and loses nothing.
+_LISTING_LOOKBACK = 40
+
+#: Taken off a run's start before a source's stamps are compared with it. The
+#: start is this server's clock and the stamps are the ERP's, and a server
+#: running minutes fast would otherwise vouch for edits made after it had looked.
+#: Costs no calls: the rows inside the margin are on a page already fetched, and
+#: the detail cursor skips them.
+_CLOCK_MARGIN = timedelta(minutes=15)
+
+
+@dataclass(frozen=True)
+class FinishedListing:
+    """A run that read its listings to the end, and so can say where the next
+    one may stop. See ``ReadModelRepository.finished_listing``."""
+
+    started_at: datetime
+    finished_at: datetime
+    #: The kinds it finished. A stage the run swallowed the failure of, or one
+    #: cut off at the page cap, is not among them.
+    kinds: frozenset[str]
+    #: The last document date it asked for. It can say nothing about a document
+    #: dated later, however early that one was raised.
+    until: date
+
+    @property
+    def vouches_until(self) -> str:
+        """The newest modification stamp this listing can answer for.
+
+        When the run *started*, not when it finished: a long pull reads one
+        window after another, and a document edited after its own window was
+        read is one the run never saw, whatever it went on to fetch from the
+        windows after it.
+        """
+        start = clock.aware(self.started_at) - _CLOCK_MARGIN
+        return clock.utc_stamp(start.isoformat())
 
 
 def _same(column: Any, value: Any):
@@ -109,6 +159,18 @@ class ReadModelRepository:
         return [model.connector == self.connector,
                 model.connection_id == self.connection_id]
 
+    def _unclaimed(self, model):
+        """The rows nobody owns that this pull may take as its own.
+
+        The two graded kinds ``_for_upsert`` explains, as one clause, because a
+        second reader has to agree with it: ``document_lines`` asks which lines
+        belong to a document this pull has just adopted.
+        """
+        claimable = [model.connector.is_(None)]
+        if self.adopt_connectionless:
+            claimable.append(model.connector == self.connector)
+        return and_(model.connection_id.is_(None), or_(*claimable))
+
     def _for_upsert(self, model, external_id: str, *, ref_col: str = "external_id"):
         """The row this pull should write to, adopting an unclaimed one.
 
@@ -160,15 +222,11 @@ class ReadModelRepository:
         if row is not None or not self.connector:
             return row
 
-        claimable = [model.connector.is_(None)]
-        if self.adopt_connectionless:
-            claimable.append(model.connector == self.connector)
         unclaimed = self.s.scalar(
             select(model).where(
                 model.organization_id == self.org,
                 col == external_id,
-                model.connection_id.is_(None),
-                or_(*claimable),
+                self._unclaimed(model),
             )
         )
         if unclaimed is not None:
@@ -651,6 +709,10 @@ class ReadModelRepository:
 
         Returns None when this connection has never completed a run, which
         correctly means "nothing has been covered; list everything".
+
+        Necessary for a listing to stop early and not sufficient: it says these
+        months were looked at once, not when, nor whether the look was whole.
+        ``finished_listing`` answers that half.
         """
         stmt = select(func.min(models.SyncRun.since)).where(
             models.SyncRun.organization_id == self.org,
@@ -660,8 +722,55 @@ class ReadModelRepository:
         )
         return self.s.scalar(stmt)
 
-    def ingested_high_water(self, doc_type: str) -> Optional[str]:
-        """The newest modification stamp this connection has already pulled.
+    def finished_listing(self, start: date) -> Optional[FinishedListing]:
+        """The last run that read this connection's window from ``start`` whole.
+
+        What an incremental listing is allowed to lean on. "Nothing below the
+        mark is news" is a claim about a *look*, and only a run that finished
+        its look can make it. Two ways of assuming it instead lost documents for
+        good, both under a green run: the mark was re-read between windows, so a
+        payment on last month's invoice raised it above this month's new ones
+        before this month was listed; and a run cut short had already committed
+        the newest documents, so the retry stopped at those and never reached
+        the ones it had not read.
+
+        A run counts when it ended OK, asked for a window reaching back at least
+        to ``start``, and says in ``LISTED_NOTE`` that it listed *this*
+        connection. An all-companies run carries no connection of its own and
+        names each company it read there, so it counts for all of them.
+
+        **A run that carries no notes never counts**, and that is the recovery
+        for a book the old rule has already cost documents. Those runs say OK
+        and cannot be believed, so the first pull after this rule arrived finds
+        nobody to vouch and lists every window whole. That is list calls only —
+        what ``--reconcile`` costs — because the detail cursor still skips what
+        is held, and what is not held is what was lost.
+        """
+        run = models.SyncRun
+        rows = self.s.execute(
+            select(run.started_at, run.finished_at, run.notes).where(
+                run.organization_id == self.org,
+                or_(run.connection_id == self.connection_id,
+                    run.connection_id.is_(None)),
+                run.status == "OK",
+                run.since <= start,
+                run.finished_at.is_not(None),
+            ).order_by(run.started_at.desc()).limit(_LISTING_LOOKBACK))
+        for started_at, finished_at, notes in rows:
+            kinds = ((notes or {}).get(LISTED_NOTE) or {}).get(
+                self.connection_id or "")
+            until = (notes or {}).get(LISTED_UNTIL_NOTE)
+            if kinds and until:
+                return FinishedListing(started_at, finished_at, frozenset(kinds),
+                                       date.fromisoformat(until))
+        return None
+
+    def ingested_high_water(self, doc_type: str,
+                            listing: Optional[FinishedListing] = None,
+                            ) -> Optional[str]:
+        """The newest modification stamp this connection has already pulled —
+        and, given the ``listing`` that vouches for it, where the next one may
+        stop.
 
         Valid **only inside a window already covered** — see ``covered_since``.
         The mark is the newest modification stamp held, and documents older than
@@ -675,6 +784,14 @@ class ReadModelRepository:
         the data it claims to describe — a pull that recorded the cursor and then
         died would skip forever the documents it never wrote. This cannot get
         ahead of the rows, because it *is* the rows.
+
+        It can get ahead of the *look*, which is why the rows alone are not a
+        stopping point: holding the newest document says nothing about the ones
+        beneath it, unless something finished listing them. So with a
+        ``listing`` the mark is held to what that run saw. Never past the moment
+        it started, and only over rows the cursor still has from then: a full
+        re-read clears the cursor first, so one that died part-way leaves
+        nothing to stop at, and the next pull reads what it did not get to.
 
         Returns None when nothing has been pulled yet, which correctly means
         "there is no floor; list everything".
@@ -695,7 +812,11 @@ class ReadModelRepository:
             models.IngestedDocument.connection_id == self.connection_id,
             models.IngestedDocument.modified_at.like(_CANONICAL_STAMP_LIKE),
         )
-        return self.s.scalar(stmt) or None
+        if listing is None:
+            return self.s.scalar(stmt) or None
+        newest = self.s.scalar(stmt.where(
+            models.IngestedDocument.fetched_at <= listing.finished_at))
+        return min(newest, listing.vouches_until) if newest else None
 
     def mark_ingested(self, doc_type: str, doc_id: str, modified_at: str) -> None:
         """Record this document as held, at the stamp we will compare next time.
@@ -742,19 +863,16 @@ class ReadModelRepository:
         against anything else would treat a document the pull never looked for
         as one Zoho has deleted.
 
-        **Scoped to this connection's own rows, like ``retire_document``**, and
-        it was not — the cursor subquery pinned the *reference* to this book
-        while the date bound read whatever row carried that reference. Where two
-        connected companies issue one reference, this company's document could
-        sit outside the covered window and the other's inside it, and the date
-        test would pass on the neighbour's row: a document this pull never
-        looked for, reported as one the source has deleted. ``retire_document``
-        is scoped and so would delete only this company's row — which is the row
-        that should never have been a candidate. No connector shipped today
-        keys ``external_ref`` on anything but a system-wide id, so the collision
-        is not reachable; the two functions disagreeing about their own rule is
-        reason enough, and ``retire_document``'s comment already claims this one
-        behaves this way.
+        **Scoped by the row's own provenance, like ``retire_document``.** The
+        two must agree about which rows are this company's: where two connected
+        companies issue one reference, this company's document can sit outside
+        the covered window while the other's sits inside it.
+
+        The resume cursor is deliberately not consulted. It says what this pull
+        may skip fetching, and it is silent about documents that are held all
+        the same: orders and credit notes never had an entry, and a full
+        re-read empties it first — so requiring one meant a document deleted
+        before a full re-read could never be removed again.
         """
         table = _MIRRORED.get(doc_type)
         if table is None:
@@ -766,27 +884,8 @@ class ReadModelRepository:
                 *self._source(model),
                 getattr(model, date_col) >= start,
                 getattr(model, date_col) <= end,
-                getattr(model, ref_col).in_(self._cursor_refs(doc_type)),
             ))
         return [str(r) for r in rows]
-
-    def _cursor_refs(self, doc_type: str) -> Any:
-        """This connection's document ids for one kind, as a subquery.
-
-        The third guard `_mirror` names: *only this connection's documents*.
-        The fact tables cannot answer it — they carry a reference and no book —
-        so the cursor table does, and it can: `mark_ingested` writes one row per
-        document per connection, immediately before each `_mirror` call.
-
-        A connection of ``None`` compares ``IS NULL`` and so matches exactly the
-        rows written by a caller that had no connection either, which is what
-        keeps a scripted pull behaving as it always has.
-        """
-        return select(models.IngestedDocument.doc_id).where(
-            models.IngestedDocument.organization_id == self.org,
-            models.IngestedDocument.connection_id == self.connection_id,
-            models.IngestedDocument.doc_type == doc_type,
-        )
 
     def unattributable_in_window(self, doc_type: str, start: date,
                                  end: date) -> int:
@@ -805,19 +904,38 @@ class ReadModelRepository:
         table = _MIRRORED.get(doc_type)
         if table is None or self.connection_id is None:
             return 0
-        model, ref_col, date_col = table
-        orphans = select(models.IngestedDocument.doc_id).where(
-            models.IngestedDocument.organization_id == self.org,
-            models.IngestedDocument.connection_id.is_(None),
-            models.IngestedDocument.doc_type == doc_type,
-        )
+        model, _ref_col, date_col = table
         return int(self.s.scalar(
             select(func.count()).select_from(model).where(
                 model.organization_id == self.org,
+                model.connection_id.is_(None),
                 getattr(model, date_col) >= start,
                 getattr(model, date_col) <= end,
-                getattr(model, ref_col).in_(orphans),
             )) or 0)
+
+    def document_lines(self, doc_type: str, doc_id: str) -> list[Any]:
+        """The line rows held for one of this connection's documents.
+
+        Includes a line this pull would adopt if the document still carried it.
+        The document's other lines are adopted as they are written, so one the
+        source has since removed would otherwise be the only row left behind.
+
+        The header is asked for first because that is an indexed lookup and the
+        prefix match is not: a first import of a large book would otherwise
+        scan every line written so far, once per document, to find nothing.
+        """
+        header, header_ref, _date = _MIRRORED[doc_type]
+        if self._for_upsert(header, doc_id, ref_col=header_ref) is None:
+            return []
+        held: list[Any] = []
+        for model, ref_col, prefixed in _RETIRE_FROM.get(doc_type, ()):
+            if prefixed:
+                held += self.s.scalars(select(model).where(
+                    model.organization_id == self.org,
+                    getattr(model, ref_col).startswith(f"{doc_id}:",
+                                                       autoescape=True),
+                    or_(and_(*self._source(model)), self._unclaimed(model))))
+        return held
 
     def retire_document(self, doc_type: str, doc_id: str) -> int:
         """Remove a document's read-model rows. Returns how many.
@@ -830,8 +948,10 @@ class ReadModelRepository:
         for model, ref_col, prefixed in _RETIRE_FROM.get(doc_type, ()):
             column = getattr(model, ref_col)
             # Line rows are keyed `{doc_id}:{line_id}`; header rows are the id.
-            match = (column.startswith(f"{doc_id}:") if prefixed
-                     else column == doc_id)
+            # Escaped because some systems put `_` in a document number, and an
+            # unescaped one matches any character — another document's lines.
+            match = (column.startswith(f"{doc_id}:", autoescape=True)
+                     if prefixed else column == doc_id)
             # Scoped to this connection, which the fact tables can finally
             # express. Until they carried provenance this matched on
             # `(organization_id, external_ref)` alone, so retiring one company's
@@ -846,6 +966,11 @@ class ReadModelRepository:
                 select(model).where(model.organization_id == self.org, match,
                                     *self._source(model))).all()
             for row in rows:
+                if model in _SETTLEMENTS:
+                    # What it settled goes first: those rows point at it.
+                    child, parent = _SETTLEMENTS[model]
+                    removed += self.drop_settlements(
+                        child, parent, getattr(row, parent), keep=set())
                 self.s.delete(row)
                 removed += 1
         # The cursor goes too, or the next pull believes it still holds it.
@@ -858,6 +983,25 @@ class ReadModelRepository:
         for row in cursor:
             self.s.delete(row)
         return removed
+
+    def drop_settlements(self, model: Any, parent: str, parent_id: str,
+                         keep: set[str]) -> int:
+        """Delete what one payment or credit no longer settles.
+
+        ``keep`` holds the references the source still states. An application
+        taken back there has to leave here too, or the document it once settled
+        goes on reading as settled by it.
+        """
+        rows = self.s.scalars(select(model).where(
+            model.organization_id == self.org,
+            getattr(model, parent) == parent_id)).all()
+        gone = [row for row in rows if row.external_ref not in keep]
+        for row in gone:
+            self.s.delete(row)
+        # Out before the header can be: nothing maps the reference between the
+        # two, so the session would not order the deletes by itself.
+        self.s.flush()
+        return len(gone)
 
     def clear_ingested(self) -> int:
         """Forget this connection's cursor, so its next pull re-fetches
@@ -876,6 +1020,15 @@ class ReadModelRepository:
             self.s.delete(r)
         return len(rows)
 
+    def forget_ingested(self, doc_type: str, doc_ids: set[str]) -> None:
+        """Forget these documents only, so the next listing of them is fetched."""
+        for row in self.s.scalars(
+                select(models.IngestedDocument).where(
+                    models.IngestedDocument.organization_id == self.org,
+                    models.IngestedDocument.connection_id == self.connection_id,
+                    models.IngestedDocument.doc_type == doc_type)):
+            if row.doc_id in doc_ids:
+                self.s.delete(row)
 
     # ── supply, stock and cash ───────────────────────────────────────────────
     #
@@ -1038,9 +1191,7 @@ class ReadModelRepository:
             app_row.paid_on = paid_on
             app_row.amount_applied = a.amount_applied
             app_row.source_ref = source_ref
-        for ref, stale in existing.items():
-            if ref not in seen:
-                self.s.delete(stale)
+        self.drop_settlements(model, parent_column.key, parent_id, keep=seen)
 
     def upsert_sales_order(self, customer_id: Optional[str],
                            so: SalesOrderIn) -> models.SalesOrderDoc:
@@ -1534,6 +1685,21 @@ class DecisionRepository:
                       models.Decision.decision_id.desc())
         ).all())
 
+    def latest_for_subject(self, decision_type: str, subject_entity_id: str, *,
+                           origin: str) -> Optional[models.Decision]:
+        """The newest card about one situation, finished or not."""
+        return self.s.scalars(
+            select(models.Decision)
+            .where(
+                models.Decision.organization_id == self.org,
+                models.Decision.origin == origin,
+                models.Decision.decision_type == decision_type,
+                models.Decision.subject_entity_id == subject_entity_id,
+            )
+            .order_by(models.Decision.created_at.desc(),
+                      models.Decision.decision_id.desc())
+        ).first()
+
     def add(self, decision: models.Decision) -> models.Decision:
         assert decision.organization_id == self.org, "cross-org write blocked"
         self.s.add(decision)
@@ -1600,8 +1766,8 @@ class DecisionRepository:
     ) -> models.Decision:
         """Apply a human action and advance the lifecycle (human-driven transitions only).
 
-        Detector-driven transitions (RESOLVED / SUPERSEDED / EXPIRED) are out of
-        Phase 1 scope and are not performed here.
+        Detector-driven transitions (RESOLVED / SUPERSEDED / EXPIRED) are not
+        performed here; the two decision producers own those.
         """
         now = datetime.now(timezone.utc)
         entry = {
@@ -1809,6 +1975,14 @@ _MIRRORED: dict[str, tuple[Any, str, str]] = {
     # as a question nobody could answer. Dated on the quote's own ``date``,
     # which is what the listing was bounded by.
     "quote": (models.QuoteDoc, "external_ref", "date"),
+    # Orders are the ones that only ever grew: nothing else closes an order
+    # that was voided or deleted rather than fulfilled.
+    "salesorder": (models.SalesOrderDoc, "external_ref", "date"),
+    "purchaseorder": (models.PurchaseOrderDoc, "external_ref", "date"),
+    "customerpayment": (models.PaymentReceipt, "external_ref", "date"),
+    "vendorpayment": (models.VendorPaymentDoc, "external_ref", "date"),
+    "creditnote": (models.CreditNoteDoc, "external_ref", "date"),
+    "vendorcredit": (models.VendorCreditDoc, "external_ref", "date"),
 }
 
 #: What to delete when a document is retired. The boolean says whether the
@@ -1834,4 +2008,20 @@ _RETIRE_FROM: dict[str, tuple[tuple[Any, str, bool], ...]] = {
     # possible mistakes.
     "quote": ((models.ErpQuoteLine, "quote_ref", False),
               (models.QuoteDoc, "external_ref", False)),
+    "salesorder": ((models.SalesOrderDoc, "external_ref", False),),
+    "purchaseorder": ((models.PurchaseOrderDoc, "external_ref", False),),
+    "customerpayment": ((models.PaymentReceipt, "external_ref", False),),
+    "vendorpayment": ((models.VendorPaymentDoc, "external_ref", False),),
+    "creditnote": ((models.CreditNoteDoc, "external_ref", False),),
+    "vendorcredit": ((models.VendorCreditDoc, "external_ref", False),),
+}
+
+#: Payments and credits, and the rows saying what each one settled. Those hang
+#: off the header's own key rather than its reference, so ``_RETIRE_FROM``'s two
+#: ways of matching cannot find them.
+_SETTLEMENTS: dict[Any, tuple[Any, str]] = {
+    models.PaymentReceipt: (models.PaymentApplication, "payment_receipt_id"),
+    models.VendorPaymentDoc: (models.BillPaymentApplication, "vendor_payment_id"),
+    models.CreditNoteDoc: (models.CreditNoteApplication, "credit_note_id"),
+    models.VendorCreditDoc: (models.VendorCreditApplication, "vendor_credit_id"),
 }

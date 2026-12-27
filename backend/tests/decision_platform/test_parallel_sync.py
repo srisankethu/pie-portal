@@ -222,6 +222,25 @@ def test_a_pull_only_run_keeps_no_analysis_scratch_in_its_notes(db):
     s.close()
 
 
+def test_every_pull_still_says_what_it_listed_after_the_analysis(db):
+    """The next incremental listing stands on that note, and the host run's
+    notes are rewritten once the analysis lands on it. Losing it there would
+    cost one company a full listing every night, silently."""
+    from app.repositories import LISTED_NOTE
+
+    s = db()
+    for i in range(2):
+        _connect(s, f"c{i}", f"zoho-{i}")
+    s.commit()
+
+    jobs.start_all(s, ORG, triggered_by="test")
+    s.expire_all()
+
+    for run in s.scalars(select(models.SyncRun)):
+        assert run.notes[LISTED_NOTE] == {run.connection_id: ["bill", "invoice"]}
+    s.close()
+
+
 def test_nothing_is_analysed_when_every_pull_failed(db, monkeypatch):
     """Detecting over an unchanged read model restates old signals and spends
     AI calls doing it."""

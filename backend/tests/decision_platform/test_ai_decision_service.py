@@ -2,7 +2,7 @@
 injection containment, organization isolation, and endpoint RBAC."""
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import date, timedelta
 
 import pytest
 from fastapi import FastAPI
@@ -256,6 +256,96 @@ def test_a_dismissed_card_stays_dismissed_and_the_situation_returns_once(session
     assert session.query(models.Decision).filter_by(**situation).count() == 2
 
 
+def _card(session, dtype: str, subject: str) -> models.Decision:
+    return session.query(models.Decision).filter_by(
+        decision_type=dtype, subject_entity_id=subject).one()
+
+
+def _orders_again(session, customer: str) -> None:
+    """The customer places enough to be neither declining nor late."""
+    for n in range(4):
+        session.add(models.SalesTxn(
+            organization_id=ORG, external_ref=f"back-{customer}-{n}",
+            customer_id=customer, product_id="p1", date=date(2026, 7, 1) - timedelta(days=n),
+            qty=200, unit_price=100, line_revenue=20000,
+            source_ref={"system": "zoho", "record_type": "invoice",
+                        "record_id": f"back-{customer}-{n}", "line_id": "l1"}))
+    session.commit()
+
+
+def _cycle(session) -> dict:
+    """The two calls ``execute_analysis`` makes, handed over as it hands them."""
+    detected = run_detectors(session, ORG)
+    report = DecisionService(session, ORG, provider=MockProvider("ok")).generate(detected)
+    session.commit()
+    return report
+
+
+def test_a_card_closes_when_its_customer_starts_buying_again(session):
+    """A salesperson was told to chase a customer who ordered yesterday: the
+    signal table is append-only, so the newest signal goes on saying "quiet"
+    after the detector has looked again and found nothing."""
+    _seed_readmodel(session)
+    _cycle(session)
+    quiet = _card(session, "CUSTOMER_DORMANCY", "c_dormant")
+    assert quiet.status == "OPEN"
+
+    _orders_again(session, "c_dormant")
+    report = _cycle(session)
+    assert report["resolved"] >= 1
+    assert quiet.status == "RESOLVED"
+
+    # And the old signal does not open it, or a copy of it, on a later run —
+    # including one whose detectors did not report.
+    _cycle(session)
+    DecisionService(session, ORG, provider=MockProvider("ok")).generate()
+    session.commit()
+    assert _card(session, "CUSTOMER_DORMANCY", "c_dormant").status == "RESOLVED"
+
+
+def test_a_cleared_card_reopens_when_the_situation_returns(session):
+    """Closed by the platform, not by a person — so there is no answer to keep
+    and nothing to stop the same card coming back the same week."""
+    _seed_readmodel(session)
+    _cycle(session)
+    _orders_again(session, "c_dormant")
+    _cycle(session)
+    assert _card(session, "CUSTOMER_DORMANCY", "c_dormant").status == "RESOLVED"
+
+    session.query(models.SalesTxn).filter(
+        models.SalesTxn.external_ref.like("back-%")).delete()
+    session.commit()
+    _cycle(session)
+    assert _card(session, "CUSTOMER_DORMANCY", "c_dormant").status == "OPEN"
+
+
+def test_a_card_is_never_closed_on_silence(session):
+    """Not reported is not the same as judged clear. A detector that did not
+    run, one that withheld the subject, and an escalation still in front of an
+    approver each leave the card where it is."""
+    _seed_readmodel(session)
+    _cycle(session)
+    quiet = _card(session, "CUSTOMER_DORMANCY", "c_dormant")
+
+    # Too little history left to say what this customer's rhythm is.
+    kept = session.query(models.SalesTxn).filter_by(customer_id="c_dormant").first()
+    session.query(models.SalesTxn).filter(
+        models.SalesTxn.customer_id == "c_dormant",
+        models.SalesTxn.external_ref != kept.external_ref).delete()
+    session.commit()
+    _cycle(session)
+    assert quiet.status == "OPEN"
+
+    _orders_again(session, "c_dormant")
+    DecisionService(session, ORG, provider=MockProvider("ok")).generate()   # no run
+    assert quiet.status == "OPEN"
+
+    quiet.status = "ESCALATED"
+    session.commit()
+    _cycle(session)
+    assert quiet.status == "ESCALATED"
+
+
 def test_a_re_detected_situation_costs_nothing_to_leave_alone(session):
     """The cost guard, exercised the way a sync exercises it. The existing
     version regenerates over one signal row; this one re-detects first, which is
@@ -299,6 +389,23 @@ def test_switching_the_provider_re_infers_rather_than_keeping_the_mocks_words(se
         "openrouter"}
 
 
+def test_an_unchanged_card_follows_its_account_to_a_new_owner(session):
+    """The skip that saves a model call also skipped who the card is for, so
+    after a change of salesperson the previous one kept it."""
+    _seed_readmodel(session)
+    run_detectors(session, ORG)
+    DecisionService(session, ORG, provider=MockProvider()).generate()
+    session.commit()
+    card = _card(session, "CUSTOMER_DECLINE", "c_decline")
+    assert card.assigned_user_id == "usr_sales"
+
+    session.get(models.Customer, "c_decline").assigned_user_id = "usr_manager"
+    session.commit()
+    report = DecisionService(session, ORG, provider=MockProvider()).generate()
+    assert report["refreshed"] == 0 and report["skipped"] > 0
+    assert _card(session, "CUSTOMER_DECLINE", "c_decline").assigned_user_id == "usr_manager"
+
+
 def test_the_same_reader_on_unchanged_facts_still_costs_nothing(session):
     """The cost guard the above must not have broken: it is the *reader* that
     was added to the test, not a licence to re-infer on every run."""
@@ -310,6 +417,22 @@ def test_the_same_reader_on_unchanged_facts_still_costs_nothing(session):
     second = DecisionService(session, ORG, provider=MockProvider("ok")).generate()
     session.commit()
     assert second["skipped"] >= first["created"] and second["refreshed"] == 0
+
+
+@pytest.mark.parametrize("status", ["VIEWED", "ESCALATED", "DISMISSED", "ACTIONED"])
+def test_a_card_somebody_has_touched_is_not_read_again_for_nothing(session, status):
+    """Opening or answering a card changes nothing the model is told, and cost
+    one call per card on every sync after it."""
+    _seed_readmodel(session)
+    run_detectors(session, ORG)
+    DecisionService(session, ORG, provider=MockProvider()).generate()
+    for d in session.query(models.Decision):
+        d.status = status
+    session.commit()
+    provider = MockProvider()
+    DecisionService(session, ORG, provider=provider).generate()
+    assert provider.calls == 0
+    assert {d.status for d in session.query(models.Decision)} == {status}
 
 
 def test_the_preflight_predicts_that_run_rather_than_the_old_one(session):

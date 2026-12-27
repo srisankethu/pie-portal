@@ -7,12 +7,13 @@ import Stack from "@mui/material/Stack";
 import TextField from "@mui/material/TextField";
 import Typography from "@mui/material/Typography";
 import type { Line, LineIntelligence } from "../types";
+import type { ApprovalStanding } from "./lineProblems";
 import { isFromOwnBook, relTone, sourceLabel } from "../rel";
 import { StatusChip } from "../platform/kit";
 import { DecisionSupport } from "./DecisionSupport";
 import { ItemSearch } from "./ItemSearch";
 import { QuoteIntelligence } from "./QuoteIntelligence";
-import { money } from "../money";
+import { exactMoney } from "../money";
 import { formatTime } from "../when";
 import { pathFor } from "../platform/route";
 
@@ -28,6 +29,7 @@ export function SupplyDrawer({
   onRecordOverride,
   onRequestApproval,
   approvalStatus,
+  approval,
   onOpenPlatform,
   onClose,
   onSetCustomCost,
@@ -49,6 +51,9 @@ export function SupplyDrawer({
   onRecordOverride: (lineId: string, reasonCode: string, reason: string) => Promise<void>;
   onRequestApproval: (lineId: string, reasonCode: string, reason: string) => Promise<void>;
   approvalStatus: { status: string; required_authority: string; decision_note: string | null } | null;
+  /** Where this line's approval stands — the same reading the strip on its row
+   *  is drawn from, so the drawer cannot ask for what the grid says is given. */
+  approval: ApprovalStanding;
   /** Jump to a platform screen — the Customer × Item analysis drill-down. */
   onOpenPlatform?: (path: string) => void;
   onClose: () => void;
@@ -114,15 +119,15 @@ export function SupplyDrawer({
               <div className="drawer-pricing-grid">
                 <div>
                   <div className="drawer-pricing-label">Current quote</div>
-                  <div className="drawer-pricing-value">{money(line.quoted)}</div>
+                  <div className="drawer-pricing-value">{exactMoney(line.quoted)}</div>
                 </div>
                 <div>
                   <div className="drawer-pricing-label">Recommended</div>
-                  <div className="drawer-pricing-value">{money(line.economics.recommended)}</div>
+                  <div className="drawer-pricing-value">{exactMoney(line.economics.recommended)}</div>
                 </div>
                 <div>
                   <div className="drawer-pricing-label">Cost</div>
-                  <div className="drawer-pricing-value">{money(line.economics.cost)}</div>
+                  <div className="drawer-pricing-value">{exactMoney(line.economics.cost)}</div>
                   {/* Which cost this is. The card used to print the figure
                       alone, so a stand-in adapter's hashed number and a
                       ledger's landed cost were the same three glyphs in the
@@ -133,7 +138,7 @@ export function SupplyDrawer({
               </div>
               {pricingDelta !== null && (
                 <div className="drawer-pricing-footnote">
-                  Current quoted rate is {pricingDelta > 0 ? "above" : "below"} recommendation by {money(Math.abs(pricingDelta))}.
+                  Current quoted rate is {pricingDelta > 0 ? "above" : "below"} recommendation by {exactMoney(Math.abs(pricingDelta))}.
                 </div>
               )}
             </div>
@@ -157,12 +162,12 @@ export function SupplyDrawer({
               <div className="drawer-pricing-grid">
                 <div>
                   <div className="drawer-pricing-label">Current line rate</div>
-                  <div className="drawer-pricing-value">{money(line.quoted)}</div>
+                  <div className="drawer-pricing-value">{exactMoney(line.quoted)}</div>
                 </div>
                 {line.recommended !== null && (
                   <div>
                     <div className="drawer-pricing-label">Recommended</div>
-                    <div className="drawer-pricing-value">{money(line.recommended)}</div>
+                    <div className="drawer-pricing-value">{exactMoney(line.recommended)}</div>
                   </div>
                 )}
               </div>
@@ -170,7 +175,7 @@ export function SupplyDrawer({
                 <div className="drawer-pricing-footnote">
                   {line.quoted === line.recommended
                     ? "This line is at the recommended rate."
-                    : `Your rate is ${money(Math.abs(line.quoted - line.recommended))} `
+                    : `Your rate is ${exactMoney(Math.abs(line.quoted - line.recommended))} `
                       + `${line.quoted > line.recommended ? "above" : "below"} the recommendation.`}
                 </div>
               )}
@@ -193,6 +198,7 @@ export function SupplyDrawer({
             onOverride={onRecordOverride}
             onRequestApproval={onRequestApproval}
             approvalStatus={approvalStatus}
+            approval={approval}
             // `pathFor` rather than a template literal: the platform owns where
             // its screens live, and a second spelling of that path here is the
             // one that would still say `/account/…` after the platform moved.
@@ -354,7 +360,7 @@ export function SupplyDrawer({
 
           {mgmt && exactSelected && line.economics && (
             <div className="text-muted" style={{ fontSize: 11.5, marginTop: 12 }}>
-              Economics — cost {money(line.economics.cost)} · recommended {money(line.economics.recommended)}
+              Economics — cost {exactMoney(line.economics.cost)} · recommended {exactMoney(line.economics.recommended)}
               {line.economics.margin !== null
                 ? ` · margin ${(line.economics.margin * 100).toFixed(1)}%`
                 : ""}
@@ -450,11 +456,18 @@ function CostBasisPanel({
           <Typography variant="body2" color="text.secondary" sx={{ mb: 1.5 }}>
             {line.costBasis === null
               ? "Nothing has been bought against this item, so there is no cost "
-                + "on record. Enter what this line costs you and the margin and "
-                + "the floors follow from it."
-              : "A cost you enter here is used for this line instead of the one "
-                + "on record. It stays on this quote — the item master is not "
-                + "changed."}
+                + "on record. "
+                + (mgmt
+                  ? "Enter what this line costs you and the margin and the "
+                    + "floors follow from it."
+                  : "Enter what this line costs you, so whoever approves it can "
+                    + "see the margin. It needs approval either way.")
+              : mgmt
+                ? "A cost you enter here is used for this line instead of the "
+                  + "one on record. It stays on this quote — the item master is "
+                  + "not changed."
+                : "A cost you enter here stays on this quote. If the one on "
+                  + "record is higher, the line is still judged on that one."}
           </Typography>
           <Stack direction="row" spacing={1} sx={{ alignItems: "flex-start" }}>
             <TextField

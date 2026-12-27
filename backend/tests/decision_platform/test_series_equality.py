@@ -7,9 +7,10 @@ over, the old path and the new one are run against one fixture and their
 outputs compared field by field.
 
 What is being claimed, precisely: **every window these screens use is a whole
-calendar month**, so a month's total lands in the same period its lines would
-and the two paths cannot disagree. If somebody adds a rolling 30-day window,
-that claim breaks and this file is what says so.
+calendar month, except the one a running month cuts the earlier period inside**.
+A month's total lands in the same period its lines would, the cut month is read
+from its lines, and so the two paths cannot disagree. If somebody adds a rolling
+30-day window, that claim breaks and this file is what says so.
 """
 from __future__ import annotations
 
@@ -59,6 +60,7 @@ class _Source:
             ("c1", "2026-02", 27, [("i2", 2, "900")]),   # two invoices, one month
             ("c1", "2026-04", 9, [("i1", 20, "500")]),   # a gap in March
             ("c2", "2026-01", 8, [("i2", 5, "900")]),
+            ("c2", "2026-03", 5, [("i1", 2, "500")]),
             ("c2", "2026-03", 21, [("i1", 3, "500")]),   # then stops
             ("c3", "2026-05", 2, [("i1", 40, "500")]),   # starts late
             ("c3", "2026-06", 11, [("i2", 7, "900")]),
@@ -247,6 +249,23 @@ def test_both_paths_return_the_same_waterfall(client, book):
     _drop_the_fold(book)
     from_lines = client.get("/api/v1/insight/revenue-flow?months=3").json()
 
+    assert from_state.pop("source") == "state"
+    assert from_lines.pop("source") == "lines"
+    assert from_state == from_lines
+
+
+def test_both_paths_agree_while_the_last_month_is_still_running(client, book):
+    """The book's last sale is 11 June, so three months to then are held against
+    1 January to 11 March. c2 ordered on the 5th of March and again on the 21st:
+    the fold has one March total for both, dated the 21st, and only the first
+    belongs in the comparison."""
+    from_state = client.get("/api/v1/insight/revenue-flow?months=3").json()
+    _drop_the_fold(book)
+    from_lines = client.get("/api/v1/insight/revenue-flow?months=3").json()
+
+    assert from_state["comparison"]["previous"]["end"] == "2026-03-11"
+    # c1 8,600 + 4,800 and c2 4,500 to the end of February, then c2's 1,000.
+    assert from_state["previous_total"] == 18900
     assert from_state.pop("source") == "state"
     assert from_lines.pop("source") == "lines"
     assert from_state == from_lines

@@ -1030,11 +1030,11 @@ class ZohoApiSource(ZohoTransport):
         self._until = until
         # ── incremental listing ─────────────────────────────────────────────
         #
-        # ``{document kind: newest modification stamp already held}``. Set by
-        # ``SyncService`` on a nightly pull, so the listing sorts by
-        # modification time and stops as soon as it reaches something known,
-        # instead of paging through every document in the history window to
-        # discover that almost none of them moved.
+        # ``{document kind: the modification stamp its listing may stop at}``.
+        # Set by ``SyncService`` on a nightly pull, so the listing sorts by
+        # modification time and stops as soon as it reaches what the last
+        # finished listing saw, instead of paging through every document in the
+        # history window to discover that almost none of them moved.
         #
         # Per kind, not one stamp for the pull: invoices and bills move at
         # different rates, and a single mark would either re-list one of them
@@ -1083,6 +1083,14 @@ class ZohoApiSource(ZohoTransport):
         """
         for page in range(1, settings.ZOHO_MAX_PAGES + 1):
             body = self._get(path, page=page, per_page=settings.ZOHO_PAGE_SIZE, **params)
+            if key not in body:
+                # An answer that is not a list is not an empty list. Read as
+                # one, the deletion sweep would retire everything held.
+                self.truncated.add(path)
+                log.warning("zoho %s: the reply carried no %r on page %d, so "
+                            "this listing is not treated as complete.",
+                            path, key, page)
+                return
             rows = body.get(key) or []
             for row in rows:
                 yield row
@@ -1448,7 +1456,7 @@ class ZohoApiSource(ZohoTransport):
         seen: set[str] = self.listed.setdefault(kind, set())
 
         # Incremental listing: ask Zoho for the most recently *modified* first
-        # and stop at the newest stamp already held. The resume predicate below
+        # and stop at the mark this source was given. The resume predicate below
         # already saves the detail call for a document that has not changed —
         # this saves the *list* call as well, which is the rest of the bill. A
         # nightly pull over two years of history was paying one list call per
@@ -1541,6 +1549,45 @@ class ZohoApiSource(ZohoTransport):
         # says nothing about page N+1, and marking it complete would let the
         # sweep retire everything it never reached.
         if not stopped_early and path not in self.truncated:
+            self.listing_complete.add(kind)
+
+    def _window_rows(self, path: str, list_key: str, kind: str, id_field: str,
+                     excluded_status: frozenset[str] | set[str] = frozenset(),
+                     ) -> Iterator[dict[str, Any]]:
+        """List rows inside this source's window, for a kind read whole each time.
+
+        The counterpart of ``_documents`` for the kinds whose list row is worth
+        reading on its own: the caller decides whether a row also needs its
+        detail call. Never incremental — it sorts on ``date`` and has no mark to
+        stop at.
+
+        What it saw is recorded for the deletion sweep, before the caller's
+        resume check and before the date is read. A resumed pull *yields* almost
+        nothing, so a caller reconciling against what it received would conclude
+        the whole book had been deleted; and a row whose date cannot be read is
+        skipped, not gone.
+        """
+        cutoff = self._cutoff()
+        until = self._until
+        seen: set[str] = self.listed.setdefault(kind, set())
+        for row in self._paginate(path, list_key, sort_column="date",
+                                  sort_order="D", **self._window()):
+            if str(row.get("status") or "").lower() in excluded_status:
+                continue
+            seen.add(str(row.get(id_field)))
+            try:
+                dated = date.fromisoformat(str(row.get("date") or ""))
+            except ValueError:
+                continue
+            if dated < cutoff or (until is not None and dated > until):
+                continue
+            yield row
+        # Reached only when the loop above ran to its end rather than being
+        # abandoned by an exception or by the consumer breaking out early — the
+        # guard ``_mirror`` needs before it may read absence as deletion. The
+        # paginator hitting ``ZOHO_MAX_PAGES`` ends the loop the same way and is
+        # the one case this must not read as "seen everything".
+        if path not in self.truncated:
             self.listing_complete.add(kind)
 
     def list_invoices(self, skip: Optional[SkipPredicate] = None) -> Iterable[dict[str, Any]]:
@@ -1677,6 +1724,8 @@ class ZohoApiSource(ZohoTransport):
                 "date": note.get("date"),
                 "last_modified_time": note.get("last_modified_time"),
                 "status": note.get("status"),
+                "currency_code": note.get("currency_code"),
+                "exchange_rate": note.get("exchange_rate"),
                 "total": note.get("total"),
                 # What is still unapplied. Zoho's own figure — never derived
                 # from total minus the applications below, because a refund
@@ -1790,6 +1839,8 @@ class ZohoApiSource(ZohoTransport):
                 "date": vc.get("date"),
                 "last_modified_time": vc.get("last_modified_time"),
                 "status": vc.get("status"),
+                "currency_code": vc.get("currency_code"),
+                "exchange_rate": vc.get("exchange_rate"),
                 "total": vc.get("total"),
                 # What is still unapplied. Zoho's own figure — never derived
                 # from total minus the applications below, because a refund
@@ -1844,16 +1895,8 @@ class ZohoApiSource(ZohoTransport):
         and ``skip`` makes a resumed pull cost one list call instead of
         hundreds of detail calls.
         """
-        cutoff = self._cutoff()
-        until = self._until
-        for row in self._paginate("customerpayments", "customerpayments",
-                                  sort_column="date", sort_order="D", **self._window()):
-            try:
-                paid_on = date.fromisoformat(str(row.get("date") or ""))
-            except ValueError:
-                continue
-            if paid_on < cutoff or (until is not None and paid_on > until):
-                continue
+        for row in self._window_rows("customerpayments", "customerpayments",
+                                     "customerpayment", "payment_id"):
             payment_id = str(row.get("payment_id"))
             if skip is not None and skip(payment_id,
                                          str(row.get("last_modified_time") or "")):
@@ -1869,8 +1912,12 @@ class ZohoApiSource(ZohoTransport):
                 "created_time": detail.get("created_time"),
                 "customer_id": str(detail.get("customer_id") or ""),
                 "date": detail.get("date"),
-                "last_modified_time": (detail.get("last_modified_time")
-                                       or row.get("last_modified_time")),
+                # The list's stamp, because that is what `skip` compares. See
+                # `_documents`.
+                "last_modified_time": (row.get("last_modified_time")
+                                       or detail.get("last_modified_time")),
+                "currency_code": detail.get("currency_code"),
+                "exchange_rate": detail.get("exchange_rate"),
                 "amount": detail.get("amount"),
                 "payment_mode": detail.get("payment_mode"),
                 "is_advance_payment": bool(detail.get("is_advance_payment")),
@@ -1900,16 +1947,8 @@ class ZohoApiSource(ZohoTransport):
         the list row. Fetching every PO's lines to answer none of them would be
         a per-document call bought for nothing.
         """
-        cutoff = self._cutoff()
-        until = self._until
-        for po in self._paginate("purchaseorders", "purchaseorders",
-                                 sort_column="date", sort_order="D", **self._window()):
-            try:
-                ordered = date.fromisoformat(str(po.get("date") or ""))
-            except ValueError:
-                continue
-            if ordered < cutoff or (until is not None and ordered > until):
-                continue
+        for po in self._window_rows("purchaseorders", "purchaseorders",
+                                    "purchaseorder", "purchaseorder_id"):
             yield {
                 "purchaseorder_id": str(po.get("purchaseorder_id")),
                 # When the book itself recorded it. See "the source's own clock".
@@ -1926,6 +1965,8 @@ class ZohoApiSource(ZohoTransport):
                 "received_status": po.get("received_status"),
                 "total_ordered_quantity": po.get("total_ordered_quantity"),
                 "quantity_yet_to_receive": po.get("quantity_yet_to_receive"),
+                "currency_code": po.get("currency_code"),
+                "exchange_rate": po.get("exchange_rate"),
                 "total": po.get("total"),
                 "receives": po.get("receives") or [],
                 "source_attributes": source_attributes(po),
@@ -1944,22 +1985,11 @@ class ZohoApiSource(ZohoTransport):
         row. The line-level breakdown would cost one call per order to answer
         questions this does not ask.
         """
-        cutoff = self._cutoff()
-        until = self._until
-        for so in self._paginate("salesorders", "salesorders",
-                                 sort_column="date", sort_order="D", **self._window()):
-            try:
-                ordered = date.fromisoformat(str(so.get("date") or ""))
-            except ValueError:
-                continue
-            if ordered < cutoff or (until is not None and ordered > until):
-                continue
-            status = str(so.get("status") or "").lower()
-            # Drafts are not commitments. A draft order promises nobody
-            # anything, and counting one as demand would show a commitment that
-            # can be deleted without trace.
-            if status in _EXCLUDED_INVOICE_STATUS:
-                continue
+        # Drafts are not commitments. A draft order promises nobody anything, and
+        # counting one as demand would show a commitment that can be deleted
+        # without trace.
+        for so in self._window_rows("salesorders", "salesorders", "salesorder",
+                                    "salesorder_id", _EXCLUDED_INVOICE_STATUS):
             yield {
                 "salesorder_id": str(so.get("salesorder_id")),
                 # When the book itself recorded it. See "the source's own clock".
@@ -1974,6 +2004,8 @@ class ZohoApiSource(ZohoTransport):
                 # they are not the same fact.
                 "invoiced_status": so.get("invoiced_status"),
                 "shipped_status": so.get("shipped_status"),
+                "currency_code": so.get("currency_code"),
+                "exchange_rate": so.get("exchange_rate"),
                 "total": so.get("total"),
                 "salesperson_id": so.get("salesperson_id"),
                 "source_attributes": source_attributes(so),
@@ -2024,23 +2056,9 @@ class ZohoApiSource(ZohoTransport):
         Statuses are yielded verbatim. Nothing in this module decides what
         ``expired`` means.
         """
-        cutoff = self._cutoff()
-        until = self._until
-        # What this listing saw, for the deletion sweep. Recorded before the
-        # resume check below, exactly as ``_documents`` does it: a resumed pull
-        # *yields* almost nothing, so a caller reconciling against what it
-        # received would conclude the whole book had been deleted.
-        seen: set[str] = self.listed.setdefault("quote", set())
-        for est in self._paginate("estimates", "estimates",
-                                  sort_column="date", sort_order="D", **self._window()):
-            try:
-                quoted = date.fromisoformat(str(est.get("date") or ""))
-            except ValueError:
-                continue
-            if quoted < cutoff or (until is not None and quoted > until):
-                continue
+        for est in self._window_rows("estimates", "estimates", "quote",
+                                     "estimate_id"):
             estimate_id = str(est.get("estimate_id"))
-            seen.add(estimate_id)
             detail: dict[str, Any] = {}
             if skip is not None and skip(estimate_id,
                                          str(est.get("last_modified_time") or "")):
@@ -2105,16 +2123,6 @@ class ZohoApiSource(ZohoTransport):
                 # resumed quote whose detail call was skipped.
                 "source_attributes": source_attributes(est),
             }
-        # Reached only when the loop above ran to its end rather than being
-        # abandoned by an exception or by the consumer breaking out early —
-        # the guard ``_mirror`` needs before it may read absence as deletion.
-        # This listing is never incremental (it sorts on ``date`` and has no
-        # high-water short circuit), so reaching the end means the whole
-        # window was seen — unless the paginator hit ``ZOHO_MAX_PAGES``, which
-        # ends the loop the same way and is the one case this must not read
-        # as "seen everything".
-        if "estimates" not in self.truncated:
-            self.listing_complete.add("quote")
 
     def list_vendor_payments(
             self, skip: Optional[SkipPredicate] = None) -> Iterable[dict[str, Any]]:
@@ -2131,16 +2139,8 @@ class ZohoApiSource(ZohoTransport):
         not per transfer sent. ``skip`` makes a resumed pull cost one list call
         instead of hundreds of detail calls, exactly as for customer payments.
         """
-        cutoff = self._cutoff()
-        until = self._until
-        for p in self._paginate("vendorpayments", "vendorpayments",
-                                sort_column="date", sort_order="D", **self._window()):
-            try:
-                paid_on = date.fromisoformat(str(p.get("date") or ""))
-            except ValueError:
-                continue
-            if paid_on < cutoff or (until is not None and paid_on > until):
-                continue
+        for p in self._window_rows("vendorpayments", "vendorpayments",
+                                   "vendorpayment", "payment_id"):
             payment_id = str(p.get("payment_id"))
             if skip is not None and skip(payment_id,
                                          str(p.get("last_modified_time") or "")):
@@ -2162,8 +2162,10 @@ class ZohoApiSource(ZohoTransport):
                 "vendor_id": (str(source["vendor_id"]) if source.get("vendor_id")
                               else None),
                 "date": source.get("date"),
-                "last_modified_time": (source.get("last_modified_time")
-                                       or p.get("last_modified_time")),
+                "last_modified_time": (p.get("last_modified_time")
+                                       or source.get("last_modified_time")),
+                "currency_code": source.get("currency_code"),
+                "exchange_rate": source.get("exchange_rate"),
                 "amount": source.get("amount"),
                 "payment_mode": source.get("payment_mode"),
                 "reference_number": source.get("reference_number"),

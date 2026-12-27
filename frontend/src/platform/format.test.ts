@@ -23,7 +23,7 @@ import {
   stateFieldLabel,
   stateFieldValue,
 } from "./format";
-import { money, setMoneyCurrency } from "../money";
+import { exactMoney, money, setMoneyCurrency } from "../money";
 
 // `money()` reads the organization's currency from module scope, and these
 // assertions compare against it — so state the currency rather than inheriting
@@ -107,7 +107,9 @@ describe("factValue", () => {
 
   it("renders money as money", () => {
     expect(factValue("revenue_recent", 480000)).toBe(money(480000));
-    expect(factValue("unit_cost", 124)).toBe(money(124));
+    // The price of one keeps its paise: at 5,000 pieces, 12.49 and 12 differ
+    // by more than the decision is worth.
+    expect(factValue("unit_cost", 12.49)).toBe(exactMoney(12.49));
   });
 
   it("renders a count as a whole number", () => {

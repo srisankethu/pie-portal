@@ -34,7 +34,10 @@ was, so read §1's "cannot say which" as history.
 `quantity`, `quoted_unit_price`, and the `unit_cost` resolved on the day.
 
 The approval verdict turns out to be a pure function of exactly those three plus
-the floor. Only two exceptions set `requires_approval` — `NEGATIVE_MARGIN`
+the floor, for a line whose cost is on record. (One that has none, or only a
+figure the desk typed, needs a signature at any floor — `NO_COST_BASIS`, which
+the row's own `exceptions` record — so no floor change moves it.) Of the rest,
+only two exceptions set `requires_approval` — `NEGATIVE_MARGIN`
 (price ≤ cost) and `BELOW_MIN_MARGIN` (`margin < th.min_margin`), both in
 `commercial/quote_exceptions.py` — and `_rank` never suppresses a `policy=True`
 exception for being immaterial:
@@ -308,9 +311,10 @@ the granted credit period is recoverable per invoice.
    line, so "which lines change label" is replayable against real past
    resolutions.
 
-5. **`carrying_rate_is_published`.** One boolean that removes a column and two
-   KPI cards from the salesperson stock screen. Not a numeric backtest, but
-   replay is how you show what a salesperson stops seeing before flipping it.
+5. **`carrying_rate_is_published`.** One boolean that keeps a column and two
+   KPI cards off the salesperson stock screen — on by default since December
+   2026. Not a numeric backtest, but replay is how you show what a salesperson
+   starts seeing before turning it off.
 
 6. **The Outcome Tracker**, which `docs/architecture.md` calls "the most valuable
    next increment." Replay does not build it, but it de-risks the design: it says

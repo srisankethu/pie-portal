@@ -1,5 +1,4 @@
-# The FastAPI backend, plus the pie-parser engine it imports in-process and the
-# catalogue that engine searches.
+# The FastAPI backend, plus the pie-parser engine it imports in-process.
 #
 # No `# syntax=` directive on purpose. Nothing here needs a newer Dockerfile
 # frontend than the daemon's built-in one, and pinning one would make every
@@ -30,31 +29,28 @@ RUN python -m pip install --no-cache-dir -r backend/requirements.txt
 # /app/app would silently move both.
 COPY backend/ backend/
 COPY scripts/ scripts/
-COPY deploy/release.sh deploy/release.sh
+# Both halves of the release step: the script, and the role it creates after the
+# migration. Without the second it stops there and seeds no account.
+COPY deploy/release.sh deploy/provision_app_role.py deploy/
 
 # pie-parser is a private submodule. When it has been checked out in the build
-# context it is copied here and the catalogue below is decoded from its corpus;
-# when it has not, this copies an empty directory and the build still succeeds.
+# context it is copied here; when it has not, this copies an empty directory and
+# the build still succeeds. Without it the image runs the whole Commercial
+# Decision Platform and only Quote Builder resolution degrades: every line shows
+# PIE OFFLINE and the quote still works.
+#
+# No catalogue is decoded here. Each company's comes from its own price lists,
+# which are in the database, so the API decodes them as it starts
+# (AUTO_BUILD_CATALOG).
+#
 # The `.` on the destination is what makes the empty case work — COPY of an
 # empty directory has no files to specify, and Docker treats that as an error
 # unless the destination already exists.
 RUN mkdir -p /app/pie-parser /app/backend/data
 COPY pie-parser/ /app/pie-parser/
 
-# Decode the catalogue now rather than on the first request. AUTO_BUILD_CATALOG
-# is off in production (docs/operations.md: "Set 0 in constrained deploys and
-# build out of band") — this is the out-of-band build.
-#
-# Non-fatal on purpose. Without pie-parser the image still runs the whole
-# Commercial Decision Platform; only Quote Builder resolution degrades, and it
-# degrades the way it is designed to — every line shows PIE OFFLINE and the
-# quote still works. A deploy that cannot reach a private submodule should lose
-# one surface, not fail to start.
-RUN python scripts/build_catalog.py \
- || echo "pie-parser corpus unavailable — Quote Builder lines will show PIE OFFLINE"
-
-# Run unprivileged. Nothing here writes to the image at runtime: the database is
-# Postgres and the catalogue was built above.
+# Run unprivileged. The database is Postgres; what this user writes is the
+# decoded catalogues, under backend/data.
 RUN useradd --system --create-home --uid 10001 portal \
  && chmod +x deploy/release.sh \
  && chown -R portal:portal /app

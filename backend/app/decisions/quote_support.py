@@ -212,7 +212,10 @@ def quote_support(
     # move the reference date to whenever this one customer last bought.
     ref_date = as_of or snapshot.as_of() or date.today()
 
-    assembled = assemble(snapshot, customer.customer_id, product_ids, th, ref_date)
+    # The cost is today's, as it is in the assessment beside this one
+    # (``quote_service.assess_quote``).
+    assembled = assemble(snapshot, customer.customer_id, product_ids, th, ref_date,
+                         cost_on=as_of or date.today())
     assembled["customer_label"] = customer.name
     # keep product labels for the bundle
     label_by_id = {p.product_id: p.name for p in product_models}

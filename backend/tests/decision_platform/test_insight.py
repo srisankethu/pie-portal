@@ -44,7 +44,7 @@ def test_month_end_handles_leap_years():
 
 
 def test_the_comparison_windows_are_equal_length_and_adjacent():
-    c = periods.comparison(date(2026, 8, 4), months=3)
+    c = periods.comparison(date(2026, 8, 31), months=3)
     assert c.current.start == date(2026, 6, 1)
     assert c.current.end == date(2026, 8, 31)
     assert c.previous.start == date(2026, 3, 1)
@@ -52,6 +52,52 @@ def test_the_comparison_windows_are_equal_length_and_adjacent():
     # Adjacent with no gap and no overlap — otherwise a month is double-counted
     # or silently dropped from the comparison.
     assert (c.current.start.toordinal() - c.previous.end.toordinal()) == 1
+
+
+def test_a_month_still_running_is_held_against_the_same_days_of_the_one_before():
+    """Two days of December against all of November is a collapse that happens
+    at the start of every month."""
+    c = periods.comparison(date(2026, 12, 2), months=1)
+    assert (c.previous.start, c.previous.end) == (date(2026, 11, 1), date(2026, 11, 2))
+    assert (c.current.label, c.previous.label) == ("1–2 Dec 2026", "1–2 Nov 2026")
+
+    c = periods.comparison(date(2026, 12, 2), months=3)
+    assert (c.previous.start, c.previous.end) == (date(2026, 7, 1), date(2026, 9, 2))
+    assert (c.current.label, c.previous.label) == ("Oct–2 Dec 2026", "Jul–2 Sep 2026")
+
+    # A shorter month is taken whole rather than running into the next one.
+    assert periods.comparison(date(2026, 3, 30), months=1).previous.end == date(2026, 2, 28)
+
+
+def test_a_steady_book_has_not_lost_anybody_at_the_start_of_a_month():
+    """Twenty customers who order on the 10th of every month and one who orders
+    on the 1st, read on 1 December."""
+    today = date(2026, 12, 1)
+    sales = [_sale(f"c{i}", date(2026, m, 10), 1000)
+             for i in range(20) for m in range(3, 12)]
+    sales += [_sale("early", date(2026, m, 1), 500) for m in range(3, 13)]
+    c = periods.comparison(today, months=1)
+
+    result = flow.compute(sales, {}, c)
+    assert result.delta == 0
+    assert {m.kind for m in result.moves} == {flow.STABLE}
+    assert cohorts.lost_revenue(sales, {}, c, {})["total_lost"] == 0
+    assert cohorts.journey(sales, today, 6)[-1].counts == {flow.STABLE: 1}
+
+
+def test_an_order_between_the_two_periods_is_neither_an_arrival_nor_a_loss():
+    """The days a part-month comparison leaves out still happened. A customer who
+    bought in them is not new three weeks later, and is not lost."""
+    c = periods.comparison(date(2026, 12, 2), months=1)
+    sales = [
+        _sale("since", date(2026, 11, 20), 500), _sale("since", date(2026, 12, 1), 500),
+        _sale("later", date(2026, 11, 1), 500), _sale("later", date(2026, 11, 20), 500),
+        _sale("gone", date(2026, 11, 1), 500),
+        _sale("fresh", date(2026, 12, 1), 500),
+    ]
+    kinds = {m.customer_id: m.kind for m in flow.compute(sales, {}, c).moves}
+    assert kinds == {"since": flow.GROWN, "later": flow.SHRUNK,
+                     "gone": flow.LOST, "fresh": flow.NEW}
 
 
 def test_the_current_month_is_included():
@@ -818,11 +864,40 @@ def test_the_eligibility_bar_is_a_parameter_not_a_constant():
 
 
 # ── the customer health timeline ────────────────────────────────────────────
+def _cost_history(*points: tuple[date, float], product: str = "p1") -> dict:
+    from app.signals.base import CostRow
+
+    return {product: [CostRow(product_id=product, date=d, qty=Decimal("1"),
+                              unit_cost=Decimal(str(c)), source_ref={},
+                              external_ref=f"B{d}:1") for d, c in points]}
+
+
+def test_each_month_is_costed_at_what_the_item_cost_that_month():
+    """The cost rose in June. Costed at today's figure every month reads 10%,
+    and the fall the screen exists to show is not on it."""
+    sales = [_sale("c1", date(2026, m, 10), 1000, ref=f"m{m}") for m in (4, 5, 6)]
+    costs = _cost_history((date(2026, 1, 1), 600), (date(2026, 6, 1), 900))
+    result = cohorts.health_timeline(sales, costs, date(2026, 6, 30), months=3)
+    assert [p["margin"] for p in result["series"]] == [0.4, 0.4, 0.1]
+
+
+def test_a_month_s_margin_is_over_its_costed_revenue_only():
+    """An uncosted 3,000 beside a costed 1,000 at 10% is 10%, half covered. Over
+    all the revenue it read 77.5%, which is the missing cost shown as profit."""
+    sales = [_sale("c1", date(2026, 6, 5), 1000, product="p1", ref="a"),
+             _sale("c1", date(2026, 6, 6), 3000, product="p2", ref="b")]
+    result = cohorts.health_timeline(
+        sales, _cost_history((date(2026, 1, 1), 900)), date(2026, 6, 30), months=1)
+    [june] = result["series"]
+    assert (june["margin"], june["cost_coverage"]) == (0.1, 0.5)
+
+
 def test_a_quiet_month_has_no_margin_rather_than_a_margin_of_zero():
     """The screen leaves the slot empty for a None. A zero would be drawn, and
     a month with no trade would read as a catastrophic month."""
     sales = [_sale("c1", date(2026, 6, 10), 1000, ref="a")]
-    result = cohorts.health_timeline(sales, {"p1": 700.0}, date(2026, 6, 30), months=3)
+    result = cohorts.health_timeline(
+        sales, _cost_history((date(2026, 1, 1), 700)), date(2026, 6, 30), months=3)
     by_label = {p["label"]: p for p in result["series"]}
     june = by_label["Jun 2026"]
     quiet = [p for p in result["series"] if p["revenue"] == 0]
@@ -847,7 +922,8 @@ def test_cost_coverage_travels_with_the_margin():
     if the coverage arrives beside the number it qualifies."""
     sales = [_sale("c1", date(2026, 6, 5), 1000, product="p1", ref="a"),
              _sale("c1", date(2026, 6, 6), 1000, product="p2", ref="b")]
-    result = cohorts.health_timeline(sales, {"p1": 600.0}, date(2026, 6, 30), months=2)
+    result = cohorts.health_timeline(
+        sales, _cost_history((date(2026, 1, 1), 600)), date(2026, 6, 30), months=2)
     june = next(p for p in result["series"] if p["label"] == "Jun 2026")
     assert june["cost_coverage"] == 0.5
     assert june["margin"] is not None
@@ -960,6 +1036,15 @@ def test_committed_beyond_stock_is_zohos_arithmetic_not_ours():
     # paper, already promised in reality.
     assert oversold["items"][0]["available"] == 40.0
     assert oversold["items"][0]["actual_available"] == -5.0
+
+
+def test_a_negative_count_is_not_stock_committed_to_somebody():
+    """The same rule the oversold card reads, so the two cannot disagree."""
+    from app.commercial.insight import stock
+
+    line = stock.StockLine("p1", "CNMG", -5.0, -5.0, -5.0, None,
+                           date(2026, 7, 20), 12.0)
+    assert line.oversold is False
 
 
 def test_weeks_of_cover_is_refused_rather_than_forecast():
@@ -1888,14 +1973,18 @@ def test_priority_is_the_drain_itself_not_an_invented_score():
     assert line.priority(date(2026, 8, 5), CARRYING) == line.monthly_holding_cost(CARRYING)
 
 
-def test_a_salesperson_gets_the_drain_and_not_the_value_behind_it():
-    """The uncomfortable line on this screen, pinned. The drain is what makes
-    dead stock actionable, so it stays; everything it is computed *from* goes."""
-    row = _shelf().to_dict(date(2026, 8, 5), CARRYING, with_cost=False)
+def test_a_salesperson_gets_the_drain_only_where_an_owner_shows_it():
+    """Withheld unless the owner turns that off, and everything it is computed
+    *from* goes either way."""
+    shown = _stock.Carrying(annual_pct=0.18, dead_days=365, slow_days=180,
+                            drain_withheld=False)
+    for carrying, there in ((CARRYING, False), (shown, True)):
+        row = _shelf().to_dict(date(2026, 8, 5), carrying, with_cost=False)
+        assert ("monthly_holding_cost" in row, "priority" in row) == (there, there)
+        for banned in ("purchase_rate", "inventory_value", "stock_value",
+                       "annual_holding_cost", "last_purchased"):
+            assert banned not in row, banned
     assert row["monthly_holding_cost"] == 600.0
-    for banned in ("purchase_rate", "inventory_value", "stock_value",
-                   "annual_holding_cost", "last_purchased"):
-        assert banned not in row, banned
 
     owner = _shelf().to_dict(date(2026, 8, 5), CARRYING, with_cost=True)
     assert owner["inventory_value"] == 40_000.0

@@ -2,9 +2,9 @@
 
 ``POST /quote-intelligence/assess`` accepts a ``quote_id`` and reads the
 server-held landed cost off that quote's lines, so the gate judges the same cost
-the grid shows. ``store.line_cost`` is scoped to the *organization* and says so —
-it refuses another tenant's quote. Inside one book it refused nothing, and the
-store is one process-wide dict whose ids are enumerable (``q{run}-{counter}``),
+the grid shows. ``store.line_cost``, which read it then, was scoped to the
+*organization* and said so — it refused another tenant's quote. Inside one book it
+refused nothing, and the store was one process-wide dict whose ids are enumerable (``q{run}-{counter}``),
 so a salesperson could name any desk's quote and borrow the cost on its line.
 
 **Why that is a leak rather than the residual §1 already accepts.**

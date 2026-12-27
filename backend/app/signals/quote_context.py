@@ -34,7 +34,14 @@ def _direction(delta: float, tol: float = 0.01) -> str:
 
 
 def assemble(snapshot: Snapshot, customer_id: str, product_ids: list[str],
-             th: SignalThresholds, as_of: date) -> dict[str, Any]:
+             th: SignalThresholds, as_of: date, *,
+             cost_on: Optional[date] = None) -> dict[str, Any]:
+    """``as_of`` is the day the buying history is measured to; ``cost_on`` the
+    day the cost is read for. They differ whenever a bill has come in since the
+    last sale, and a price is being decided now: read at the last sale, this said
+    the cost was unchanged beside a panel showing the new one.
+    """
+    cost_on = cost_on or as_of
     recent_w = agg.recent_window(as_of, th)
     prior_w = agg.prior_window(as_of, th)
     cust_sales = snapshot.sales_for_customer(customer_id)
@@ -97,12 +104,13 @@ def assemble(snapshot: Snapshot, customer_id: str, product_ids: list[str],
                              "reason": "this customer has not purchased this item"})
 
         # RESTRICTED cost/margin + direction-only flag (OPERATIONAL)
-        costs = snapshot.costs_for_product(pid)
-        cost_row = agg.cost_basis_asof(costs, as_of)
-        if cost_row is not None and cost_row.unit_cost > 0:
+        costs = [c for c in snapshot.costs_for_product(pid)
+                 if c.date <= cost_on and c.unit_cost > 0]
+        cost_row = agg.cost_basis_asof(costs, cost_on)
+        if cost_row is not None:
             item_facts.append(_fact("current_unit_cost", float(round(cost_row.unit_cost, 2)),
                                     "currency", RESTRICTED, [evidence_ref(cost_row.source_ref)],
-                                    as_of))
+                                    cost_on))
             if cp_sales:
                 last_price = cp_sales[-1].unit_price
                 margin = float((last_price - cost_row.unit_cost) / last_price) if last_price > 0 else None
@@ -110,13 +118,13 @@ def assemble(snapshot: Snapshot, customer_id: str, product_ids: list[str],
                     item_facts.append(_fact("standard_margin_pct", round(margin, 4), "ratio",
                                             RESTRICTED, [], as_of))
             prior_cost = agg.prior_cost_basis(costs)
-            if prior_cost is not None and prior_cost.unit_cost > 0:
+            if prior_cost is not None:
                 cdelta = float((cost_row.unit_cost - prior_cost.unit_cost) / prior_cost.unit_cost)
                 # RESTRICTED value + OPERATIONAL direction-only flag for salespeople
                 item_facts.append(_fact("cost_delta_pct", round(cdelta, 4), "ratio", RESTRICTED,
-                                        [], as_of))
+                                        [], cost_on))
                 item_facts.append(_fact("cost_movement_direction", _direction(cdelta), None,
-                                        OPERATIONAL, [], as_of))
+                                        OPERATIONAL, [], cost_on))
         else:
             unknowns.append({"field": f"cost_basis:{pid}",
                              "reason": "no reliable cost on record for this item"})

@@ -52,6 +52,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from . import memberships, tenancy
+from .company import CompanyError, clean_timezone
 from .config import settings
 from .domain import models
 from .domain.enums import PlanTier
@@ -122,6 +123,7 @@ def parse_requested_plan(raw: Optional[str]) -> Optional[PlanTier]:
 def sign_up(session: Session, *, company: str, owner_name: str,
             owner_email: str, password: str,
             currency: str = "INR",
+            timezone: Optional[str] = None,
             wants_plan: Optional[str] = None) -> tuple[str, models.User]:
     """Create a tenant for somebody who is signing themselves up.
 
@@ -159,6 +161,13 @@ def sign_up(session: Session, *, company: str, owner_name: str,
     # not recognise must not cost a tenant that then has to be deleted.
     wanted = parse_requested_plan(wants_plan)
 
+    # Refused and not dropped, for the reason `company.clean_timezone` gives:
+    # without it the account opens on the deployment's clock.
+    try:
+        zone = clean_timezone(timezone)
+    except CompanyError as e:
+        raise SignupRefused(str(e)) from e
+
     # Checked here as well as inside `provision_organization`, because the
     # password is the one field whose refusal has to arrive before anything is
     # written — and because the message is the only guidance the form gives.
@@ -193,7 +202,7 @@ def sign_up(session: Session, *, company: str, owner_name: str,
     try:
         org_id, _ = provision_organization(
             session, name=company, owner_email=email, owner_name=owner_name,
-            currency=currency, password=password,
+            currency=currency, timezone=zone, password=password,
             # Chosen, not issued — so no forced change on the way in. See the
             # parameter's docstring in `seed.py`.
             must_change_password=False,

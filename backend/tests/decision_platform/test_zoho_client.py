@@ -646,6 +646,34 @@ def test_pagination_is_bounded(monkeypatch):
     assert len(list(_src(http=http).list_items())) == 3
 
 
+@pytest.mark.parametrize("path, key, listing, kind", [
+    ("/salesorders", "salesorders", "list_sales_orders", "salesorder"),
+    ("/purchaseorders", "purchaseorders", "list_purchase_orders", "purchaseorder"),
+    ("/customerpayments", "customerpayments", "list_customer_payments",
+     "customerpayment"),
+    ("/vendorpayments", "vendorpayments", "list_vendor_payments", "vendorpayment"),
+])
+def test_only_a_reply_that_is_a_list_says_what_is_absent(path, key, listing, kind):
+    """The deletion sweep removes what a finished listing did not mention, so
+    a reply with no list in it must never count as a finished empty one."""
+    src = _src(http=FakeHttp({path: {"code": 0, key: []}}))
+    assert list(getattr(src, listing)()) == []
+    assert src.listed[kind] == set() and kind in src.listing_complete
+
+    src = _src(http=FakeHttp({path: {"code": 0, "message": "success"}}))
+    assert list(getattr(src, listing)()) == []
+    assert kind not in src.listing_complete
+
+
+def test_a_void_order_reads_as_absent_and_an_unreadable_date_does_not():
+    src = _src(http=FakeHttp({"/salesorders": {"code": 0, "salesorders": [
+        {"salesorder_id": "OPEN", "date": _today(1), "status": "open"},
+        {"salesorder_id": "VOID", "date": _today(1), "status": "void"},
+        {"salesorder_id": "ODD", "date": "31/13/2026", "status": "open"}]}}))
+    assert [so["salesorder_id"] for so in src.list_sales_orders()] == ["OPEN"]
+    assert src.listed["salesorder"] == {"OPEN", "ODD"}
+
+
 def test_api_error_body_is_surfaced():
     http = FakeHttp({"/items": {"code": 1005, "message": "scope is not permitted"}})
     with pytest.raises(ZohoError) as e:
@@ -1457,6 +1485,31 @@ def test_an_order_is_read_from_the_list_row_alone():
     row = list(_src(http=http).list_sales_orders())[0]
     assert not any("/salesorders/" in u for u, _ in http.gets)
     assert row["salesorder_number"] == "SO-1" and row["shipped_status"] == "pending"
+
+
+@pytest.mark.parametrize("read, path, key, id_key, detail_key", [
+    ("list_sales_orders", "/salesorders", "salesorders", "salesorder_id", None),
+    ("list_purchase_orders", "/purchaseorders", "purchaseorders",
+     "purchaseorder_id", None),
+    ("list_customer_payments", "/customerpayments", "customerpayments",
+     "payment_id", "payment"),
+    ("list_vendor_payments", "/vendorpayments", "vendorpayments", "payment_id",
+     "vendorpayment"),
+    ("list_credit_notes", "/creditnotes", "creditnotes", "creditnote_id",
+     "creditnote"),
+    ("list_vendor_credits", "/vendorcredits", "vendor_credits",
+     "vendor_credit_id", "vendor_credit"),
+])
+def test_every_amount_zoho_states_arrives_with_its_currency(
+        read, path, key, id_key, detail_key):
+    """The sync refuses a foreign one, and can only refuse what it is told."""
+    row = {id_key: "D1", "date": _today(1), "status": "open", "total": 100,
+           "amount": 100, "currency_code": "EUR", "exchange_rate": 90}
+    http = FakeHttp({
+        f"{path}/D1": {"code": 0, detail_key or "x": row},
+        path: {"code": 0, key: [row], "page_context": {"has_more_page": False}}})
+    rows = list(getattr(_src(http=http), read)())
+    assert [(r["currency_code"], r["exchange_rate"]) for r in rows] == [("EUR", 90)]
 
 
 def test_orders_and_payments_older_than_the_window_are_not_pulled(monkeypatch):

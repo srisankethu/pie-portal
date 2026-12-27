@@ -87,6 +87,7 @@ from ..clock import aware as _aware, now as _now, today as _clock_today
 from ..config import settings
 from ..domain import models, spec
 from ..observability import logs
+from ..repositories import LISTED_NOTE, LISTED_UNTIL_NOTE
 
 log = logging.getLogger("pie_portal.sync_jobs")
 
@@ -335,7 +336,7 @@ def resolve_since(value: Optional[date]) -> date:
     the first call — and a run row that records "rolling window" cannot later
     say which months it actually read.
     """
-    return value or (date.today() - timedelta(days=settings.ZOHO_HISTORY_DAYS))
+    return value or (_clock_today() - timedelta(days=settings.ZOHO_HISTORY_DAYS))
 
 
 def _add_months(d: date, n: int) -> date:
@@ -354,7 +355,7 @@ def plan_windows(since: date, until: Optional[date] = None,
     Returns a single window when the range is short enough that slicing would
     cost more round trips than it saves.
     """
-    until = until or date.today()
+    until = until or _clock_today()
     if until < since:
         return [(since, since)]
 
@@ -607,6 +608,12 @@ def catalogue_due(session: Session, organization_id: str,
     return True
 
 
+#: Where a run records how each connected company's own pull ended, keyed by the
+#: connection: ``{"status": OK | PARTIAL | FAILED, "error": str | None}``. A
+#: company missing from it was not attempted. The newest run naming a connection
+#: here is the last look at that company, whichever kind of run it was.
+COMPANIES_NOTE = "companies"
+
 #: How many recent runs to look back through for today's reading. A handful:
 #: the question is "did *a* run do this today", and today's runs are the newest
 #: rows there are. Deliberately not "every run today" — an organization pulling
@@ -670,6 +677,7 @@ def execute_sync(session: Session, run: models.SyncRun, *,
 
     def phase(name: str) -> None:
         """Record what is happening, prove the job is alive, and end the write.
+        A company erased while its pull was running stops here.
 
         ``commit``, not ``flush``, and the difference is the whole point twice
         over.
@@ -701,9 +709,9 @@ def execute_sync(session: Session, run: models.SyncRun, *,
         # rather than waiting for it to be over to find out.
         persist_log(session, run)
         session.commit()
+        refuse_if_erased(session, org)
 
     run.status = "RUNNING"
-    phase("Starting")
 
     demo_removed: dict[str, int] = {}
     analysis_notes: dict = {}
@@ -712,11 +720,21 @@ def execute_sync(session: Session, run: models.SyncRun, *,
     failure: Optional[BaseException] = None
     svc: Optional[SyncService] = None
     report = SyncReport(organization_id=org)   # placeholder until a source resolves
-    # Declared out here so the `finally` can persist the skips of a run that
-    # died before the loop ever built this list.
+    # Every company's service, from the moment it exists, so the `finally` can
+    # report what one had read when it was stopped. `finished` is the ones that
+    # reached the end, and `failed` the ones that did not, with why.
     services: list[SyncService] = []
+    finished: list[SyncService] = []
+    failed: list[tuple[_Target, Exception]] = []
+
+    def merged() -> SyncReport:
+        total = SyncReport(organization_id=org)
+        for s_ in services:
+            total.merge(s_.report)
+        return total
 
     try:
+        phase("Starting")
         ensure_org_and_users(session)
 
         if settings.ZOHO_SOURCE == "api":
@@ -760,12 +778,19 @@ def execute_sync(session: Session, run: models.SyncRun, *,
         targets = _sync_targets(session, org, connection_id)
         several = len(targets) > 1
 
-        windows = plan_windows(since)
+        # To the end of the business's own day. The server's is UTC, and until
+        # 05:30 in India that is yesterday: an invoice raised this morning is
+        # dated after the last window and is not listed.
+        org_row = session.get(models.Organization, org)
+        today = _clock_today(getattr(org_row, "timezone", None) or None)
+        windows = plan_windows(since, today)
         # Per company, because that is what the progress counter is counting.
         run.windows_total = len(windows) * len(targets)
         run.windows_done = 0
 
-        for index, target in enumerate(targets):
+        def pull(target: _Target) -> None:
+            """One company's whole pull, start to finish."""
+            nonlocal svc
             # Named in every phase line, so a pull that takes minutes says which
             # company it is on rather than reading the same six phases three
             # times over.
@@ -777,7 +802,7 @@ def execute_sync(session: Session, run: models.SyncRun, *,
             # Stock and Customers screens able to name the connector ("Zoho")
             # and never the book.
             due = catalogue_due(session, org, target.connection_id,
-                                today=_clock_today(None), full=full,
+                                today=today, full=full,
                                 incremental=incremental)
             svc = SyncService(session, source_for(since, None, target.connection_id), org,
                               resume=not full, on_phase=phase,
@@ -785,12 +810,11 @@ def execute_sync(session: Session, run: models.SyncRun, *,
                               connection_id=target.connection_id,
                               incremental=incremental,
                               catalogue_due=due)
-            # Once per run, not once per company: it clears the document cursor
-            # for the whole organization, and clearing it again after the first
-            # company had already recorded its documents would make the next
-            # resume re-read them.
-            if index == 0:
-                svc.begin()
+            services.append(svc)
+            # Every company: the cursor a full re-read clears is this
+            # connection's own, and one left standing would have its documents
+            # skipped as already held.
+            svc.begin()
             # Customers and items are the whole master list whatever the window,
             # so they are read once per company rather than once per slice.
             svc.run_reference()
@@ -807,7 +831,25 @@ def execute_sync(session: Session, run: models.SyncRun, *,
             # After the documents, because payments resolve to customers the
             # document pass may have created, and stock resolves to products.
             svc.run_supply()
-            services.append(svc)
+            finished.append(svc)
+
+        for target in targets:
+            try:
+                pull(target)
+            except OrganizationErased:
+                raise          # of the whole organization, not of one company
+            except Exception as e:  # noqa: BLE001 — one company, not the run
+                # The companies are separate books behind separate sign-ins, so
+                # one that refuses says nothing about the next. A run aimed at
+                # one company has no next, and fails the way it always has.
+                failed.append((target, e))
+                if not several:
+                    raise
+                log.exception("the pull of %s failed; carrying on with the "
+                              "other companies", target.label or target.connection_id)
+                run = _revive(session, run)
+        if not finished:
+            raise failed[0][1]
 
         # Assignments run per company, each against its own book. They used to
         # run once, on the last service, because customers were pooled across
@@ -816,12 +858,10 @@ def execute_sync(session: Session, run: models.SyncRun, *,
         # list, and every miss was reported as that company's problem. Now that
         # a service's customers are its own, the last service's pass would
         # cover only the last book; every service closes out its own.
-        for svc_done in services:
+        for svc_done in finished:
             svc_done.finish()
 
-        report = SyncReport(organization_id=org)
-        for svc in services:
-            report.merge(svc.report)
+        report = merged()
         session.flush()
 
         if analysis:
@@ -838,11 +878,10 @@ def execute_sync(session: Session, run: models.SyncRun, *,
                 "touched_customer_ids": sorted(report.touched_customer_ids or []),
                 "touched_product_ids": sorted(report.touched_product_ids or []),
             }
-        run.status = "OK"
+        run.status = "PARTIAL" if failed else "OK"
     except Exception as e:  # noqa: BLE001 — a failed sync must be visible, not silent
         log.exception("sync failed")
-        if svc is not None:
-            report = svc.report
+        report = merged()
         failure = e
         # Before writing anything onto the row: a rejected flush leaves the
         # transaction unusable, and assignments made on it are discarded.
@@ -858,6 +897,13 @@ def execute_sync(session: Session, run: models.SyncRun, *,
         if failure is not None and not run.error:
             run.status = "PARTIAL" if report.wrote_anything else "FAILED"
             run.error = f"{type(failure).__name__}: {failure}"[:1000]
+        if finished and failed:
+            # Which company, because the remedy is that company's: the run's
+            # own status says only that something was left unread.
+            named = [f"{t.label or t.connection_id}: {type(e).__name__}: {e}"
+                     for t, e in failed]
+            run.error = "; ".join(
+                named + ([run.error] if failure is not None else []))[:1000]
         # Counters come from the report either way: a run that wrote 336 sales
         # lines and then died wrote 336 sales lines, and saying zero would make
         # the database unreadable from its own audit trail.
@@ -881,22 +927,25 @@ def execute_sync(session: Session, run: models.SyncRun, *,
         # that reports zero here read nothing it had not already read, which is
         # the difference between "the backfill worked" and "the backfill was a
         # no-op" — indistinguishable from the outside until now.
+        #
+        # Collected here and assigned once, at the end: written onto the row as
+        # they are met, these were replaced by that last assignment, and the
+        # daily reading below was taken on every sync for want of its own mark.
+        notes: dict = {}
         if report.windows_listed_in_full:
-            run.notes = {**(run.notes or {}),
-                         "windows_listed_in_full": report.windows_listed_in_full}
+            notes["windows_listed_in_full"] = report.windows_listed_in_full
         # Which companies' masters and shelf this run actually read, and on what
         # day — the fact the next sync reads to decide whether today's reading
         # has been taken. Per connection, because three connected companies are
         # three books and one of them being read says nothing about the others.
+        # Only the pulls that ended: one cut short may have stopped inside the
+        # item list. The business's day, which is what the shelf is dated by.
         read_today = {
-            (s_done.connection_id or ""): _clock_today(None).isoformat()
-            for s_done in services if s_done.report.catalogue_read
+            (s_done.connection_id or ""): today.isoformat()
+            for s_done in finished if s_done.report.catalogue_read
         }
         if read_today:
-            run.notes = {**(run.notes or {}),
-                         CATALOGUE_READ_NOTE: {
-                             **((run.notes or {}).get(CATALOGUE_READ_NOTE) or {}),
-                             **read_today}}
+            notes[CATALOGUE_READ_NOTE] = read_today
         run.skipped_count = len(report.skipped)
         run.skipped_sample = report.skipped[:20]
         # And the whole list, per company, in its own table — the sample above
@@ -906,8 +955,6 @@ def execute_sync(session: Session, run: models.SyncRun, *,
         # failed skipped 300 rows.
         pulls: list[tuple[Optional[str], list[dict]]] = [
             (s.connection_id, s.report.skipped) for s in services]
-        if svc is not None and svc not in services:
-            pulls.append((svc.connection_id, svc.report.skipped))
         _persist_skips(session, run, pulls)
         # Capped, but on *distinct problems* rather than on rows: forty things
         # to fix is a long afternoon, four hundred identical lines is one.
@@ -922,7 +969,6 @@ def execute_sync(session: Session, run: models.SyncRun, *,
         run.heartbeat_at = _now()
         # Persisted rather than returned: the caller that asked for this sync
         # got its response minutes ago, so the row is what the screen reads.
-        notes: dict = {}
         if any(demo_removed.values()):
             notes["demo_data_removed"] = demo_removed
         # Merged, not assigned over. The analysis phases used to write their own
@@ -969,6 +1015,29 @@ def execute_sync(session: Session, run: models.SyncRun, *,
             for row in report.retired:
                 by_kind[row["kind"]] = by_kind.get(row["kind"], 0) + 1
             notes["retired"] = by_kind
+        # What this run read to the end, per connected company: the evidence the
+        # next incremental listing needs before it may stop early. Only on a run
+        # that finished. One cut short has committed its newest documents and
+        # not the ones beneath them, and vouching for it is how a retry came to
+        # report success having skipped everything the first attempt missed.
+        if run.status == "OK":
+            notes[LISTED_NOTE] = {
+                (done.connection_id or ""): sorted(
+                    kind for kind, whole in done.report.listings_finished.items()
+                    if whole)
+                for done in services}
+            notes[LISTED_UNTIL_NOTE] = windows[-1][1].isoformat()
+        # How each company's own pull ended. The run carries one status for all
+        # of them, and that cannot say whose figures are the old ones.
+        notes[COMPANIES_NOTE] = {
+            **{(done.connection_id or ""): {"status": "OK", "error": None}
+               for done in finished},
+            **{(t.connection_id or ""): {
+                "status": ("PARTIAL" if any(
+                    s_.report.wrote_anything for s_ in services
+                    if s_.connection_id == t.connection_id) else "FAILED"),
+                "error": f"{type(e).__name__}: {e}"[:300]}
+               for t, e in failed}}
         run.notes = notes
         # Everything logged since the last phase boundary, the traceback of a
         # failed run included. The caller commits; `run_job` writes anything
@@ -1116,19 +1185,31 @@ def execute_analysis(session: Session, run: models.SyncRun, organization_id: str
         session, org, notes, product_ids=product_ids, phase=phase)
 
     phase("Detecting signals")
+    detected: Optional[dict] = None
     with _isolated(session, "Detecting signals", notes):
         detected = run_detectors(session, org)
         run.signals_emitted = detected.get("signals_emitted", 0)
 
     # Customer × Item metrics are derived from what just landed, so they are
-    # rebuilt here rather than on the next page load. Targeted at the
-    # relationships the pull actually moved — a full rebuild would scan the
-    # organization's entire history to re-derive rows nothing changed.
+    # rebuilt here rather than on the next page load. The whole book, not the
+    # customers the pull touched: every row is a trailing window ending on the
+    # book's last sale, so one new sale moves all of them, and a customer who
+    # stopped buying is by definition never touched. Only the findings about
+    # customers whose figures the pull moved go to the decision queue.
     phase("Recomputing customer × item metrics")
     with _isolated(session, "Recomputing customer × item metrics", notes):
         from ..commercial.compute import recompute as recompute_commercial
 
-        ci = recompute_commercial(session, org, customer_ids=customer_ids)
+        # And the other customers of the items it moved: a corrected bill
+        # changes the margin of everybody who buys that item, and the bill
+        # names none of them.
+        moved = set(customer_ids or ())
+        if moved and product_ids:
+            moved.update(session.scalars(
+                select(models.SalesTxn.customer_id).distinct().where(
+                    models.SalesTxn.organization_id == org,
+                    models.SalesTxn.product_id.in_(product_ids))))
+        ci = recompute_commercial(session, org, signals_for=moved or None)
         run.signals_emitted += sum(ci.signals_by_type.values())
         notes["commercial"] = ci.to_dict()
 
@@ -1155,7 +1236,7 @@ def execute_analysis(session: Session, run: models.SyncRun, organization_id: str
 
     phase("Generating decisions")
     with _isolated(session, "Generating decisions", notes):
-        generated = DecisionService(session, org).generate()
+        generated = DecisionService(session, org).generate(detected)
         # Added to, not assigned: both producers write the `decisions` table and
         # the run row reports the cycle, not the phase. Assigning here discarded
         # every state decision the phase above had just counted, so a sync that
@@ -1286,7 +1367,6 @@ def _run_attribution(session: Session, org: str) -> dict:
     """
     from ..attribution import detectors, ledger
     from ..attribution import evaluator as attribution_evaluator
-    from ..domain.enums import ValueClass
 
     out: dict = {}
     try:
@@ -1298,9 +1378,8 @@ def _run_attribution(session: Session, org: str) -> dict:
         # the customer declined. Only correct because the run above is unscoped;
         # doing this after a windowed run would retire live rows outside it.
         retired = ledger.supersede_closed_opportunities(
-            session, org,
-            [d.event_key for d in drafts
-             if d.value_class is ValueClass.POTENTIAL])
+            session, org, [d.event_key for d in drafts],
+            detectors.facts_read(results))
         out = {"events_recorded": created,
                "opportunities_closed": retired,
                "gaps": detectors.skip_summary(results)}
@@ -1565,6 +1644,20 @@ def _active_for_start(session: Session, organization_id: str,
                       connection_id=None, any_connection=False)
 
 
+class OrganizationErased(RuntimeError):
+    """This company was erased. Its books are not read again."""
+
+
+def refuse_if_erased(session: Session, organization_id: str) -> None:
+    from ..trust import keys
+
+    if keys.is_destroyed(session, organization_id):
+        raise OrganizationErased(
+            "This company's data was erased, so its books are not synced any "
+            "more. Reading them again would bring back the names the erasure "
+            "removed.")
+
+
 def start_sync(session: Session, organization_id: str, *,
                since: Optional[date] = None,
                full: bool = False, connection_id: Optional[str] = None,
@@ -1581,6 +1674,7 @@ def start_sync(session: Session, organization_id: str, *,
     asynchronous path testable without a sleep-and-hope loop, and lets a
     scripted caller (a cron, a CLI) block on the work it just asked for.
     """
+    refuse_if_erased(session, organization_id)
     with _start_lock:
         existing = _active_for_start(session, organization_id, connection_id)
         if existing is not None:
@@ -1732,9 +1826,9 @@ def start_all(session: Session, organization_id: str, *,
     rows = list(session.scalars(
         select(models.SyncRun).where(models.SyncRun.sync_run_id.in_(run_ids))))
 
-    # The union of what the pulls moved, so the metric recompute stays targeted.
-    # An empty union would mean a full rebuild of the organization's history, so
-    # it is passed as None only when genuinely nothing was touched.
+    # The union of what the pulls moved, so the analysis raises findings about
+    # those customers. An empty union would mean everybody, so it is passed as
+    # None only when genuinely nothing was touched.
     touched: set[str] = set()
     touched_products: set[str] = set()
     for row in rows:

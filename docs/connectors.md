@@ -63,8 +63,11 @@ asks for is exactly what that system needs:
   fills the company GUID by name.
 - **Acumatica** — a dedicated integration user's name and password, the site
   URL, the tenant's login name, optionally a branch and the endpoint version.
-- **Prophet 21** — the middleware URL and an API-enabled user. Sites whose
-  OData views live under a non-default path or prefix enter theirs.
+- **Prophet 21** — the middleware URL, an API-enabled user and the company code
+  as P21 writes it. One database can hold several companies; a connection reads
+  the customers and documents of the one it names, and the items and suppliers
+  they share. Sites whose OData views live under a non-default path or prefix
+  enter theirs.
 - **Sage X3** — the Syracuse URL, an integration user, and the folder
   (endpoint) the company's books live in.
 - **Sage 100** — the SData provider URL, a user with SData access, and the
@@ -302,6 +305,11 @@ names each skipped row. Nothing estimates around a gap.
 - **Sage 100**: purchase costs — its AP history carries GL distributions, not
   item lines, so margin stays UNKNOWN for a Sage 100 book. It is also the one
   connector with no bills stage at all; the two facts are the same fact.
+- **Which orders are finished — both Sage connectors.** NetSuite, Acumatica and
+  Prophet 21 say so in words this platform reads, and Business Central removes
+  an order once it is fully invoiced. Sage states a code nobody has checked
+  against its documentation, so a finished Sage order counts as open until it
+  leaves the ERP's own list.
 - **Customer payments — four of the six**: Business Central, Prophet 21,
   Sage X3 and Sage 100. Only NetSuite and Acumatica read them. Business
   Central's receivables still age correctly from invoice `remainingAmount`, but
@@ -379,9 +387,15 @@ satisfies it on both sides. That pin is what stops the two answers drifting
 apart; it has nothing to say about a stage that went missing from both, which
 is why the only thing keeping this list honest is somebody writing it down.
 
-A US client organization sets its own `currency` (e.g. USD) and timezone; a
+A US client organization chooses its own `currency` (e.g. USD) and time zone at
+sign-up, and its owner sets the zone, the country and the sales tax in Settings.
+A check fills in a zone or country the ERP reports where nobody has set one, but
+do not count on it: the NetSuite, Acumatica and Prophet 21 checks report none. A
 document denominated in anything else is refused at the seam and named on the
-sync report, exactly as the Zoho pull refuses them.
+sync report, exactly as the Zoho pull refuses them. Every document that carries
+an amount is held to that: invoices, bills, quotes, orders both ways, payments
+both ways and credits. Prophet 21 and Sage 100 state no currency on what is read
+from them, and a document that states none is read and counted.
 
 ## What the read-only three cannot be written to, and why
 

@@ -85,7 +85,7 @@ function payload() {
     sources_differ: false, reasons: [], owners: {}, reason_catalogue: CATALOGUE,
     customers: [], principals: [], product_lines: [], months: [], quotes: [],
     awaiting: [{
-      quote_id: "Q-1", customer_id: "cst_1", customer_label: "Pitti Engineering",
+      quote_id: "Q-1", reference: "QB-0001", customer_id: "cst_1", customer_label: "Pitti Engineering",
       status: "SENT", sent_at: "2026-09-10T08:00:00Z", lines: 2, value: 120000,
       allowed_next: ["WON", "LOST"],
     }],
@@ -97,8 +97,8 @@ async function choose(field: string, option: string) {
   fireEvent.click(await screen.findByRole("option", { name: option }));
 }
 
-function mount() {
-  vi.spyOn(papi, "quoteOutcomes").mockResolvedValue(payload());
+function mount(over: Record<string, unknown> = {}) {
+  vi.spyOn(papi, "quoteOutcomes").mockResolvedValue({ ...payload(), ...over });
   vi.spyOn(papi, "listGroups").mockResolvedValue(
     { groups: [], kinds: [], may_edit: false, empty_reason: null } as never);
   return render(
@@ -159,5 +159,17 @@ describe("recording a loss on the Won & lost screen", () => {
     expect(url).toBe("/api/v1/quote-intelligence/outcome");
     expect(body.loss_reason).toBe("COMPETITOR");
     expect(body.lost_to).toBe("Sandvik");
+  });
+});
+
+describe("the losses nobody gave a reason for", () => {
+  it("counts losses only, however many wins the books decided", async () => {
+    mount({
+      decided: 23, won: 21, erp_decided_quotes: 22, lost_value: 8000,
+      reasons: [{ reason: "NOT_RECORDED", label: "Reason not recorded", owner: "UNKNOWN",
+                  count: 1, value: 5000, share: 0.5 }],
+    });
+    expect(await screen.findByText("1 with no reason recorded")).toBeInTheDocument();
+    expect(screen.getByText("22 of these decided in the books.")).toBeInTheDocument();
   });
 });

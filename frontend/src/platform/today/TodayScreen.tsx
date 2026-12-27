@@ -544,8 +544,6 @@ function ItemPanel({
   onCancel: () => void;
   onSkip: () => void;
 }) {
-  const withheld = item.rows.some((r) => r.restricted);
-
   return (
     <Paper variant="outlined">
       <Box sx={{ height: 3, bgcolor: item.tone === "bad" ? "error.main"
@@ -573,13 +571,19 @@ function ItemPanel({
                 rows={item.rows.map((r) => [r.label, r.value])}
               />
             ) : (
-              <Meta>No figures came back with this one.</Meta>
-            )}
-            {withheld && (
-              <Meta sx={{ mt: 1 }}>
-                Cost and margin are not part of your role. They are absent from
-                this response, not hidden in your browser.
+              <Meta>
+                {item.withheld
+                  ? "Cost and margin are not part of your role. They are absent "
+                    + "from this response, not hidden in your browser."
+                  : "No figures came back with this one."}
               </Meta>
+            )}
+
+            {item.reason && (
+              <Box sx={{ mt: 2 }}>
+                <PanelMark mark="accent">Their reason</PanelMark>
+                <Typography variant="body2" sx={{ maxWidth: "74ch" }}>{item.reason}</Typography>
+              </Box>
             )}
 
             {item.interpretation ? (
@@ -611,7 +615,8 @@ function ItemPanel({
             <MetricCard
               label={item.costLabel}
               value={item.cost}
-              unknown={item.cost ? undefined : "Not shown for your role"}
+              unknown={item.cost ? undefined
+                : item.withheld ? "Not shown for your role" : "Not known"}
               sub={item.costNote}
             />
             <Box>

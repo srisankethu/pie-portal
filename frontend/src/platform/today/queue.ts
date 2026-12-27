@@ -62,8 +62,6 @@ export interface QueueAction {
 export interface QueueRow {
   label: string;
   value: string;
-  /** True where the server marked this fact as withheld from this reader. */
-  restricted?: boolean;
 }
 
 export interface QueueItem {
@@ -87,13 +85,18 @@ export interface QueueItem {
   meta: string;
   title: string;
   body: string;
-  /** The headline figure, already formatted, or null where this reader may not
-   *  read it — which is a different thing from there not being one, and the
-   *  screen says which. */
+  /** The headline figure, already formatted, or null where there is none to
+   *  show. `withheld` says which kind of none. */
   cost: string | null;
   costLabel: string;
   costNote?: string;
   rows: QueueRow[];
+  /** The server kept the economics back from this reader's role. Never inferred
+   *  from a missing figure: telling an owner their own number is not for them
+   *  is as wrong as showing it to somebody it is not for. */
+  withheld?: boolean;
+  /** Why the person asking wants it, in their words. */
+  reason?: string | null;
   /** Written by a model from the figures above, where there is one. */
   interpretation?: string | null;
   /** What this item will not answer. Absence of evidence, named. */
@@ -173,9 +176,10 @@ export function approvalItem(req: ApprovalRequest): QueueItem {
     costLabel: escalated ? "If left alone" : "Line value held up",
     costNote: escalated ? undefined : "the whole quote waits on this",
     rows: subjectRows(req),
+    withheld: req.subject === undefined,
     // The reason travels with the request, and it is the half of this a
     // salesperson can see on their own ask.
-    interpretation: req.reason ? `Their reason: ${req.reason}` : null,
+    reason: req.reason,
     limits: [],
     links: [
       escalated
@@ -220,7 +224,6 @@ function factRows(facts: Fact[]): QueueRow[] {
     .map((f) => ({
       label: factLabel(f.label),
       value: factValue(f.label, f.value),
-      restricted: f.restricted,
     }));
 }
 

@@ -201,6 +201,7 @@ describe("what an item says about money", () => {
       approvals: [approval({ subject: undefined })], decisions: [], unanswered: [],
     });
     expect(item.cost).toBeNull();
+    expect(item.withheld).toBe(true);
     expect(item.rows).toEqual([]);
   });
 

@@ -165,6 +165,39 @@ describe("Today", () => {
     expect(screen.getByText("approve")).toBeInTheDocument();
   });
 
+  it("says a figure is not known, and withheld only where it was", async () => {
+    // Nothing is kept from an owner. A decision with no impact has no figure,
+    // and cost facts are marked as such for the people who may read them.
+    vi.spyOn(papi, "listApprovals").mockResolvedValue(
+      { requests: [], pending_for_me: 0 } as never);
+    show({ decisions: [{ ...DECISION, impact: {},
+                         facts: [{ label: "landed_cost", value: 447, restricted: true,
+                                   source: "zoho" }] }] });
+    expect(await screen.findByText("Not known")).toBeInTheDocument();
+    expect(screen.queryByText(/your role/)).toBeNull();
+  });
+
+  it("tells a salesperson which figures were kept back", async () => {
+    vi.spyOn(papi, "listApprovals").mockResolvedValue(
+      { requests: [{ ...APPROVAL, subject: undefined, can_decide: false }],
+        pending_for_me: 0 } as never);
+    show({ decisions: [] });
+    expect(await screen.findByText("Not shown for your role")).toBeInTheDocument();
+    expect(screen.getByText(/Cost and margin are not part of your role/)).toBeInTheDocument();
+  });
+
+  it("credits a model with what a model wrote, and a colleague with their reason", async () => {
+    show();
+    expect(await screen.findByText("Their reason")).toBeInTheDocument();
+    expect(screen.getByText("Matching a rate the customer showed him")).toBeInTheDocument();
+    expect(screen.queryByText(/Written by a model/)).toBeNull();
+
+    fireEvent.keyDown(window, { key: "j" });
+    expect(await screen.findByText("Reprice to ₹545")).toBeInTheDocument();
+    expect(screen.getByText(/Written by a model/)).toBeInTheDocument();
+    expect(screen.queryByText("Their reason")).toBeNull();
+  });
+
   it("asks why before signing a price below cost, and sends the answer", async () => {
     // The server refuses that signature without a reason, so a card with
     // nowhere to type one could not approve it at all.

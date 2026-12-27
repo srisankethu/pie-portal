@@ -841,14 +841,19 @@ def add_connection(session: Session, organization_id: str, *, credential_id: str
     # is the whole of the duplicate-trial boundary. Non-Zoho books key as
     # "connector:company", because two systems may issue the same id string and
     # a NetSuite book must not find a Zoho book's claim already made. Zoho keys
-    # stay bare so existing rows keep matching.
+    # stay bare so existing rows keep matching. Where the system runs on the
+    # customer's own server the company id is a code somebody typed there
+    # ("PROD", "1", "ABC"), unique on that server and nowhere else, so the
+    # server's address goes with it.
     if existing is None:
         from .. import entitlements
         from ..attribution import capture_baseline
 
         books_key = (zoho_organization_id if connector == ZOHO_CONNECTOR
                      else f"{connector}:{zoho_organization_id}")
-        trial = entitlements.claim_books(session, organization_id, books_key)
+        trial = entitlements.claim_books(
+            session, organization_id, books_key,
+            server=str((cred.config or {}).get("base_url") or ""))
         # "Better" needs a "before", and the only moment the before-window is
         # unambiguous is the moment the trial starts. Captured in the caller's
         # transaction — no commit here — so a connection is one atomic act.

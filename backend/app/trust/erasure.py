@@ -39,7 +39,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any, Optional
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
 from ..domain import models
@@ -684,9 +684,16 @@ def erase(session: Session, organization_id: str, *, reason: str,
     destroyed (``DESTROYED``) and what remains readable in plaintext
     (``SURVIVES_PLAINTEXT``), both stamped onto the row and covered by the
     signature.
+
+    The connections to its books are switched off with it, or the next pull
+    would read back in, in plaintext, the names this has just destroyed.
     """
     manifest = _manifest(session, organization_id)
     keys.destroy(session, organization_id, reason=reason, actor_user_id=actor_user_id)
+    session.execute(
+        update(models.ZohoConnection)
+        .where(models.ZohoConnection.organization_id == organization_id)
+        .values(enabled=False))
 
     attestation = {
         "method": RECEIPT_METHOD,

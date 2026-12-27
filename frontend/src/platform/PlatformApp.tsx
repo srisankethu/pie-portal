@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { DataGrid, numeric } from "./DataGrid";
 import { EntityName, EntitySource } from "./EntityName";
@@ -445,7 +445,10 @@ export default function PlatformApp() {
   const [summaries, setSummaries] = useState<DecisionSummary[] | null>(null);
   const [details, setDetails] = useState<Record<string, DecisionDetail>>({});
   const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  //: Why there is no decision list, when there is none. Only the screens built
+  //: on that list read it: quoting, Setup and the rest answer from their own
+  //: endpoints, and one failed read is not a reason to replace them.
+  const [unread, setUnread] = useState<DecisionsUnread | null>(null);
   const [listType, setListType] = useState("");
   const [modal, setModal] = useState<{ id: string; kind: string } | null>(null);
   const [busy, setBusy] = useState(false);
@@ -518,7 +521,11 @@ export default function PlatformApp() {
     setSession(null);
     setSummaries(null);
     setDetails({});
-    setError(null);
+    setUnread(null);
+    // And every row the screens read for themselves. The cache is this page's,
+    // not the session's, so the next person to sign in here was drawn the last
+    // one's margins until each screen had asked again.
+    queryClient.clear();
     // Back to the public front, not to a bare form: signing out is leaving.
     setDoor("landing");
     // And leaving takes the address with it. The door changed here and the URL
@@ -540,7 +547,7 @@ export default function PlatformApp() {
     // says so.
     intended.current = null;
     navigate(PATH.home, { replace: true });
-  }, [navigate]);
+  }, [navigate, queryClient]);
 
   const signOut = useCallback(() => {
     // Tell the server first, and do not wait for it or let it fail the sign-out:
@@ -598,13 +605,14 @@ export default function PlatformApp() {
     // another's name.
     setSummaries(null);
     setDetails({});
-    setError(null);
+    setUnread(null);
+    queryClient.clear();
     setSession(next);
     // A toast, because this tab keeps its shell: `notice` has no renderer while
     // a session exists, so this sentence was being set and never seen — the tab
     // silently became somebody else.
     flash(`Signed in as ${next.name} in another tab.`);
-  }), [forgetSession, flash]);
+  }), [forgetSession, flash, queryClient]);
 
   // Registered once for the whole app. Before this, a 401 was recognised only
   // where a screen remembered to ask `isAuthError` — three call sites, all on
@@ -643,7 +651,7 @@ export default function PlatformApp() {
   const load = useCallback(async () => {
     if (!session) return;
     setLoading(true);
-    setError(null);
+    setUnread(null);
     try {
       const list = await papi.listDecisions(session.token, { include_detail: true });
       setSummaries(list);
@@ -656,7 +664,12 @@ export default function PlatformApp() {
       if (isAuthError(e)) return handleAuthLoss();
       // Keep whatever we last knew, but never let a stale/empty list be
       // presented as "nothing to do" — see the error branch in the render.
-      setError((e as Error).message);
+      setUnread({
+        message: (e as Error).message,
+        // The plan gate on `/decisions` is the 403 a signed-in person can meet
+        // here. Nothing failed, so it is not worded as a failure.
+        refused: (e as { status?: number })?.status === 403,
+      });
     } finally {
       setLoading(false);
     }
@@ -758,7 +771,7 @@ export default function PlatformApp() {
       queryClient.clear();
       setSummaries(null);
       setDetails({});
-      setError(null);
+      setUnread(null);
       navigate(PATH.home, { replace: true });
     } catch {
       // Deliberately quiet beyond the toast: a refused switch means the
@@ -966,6 +979,11 @@ export default function PlatformApp() {
   // cost — so the scoping moved down to the tabs inside Money and Setup and to
   // the Evidence index, each next to the endpoint gate it mirrors.
   const ability = abilityFor(session);
+  // Drawn by each screen that reads decisions, in place of the list it does not
+  // have, so none of them says "nothing to do" about a list nobody could read.
+  const unreadNotice = unread
+    ? <DecisionsNotRead unread={unread} onRetry={load} busy={loading} />
+    : null;
 
   return (
     <AppShell
@@ -1008,20 +1026,15 @@ export default function PlatformApp() {
           </Alert>
         )}
         <TrialNotice session={session} />
-        {/* An unreachable API must never be dressed as "nothing to do". The
-            error REPLACES the queue rather than sitting above a reassuring
-            empty state — the previous behaviour told a salesperson everything
-            was fine at exactly the moment the system knew nothing. */}
-        {error ? (
-          <LoadFailed error={error} onRetry={load} busy={loading} />
-        ) : (
-          /* One group selection per page, above everything on it, in the URL.
-             Here rather than inside a screen because that is the whole point:
-             the Payments page is three panels and two of them drew a
-             customer-group select of their own, so setting one left the other
-             answering about the whole book. `groupScope.tsx` declares which
-             pages take which kinds and renders the controls once. */
-          <GroupScopeProvider token={session.token} ability={ability}>
+        {/* One group selection per page, above everything on it, in the URL.
+            Here rather than inside a screen because that is the whole point:
+            the Payments page is three panels and two of them drew a
+            customer-group select of their own, so setting one left the other
+            answering about the whole book. `groupScope.tsx` declares which
+            pages take which kinds and renders the controls once. */}
+        {/* Keyed on the person, so a tab that becomes somebody else also drops
+            what a mounted screen is holding in its own state. */}
+        <GroupScopeProvider key={session.user_id} token={session.token} ability={ability}>
           {/* One boundary for every route, rather than one per screen: the
               fallback is only ever on screen for the moment a chunk is in
               flight, and thirty boundaries would be thirty places to get the
@@ -1054,13 +1067,19 @@ export default function PlatformApp() {
                       a new owner that the fix is four minutes of setup. It
                       removes itself; there is no dismiss and no stored flag. */}
                   <SetupChecklist session={session} />
+                  {/* A plan that has no decisions still has approvals to work
+                      through, so the refusal stands above them. A failed read
+                      takes the screen: the queue is ranked across both, and
+                      half of one is not a morning anybody should work from. */}
+                  {unread?.refused && unreadNotice}
                   <TodayScreen
                     session={session}
                     decisions={openDecisions
                       .map((s) => details[s.decision_id])
                       .filter((d): d is DecisionDetail => Boolean(d))}
                     loading={loading}
-                    error={null}
+                    error={unread && !unread.refused ? unread.message : null}
+                    decisionsRefused={Boolean(unread?.refused)}
                     onReload={load}
                     onDecisionAction={(id, kind) => {
                       // An action that must say why opens the modal that asks;
@@ -1085,7 +1104,7 @@ export default function PlatformApp() {
             {/* ── DECISION LIST ── */}
             <Route
               path={PATH.list}
-              element={
+              element={unreadNotice ??
                 <ListScreen
                   summaries={summaries}
                   details={details}
@@ -1100,7 +1119,7 @@ export default function PlatformApp() {
             {/* ── DETAIL ── */}
             <Route
               path={PATTERN.detail}
-              element={
+              element={unreadNotice ??
                 <DetailRoute
                   details={details}
                   token={session.token}
@@ -1141,6 +1160,7 @@ export default function PlatformApp() {
                   <CustomerRoute
                     session={session}
                     details={details}
+                    unreadNotice={unreadNotice}
                     openPath={detailPath}
                     onOpened={recordView}
                     onNavigate={goViz}
@@ -1166,6 +1186,7 @@ export default function PlatformApp() {
                 <CustomerRoute
                   session={session}
                   details={details}
+                  unreadNotice={unreadNotice}
                   openPath={detailPath}
                   onOpened={recordView}
                   onNavigate={goViz}
@@ -1305,8 +1326,7 @@ export default function PlatformApp() {
             <Route path="*" element={<Navigate to={PATH.home} replace />} />
           </Routes>
           </Suspense>
-          </GroupScopeProvider>
-        )}
+        </GroupScopeProvider>
       </div>
 
       {modal && (
@@ -1369,10 +1389,12 @@ function Fact({ label, value }: { label: string; value: string }) {
 }
 
 function CustomerRoute({
-  session, details, openPath, onOpened, onNavigate,
+  session, details, unreadNotice, openPath, onOpened, onNavigate,
 }: {
   session: PlatformSession;
   details: Record<string, DecisionDetail>;
+  /** What to say where the decisions would be, when there is no list. */
+  unreadNotice: ReactNode;
   /** Where a decision card goes, and what to record when one is opened from
    *  here. Two props because the card is a link now: the anchor carries the
    *  destination and the handler carries only the trail entry. */
@@ -1388,6 +1410,7 @@ function CustomerRoute({
     <CustomerScreen
       session={session}
       details={details}
+      unreadNotice={unreadNotice}
       customerId={id ?? null}
       setCustomerId={(cid) => navigate(cid ? pathFor("customer", cid) : PATH.customer)}
       openPath={openPath}
@@ -1416,12 +1439,37 @@ function CustomerItemRoute({ session }: { session: PlatformSession }) {
 }
 
 // ── load failure ─────────────────────────────────────────────────────────────
-/** Shown INSTEAD OF the queue when decisions could not be loaded.
+/** Why there is no decision list: what the server said, and whether it was a
+ *  refusal by plan rather than a read that failed. */
+type DecisionsUnread = { message: string; refused: boolean };
+
+/** Shown where decisions would be, when there is no list of them.
  *
  * The distinction that matters: "we could not look" is not "there is nothing
- * to see". This screen never implies the latter, and it always offers the way
- * back rather than requiring a manual page reload. */
-function LoadFailed({ error, onRetry, busy }: { error: string; onRetry: () => void; busy: boolean }) {
+ * to see". This never implies the latter, and it always offers the way back
+ * rather than requiring a manual page reload.
+ *
+ * "Your plan does not include this" is a third thing and reads as one. Nothing
+ * failed and nothing is waiting to be retried, and the rest of the product
+ * works, which is the sentence somebody whose trial ended yesterday needs. */
+function DecisionsNotRead({ unread, onRetry, busy }: {
+  unread: DecisionsUnread; onRetry: () => void; busy: boolean;
+}) {
+  if (unread.refused) {
+    return (
+      <Alert
+        severity="info" sx={{ mb: 2 }}
+        action={
+          <Button color="inherit" size="small" onClick={onRetry} disabled={busy}>
+            {busy ? "Checking…" : "Check again"}
+          </Button>
+        }
+      >
+        <AlertTitle>Decisions are not part of your plan</AlertTitle>
+        {unread.message} Quotes, approvals, accounts and Setup work as before.
+      </Alert>
+    );
+  }
   return (
     <Box sx={{ maxWidth: 620 }}>
       <ErrorState
@@ -1430,7 +1478,7 @@ function LoadFailed({ error, onRetry, busy }: { error: string; onRetry: () => vo
           <>
             This is a loading failure, not an empty queue — there may well be
             decisions waiting. Nothing has been lost; your data is untouched.
-            <Box sx={{ mt: 1, fontWeight: 600 }}>{error}</Box>
+            <Box sx={{ mt: 1, fontWeight: 600 }}>{unread.message}</Box>
           </>
         }
         onRetry={onRetry}
@@ -2024,6 +2072,7 @@ function DetailScreen({
 function CustomerScreen({
   session,
   details,
+  unreadNotice,
   customerId,
   setCustomerId,
   openPath,
@@ -2033,6 +2082,9 @@ function CustomerScreen({
 }: {
   session: PlatformSession;
   details: Record<string, DecisionDetail>;
+  /** Stands in for the open-decision count and the cards when there is no list
+   *  to count: "nothing flagged" is a claim about the account. */
+  unreadNotice: ReactNode;
   customerId: string | null;
   setCustomerId: (id: string | null) => void;
   /** Passed straight to `DecisionCard` — see its props for why a card takes a
@@ -2143,6 +2195,7 @@ function CustomerScreen({
                          onChange={company.setCompany} show={company.show} />
         </div>
 
+        {unreadNotice}
         {accErr ? (
           <ErrorState title="Customers could not be loaded" error={accErr} />
         ) : accounts === null ? (
@@ -2356,7 +2409,7 @@ function CustomerScreen({
       )}
 
       <div className="section-h" style={{ marginTop: 20 }}>Open decisions</div>
-      {decs.length === 0 ? (
+      {unreadNotice ?? (decs.length === 0 ? (
         <EmptyState
           title="Nothing flagged"
           reason="Nothing is flagged on this account right now. That is a fact about the data, not a judgement about the relationship."
@@ -2382,7 +2435,7 @@ function CustomerScreen({
         ))}
       </div>
       </>
-      )}
+      ))}
     </div>
   );
 }

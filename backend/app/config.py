@@ -14,6 +14,14 @@ from typing import Optional
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
+#: The signing secret a development start uses when none is set.
+DEV_AUTH_SECRET = "dev-secret-change-me"
+#: Every value of it this repository prints: the default, and ``.env.example``'s.
+PUBLISHED_AUTH_SECRETS = frozenset({DEV_AUTH_SECRET, "change-me-in-production"})
+#: The digest it keys is 32 bytes, and both documented generators print 40 or more.
+AUTH_SECRET_MIN_CHARS = 32
+
+
 def _optional_positive_int(raw: Optional[str]) -> Optional[int]:
     """A positive int from the environment, or ``None`` when it does not say.
 
@@ -151,7 +159,7 @@ class Settings:
     APP_ENV: str = os.environ.get("APP_ENV", "development")
 
     # Demo auth secret (dev only). A real deployment injects this.
-    AUTH_SECRET: str = os.environ.get("AUTH_SECRET", "dev-secret-change-me")
+    AUTH_SECRET: str = os.environ.get("AUTH_SECRET", DEV_AUTH_SECRET)
 
     # ── session lifetime ─────────────────────────────────────────────────────
     # Two limits, because they answer different questions. The idle timeout ends
@@ -242,6 +250,25 @@ class Settings:
     @property
     def is_production(self) -> bool:
         return self.APP_ENV.strip().lower() == "production"
+
+    @property
+    def auth_secret_fault(self) -> Optional[str]:
+        """What is wrong with ``AUTH_SECRET`` as a production secret, or None.
+
+        Whoever knows it can sign a token, so a value anybody can read in this
+        repository is no secret, and a short one can be found by trying. Asked
+        only where it matters (``main`` refuses to start in production): a fresh
+        clone runs on the default with nothing to set up.
+        """
+        secret = self.AUTH_SECRET.strip()
+        if not secret:
+            return "is empty"
+        if secret in PUBLISHED_AUTH_SECRETS:
+            return "is a value published in this repository"
+        if len(secret) < AUTH_SECRET_MIN_CHARS:
+            return (f"is {len(secret)} characters long, and at least "
+                    f"{AUTH_SECRET_MIN_CHARS} are needed")
+        return None
 
     @property
     def quote_books(self) -> str:

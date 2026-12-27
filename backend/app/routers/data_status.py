@@ -76,6 +76,11 @@ def _coverage(session: Session, org: str) -> list[dict[str, Any]]:
     ]
 
 
+#: The skips whose ``party`` is a customer. On any other it is a supplier, or a
+#: kind nobody has said the answer for, and neither is named to a salesperson.
+_CUSTOMER_SKIPS = frozenset({"invoice", "sales_txn", "quote_document"})
+
+
 def _run_dict(r: Optional[models.SyncRun], *,
               costs_visible: bool = True) -> Optional[dict[str, Any]]:
     """The run row as the screens read it.
@@ -87,6 +92,8 @@ def _run_dict(r: Optional[models.SyncRun], *,
     have a unit cost, from a screen about data quality. The count of blocked
     lines and the name of what is missing are what the reader needs to act;
     the value only ranks the worklist, and ranking is a manager's job anyway.
+    Who the item was bought from goes with the money: every supplier view here
+    is management's.
     """
     if r is None:
         return None
@@ -94,8 +101,11 @@ def _run_dict(r: Optional[models.SyncRun], *,
     skipped_sample = list(r.skipped_sample or [])
     if not costs_visible:
         unresolved = [{**g, "value": None,
-                       "examples": [{**e, "value": None, "qty": None}
-                                    for e in (g.get("examples") or [])]}
+                       "examples": [
+                           {**e, "value": None, "qty": None,
+                            "party": (e.get("party")
+                                      if g.get("kind") in _CUSTOMER_SKIPS else None)}
+                           for e in (g.get("examples") or [])]}
                       for g in unresolved]
         # The context carries `line_value` and `qty` per row, which is the same
         # number one document at a time.
@@ -1680,9 +1690,12 @@ def run_sync(
             f"pull cannot record its own progress. Run `{FIX}` against it and try "
             f"again. Nothing already synced is affected.")
 
-    run, started = jobs.start_sync(
-        session, org, since=since, full=req.full,
-        connection_id=req.connection_id, triggered_by=principal.user_id)
+    try:
+        run, started = jobs.start_sync(
+            session, org, since=since, full=req.full,
+            connection_id=req.connection_id, triggered_by=principal.user_id)
+    except jobs.OrganizationErased as e:
+        raise HTTPException(status.HTTP_409_CONFLICT, str(e)) from e
 
     return {
         **_sync_state(session, org),

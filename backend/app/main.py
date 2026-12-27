@@ -41,13 +41,16 @@ from .routers import (accounts, admin, ai_settings, api_keys, approvals,
 logs.configure()
 log = logging.getLogger("pie_portal")
 
-# Fail fast in production if the auth-signing secret was never overridden — the
-# default is public, so a stale default would let anyone forge a valid token for
-# any user/role (full cost/margin access). Refuse to boot rather than run open.
-if settings.is_production and settings.AUTH_SECRET == "dev-secret-change-me":
+# Fail fast in production on an auth-signing secret somebody else could know —
+# published here, or short enough to guess — because it would let anyone forge a
+# valid token for any user/role (full cost/margin access). Refuse to boot rather
+# than run open. The value itself never goes in the message.
+if settings.is_production and settings.auth_secret_fault:
     raise RuntimeError(
-        "AUTH_SECRET is still the development default in a production environment. "
-        "Set AUTH_SECRET to a strong, secret value before starting."
+        f"AUTH_SECRET {settings.auth_secret_fault}, which a production environment "
+        "does not start with. Generate one with:\n"
+        "  python3 -c \"import secrets; print(secrets.token_urlsafe(32))\"\n"
+        "and set AUTH_SECRET to it before starting. Everyone signs in again once."
     )
 
 # Same reasoning, for the key that encrypts every organization's Zoho client

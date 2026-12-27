@@ -81,7 +81,8 @@ const PRESSED_BY_ENTER = "button, a[href], summary, [role='button'], [role='link
   + "[role='tab'], [role='switch'], [role='checkbox']";
 
 export default function TodayScreen({
-  session, decisions, loading, error, onReload, onDecisionAction, onUndoDecision, flash,
+  session, decisions, loading, error, decisionsRefused = false, onReload,
+  onDecisionAction, onUndoDecision, flash,
 }: {
   session: PlatformSession;
   /** The open decisions, with detail, in the server's ranked order. Loaded by
@@ -90,6 +91,9 @@ export default function TodayScreen({
   decisions: DecisionDetail[];
   loading: boolean;
   error: string | null;
+  /** The plan does not include decisions, so none were read. The approvals are
+   *  still here to work; what must not be said is that no decision is open. */
+  decisionsRefused?: boolean;
   onReload: () => void;
   /** Record a decision action. The shell owns the vocabulary and the modal
    *  where an action needs a reason written down. */
@@ -353,8 +357,12 @@ export default function TodayScreen({
 
       {items.length === 0 ? (
         <EmptyState
-          title="Nothing needs you this morning"
-          reason={unanswered.data?.empty_reason
+          title={decisionsRefused ? "No approval is waiting"
+            : "Nothing needs you this morning"}
+          reason={decisionsRefused
+            ? "Decisions and unanswered quotes are not part of your plan, so "
+              + "neither was read."
+            : unanswered.data?.empty_reason
             ?? "No approval is waiting, no decision is open, and every quote the "
              + "ERP raised has an outcome recorded against it."}
           action={<Button component={RouterLink} to={PATH.evidence}>Look at the evidence instead</Button>}

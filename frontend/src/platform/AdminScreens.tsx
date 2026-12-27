@@ -38,6 +38,7 @@ import { DataGrid, type ColDef } from "./DataGrid";
 import { EmptyState, ErrorState, LoadingState, MetricCard, StatusChip, type Tone } from "./kit";
 import { policyProblems } from "./policySchema";
 import { Bp, Labelled } from "./ui";
+import { ErpFieldsSection } from "./ErpFieldsSection";
 import { QuoteFieldsSection } from "./QuoteFieldsSection";
 import { money, moneySymbol } from "../money";
 import { pct } from "./format";
@@ -2166,6 +2167,9 @@ export function SettingsScreen(
       {!isSales && policy && (
         <QuoteFieldsSection token={session.token} canManage={canManage} />
       )}
+
+      {/* ── the ERP's own quote fields (owner decides who sees them) ── */}
+      {!isSales && policy && <ErpFieldsSection token={session.token} />}
 
       {/* ── margin policy (owner-editable) ── */}
       {!isSales && margin && (

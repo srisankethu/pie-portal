@@ -1544,6 +1544,16 @@ export interface QuoteFieldSpec {
   builtin?: boolean;
 }
 
+/** One field this organization's ERP adds to its own quotes. */
+export interface ErpField {
+  key: string;
+  /** How many synced quotes carry it. */
+  quotes: number;
+  /** One value, to recognise the field by. */
+  example: string | null;
+  shown_to_sales: boolean;
+}
+
 export interface ThresholdView {
   version: string;
   target_margin_default: number;

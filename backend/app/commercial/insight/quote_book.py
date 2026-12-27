@@ -143,8 +143,13 @@ class BookQuote:
     #: can act on.
     source_attributes: dict[str, Any]
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self, *, fields: Optional[frozenset[str]] = frozenset()
+                ) -> dict[str, Any]:
         """Snake_case keys and a ``float`` value, both matching ``unrecorded``.
+
+        ``fields`` is which of the source's own fields this reader may be sent
+        (``erp_fields.readable_by``), and ``None`` is all of them. A caller that
+        does not say sends none: a business may keep its cost in one.
 
         Deliberately not this repository's camelCase screen convention: these
         two endpoints list *the same table* and sit on the same router, and one
@@ -178,7 +183,9 @@ class BookQuote:
             # so renaming it here would be a silent break of a working screen.
             # It moves with its consumer or not at all — the same reasoning
             # this method's docstring already applies to its key convention.
-            "attributes": dict(self.source_attributes),
+            "attributes": {key: value
+                           for key, value in self.source_attributes.items()
+                           if fields is None or key in fields},
         }
 
 

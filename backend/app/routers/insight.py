@@ -31,7 +31,7 @@ from ..authz import (Principal, can_view_customer, current_principal,
                      decision_queue_scope, require_manager_or_owner,
                      require_owner)
 from ..repositories import DecisionRepository
-from .. import approvals, clock, groups, memberships
+from .. import approvals, clock, erp_fields, groups, memberships
 from ..commercial import (economics, jurisdiction, ownership,
                           policy, portfolio, principals, quote_service)
 from ..commercial.compute import compute_for
@@ -1827,7 +1827,9 @@ def quote_book_list(limit: int = Query(200, ge=1, le=1000),
     Every role, for the reason ``/unrecorded-quotes`` is: nothing here is
     derived from cost. ``value`` is each quote's own selling total, and the rest
     is dates, the ERP's own status word and the outcome read off it. A
-    salesperson is narrowed to their own accounts by the same rule.
+    salesperson is narrowed to their own accounts by the same rule, and is sent
+    a field the ERP's administrator added only where an owner has said they may
+    be (``erp_fields``): nothing else here could be a cost, and one of those can.
 
     Thin, by rule. The read, the ordering and the counts are
     ``commercial/insight/quote_book``; this maps the page size, applies role
@@ -1849,7 +1851,9 @@ def quote_book_list(limit: int = Query(200, ge=1, le=1000),
     # badge says the same thing, and a column of identical badges is decoration
     # that costs width.
     result["companies"] = companies.count
-    result["quotes_listed"] = [row.to_dict() for row in rows[:limit]]
+    fields = erp_fields.readable_by(session, org,
+                                    management=principal.is_manager_or_owner)
+    result["quotes_listed"] = [row.to_dict(fields=fields) for row in rows[:limit]]
     result["listed"] = len(result["quotes_listed"])
     return _envelope(
         result, th=th,

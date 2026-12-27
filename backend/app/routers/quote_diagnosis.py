@@ -43,6 +43,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy.orm import Session
 
+from .. import quote_workspace
 from ..authz import Principal, current_principal
 from ..clock import aware
 from ..commercial.policy import load_for_org
@@ -58,7 +59,8 @@ from ..db import get_session
 # a third — on the path that decides whether somebody sees a quote at all.
 from .insight import _assigned_customer_ids
 from .quote_intelligence import (_NO_SUCH_PLATFORM_QUOTE, _holds_account,
-                                 _holds_platform_quote)
+                                 _holds_platform_quote, _started_by,
+                                 _visible_customer_ref)
 from ..domain import models
 
 router = APIRouter(prefix="/api/v1/quote-diagnosis", tags=["quote-diagnosis"])
@@ -279,11 +281,11 @@ def _diagnose(session: Session, principal: Principal, *, quote_id: str,
     facts: list[rollup.LineFacts] = []
     for line in lines:
         product = products.get((line.product_id or "").strip())
+        customer_id = _customer_id(session, principal, line.customer_id)
         result = service.diagnose_line(
             session, principal.organization_id, quote_id=quote_id,
             line_id=line.line_id,
-            customer_id=_customer_id(session, principal.organization_id,
-                                     line.customer_id),
+            customer_id=customer_id,
             # The resolved id where the ref named something, and the ref itself
             # where it did not. An unresolved product is an ordinary case — the
             # desk quotes things the master has never held — and the engine
@@ -295,7 +297,7 @@ def _diagnose(session: Session, principal: Principal, *, quote_id: str,
             quoted_unit_price=line.quoted_unit_price, as_of=as_of,
             knowable_by=knowable_by, th=th,
             segment=service.segment_roster(session, principal.organization_id,
-                                           line.customer_id),
+                                           customer_id),
             backfill_before=cutover,
             # The book the caller opened, where it named one. Without it the
             # engine's source read falls back to picking a winner among the
@@ -381,9 +383,14 @@ def dismiss(quote_diagnosis_id: str, body: DismissRequest,
     Open to a salesperson on purpose — they are the person the card interrupted,
     and a dismissal only they can make but only a manager can record is a
     dismissal nobody records. It writes a new row; the diagnosis is untouched.
+
+    Open to whoever the card was for, though: the reader of the quote, the
+    person whose draft it is on, or the holder of the account it names. To
+    anybody else it is the same 404 as an id that names nothing.
     """
     row = session.get(models.QuoteDiagnosis, quote_diagnosis_id)
-    if row is None or row.organization_id != principal.organization_id:
+    if (row is None or row.organization_id != principal.organization_id
+            or not _was_shown(session, principal, row)):
         raise HTTPException(status_code=404, detail="no such diagnosis")
     try:
         service.dismiss(session, principal.organization_id,
@@ -396,8 +403,18 @@ def dismiss(quote_diagnosis_id: str, body: DismissRequest,
     return {"dismissed": True, "quote_diagnosis_id": quote_diagnosis_id}
 
 
+def _was_shown(session: Session, principal: Principal,
+               row: models.QuoteDiagnosis) -> bool:
+    if row.customer_id and _holds_account(session, principal, row.customer_id):
+        return True
+    draft = quote_workspace.load(session, principal.organization_id, row.quote_id,
+                                 user_id=principal.user_id)
+    return _holds_platform_quote(session, principal, row.quote_id,
+                                 when_unattributed=_started_by(draft, principal))
+
+
 @router.get("/reasons")
-def reasons() -> dict[str, Any]:
+def reasons(_: Principal = Depends(current_principal)) -> dict[str, Any]:
     """The dismissal vocabulary the front end offers.
 
     Served rather than duplicated in TypeScript: a front end offering a reason
@@ -423,8 +440,9 @@ def evaluation(since: Optional[date] = None,
                            since=since).to_dict()
 
 
-def _customer_id(session: Session, org: str, ref: Optional[str]) -> Optional[str]:
-    """A customer id from an id or a name.
+def _customer_id(session: Session, principal: Principal,
+                 ref: Optional[str]) -> Optional[str]:
+    """A customer id from an id or a name, for an account this reader may see.
 
     Delegates to the Quote Builder's own tolerant matcher through
     ``quote_service.resolve_customer`` — the pattern CLAUDE.md §2 holds up as
@@ -435,10 +453,15 @@ def _customer_id(session: Session, org: str, ref: Optional[str]) -> Optional[str
     quoting somebody who has never bought before is ordinary, and the engine
     answers INSUFFICIENT_EVIDENCE for a customer with no history, which is the
     correct answer rather than a refusal.
+
+    Another desk's account is ``None`` too, through the rule the assessment
+    screen uses: what that customer pays is not this reader's to see, and "no
+    comparable history" is what a customer nobody knows gets as well.
     """
+    ref = _visible_customer_ref(session, principal, ref) if ref else None
     if not ref:
         return None
-    customer = resolve_customer(session, org, ref)
+    customer = resolve_customer(session, principal.organization_id, ref)
     return customer.customer_id if customer is not None else ref
 
 

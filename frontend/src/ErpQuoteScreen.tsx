@@ -42,6 +42,7 @@ import { useEffect, useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 
 import { api } from "./api";
+import { FIELD_LABEL } from "./erpFieldLabels";
 import { intelligence } from "./intelligence";
 import { exactMoney } from "./money";
 import { LOSS_REASON_LABELS, RecordOutcomeDialog } from "./platform/RecordOutcomeDialog";
@@ -114,19 +115,6 @@ export function outcomeOfRecord(q: Pick<ErpQuote, "outcome" | "outcome_of_record
   }
   return o;
 }
-
-/** The organization's own field names, as a person reads them.
- *
- *  A key the ERP set that nobody has a label for is shown under its own name
- *  rather than dropped: it is a fact somebody typed, and hiding it because this
- *  file has not heard of it would be this screen's own bug repeated. */
-const FIELD_LABEL: Record<string, string> = {
-  cf_quote_type: "Quote type",
-  cf_pricing_type: "Pricing type",
-  cf_procurement_type: "Procurement type",
-  branch_id: "Branch",
-  branch_name: "Branch",
-};
 
 /** Keys whose only reader is another machine, dropped once a readable field
  *  says the same thing.

@@ -245,8 +245,9 @@ another tab."
 
 **Trigger.** `storage` event on the session key in a tab that did not write it.
 **Path.** Cleared → forget + "You signed out in another tab." notice on the
-sign-in card. Different user → adopt the new session and drop caches; the tab
-re-renders as the new account (a "Signed in as {name} in another tab." notice
+sign-in card. Different user → adopt the new session and drop everything the
+screens had read (signing out drops it too); the tab re-renders as the new
+account (a "Signed in as {name} in another tab." notice
 is recorded but has no renderer inside the signed-in shell, so nothing is
 shown). Same user → no-op.
 **Ends.** Tab signed out · tab re-rendered as the new account · no change.
@@ -320,7 +321,10 @@ keeps working.
 **Branches.** Manager sees the notice without the button · already licensed or
 a request already open → 409 inline · unknown plan → 400 listing tiers ·
 entitlements fetch fails → the banner is silently absent · a second org
-connecting already-trialled books ends the trial early with a stated reason.
+connecting already-trialled books ends the trial early with a stated reason
+(books on a customer's own server are known by that server's address as well as
+the company code, since every Sage X3 calls its folder PROD) · a paid
+subscription → no notice, however long ago the trial ended.
 **Ends.** Absent · counting down · locked with a pending ask · request recorded.
 
 ### 3.13 First-run setup checklist (`#/` home)
@@ -637,15 +641,18 @@ approvals count for the nav badge.
 5. Every beat/tile/front names a destination the client resolves through
    `vizPath()` — unknown names land on home.
 
-**Branches.** Decision list fails (non-auth) → `LoadFailed` replaces the whole
-routed area ("a loading failure, not an empty queue") with Retry · any 401 →
+**Branches.** Decision list fails (non-auth) → the screens built on it (Today,
+the list, a decision, the decisions on an account) say so with Retry ("a loading
+failure, not an empty queue"); every other screen is unaffected · the plan
+refuses it (403, an ended trial) → those screens say decisions are not part of
+the plan, and Today still offers the approvals waiting · any 401 →
 auth-loss (§3.6) · SALESPERSON → Daily omitted entirely (not rendered-and-403'd)
 and margin-based beats are absent from the storyboard response, flagged
 `restricted_withheld` · daily fetch error → in-place alert, rest of home still
 renders · zero open decisions → "Nothing waiting" (a statement about evidence,
 not "all clear") · a beat carrying a `simulate` action adds "Model it" →
 `#/simulate?scenario=…`.
-**Ends.** Navigates onward via a beat/tile/drill · reads and stays · LoadFailed
+**Ends.** Navigates onward via a beat/tile/drill · reads and stays · load failure
 · empty queue with storyboard.
 
 ### 5.2 Decision queue → detail → act / dismiss / escalate / undo
@@ -1573,6 +1580,12 @@ Managers see the toggles disabled ("a manager who could widen their own
 authority would not have any"). The first-ever read creates the policy row
 with enforcement **on** by default.
 
+Under them, **ERP fields shown to sales** lists every custom field the ERP puts
+on its own quotes, with how many quotes carry it and one value. Each is off
+until an owner switches it on (`PUT /api/v1/admin/erp-fields`): one of them may
+hold a cost, and its name does not say so. Managers and owners always see all of
+them on the quote; a salesperson sees the branch and the ones switched on.
+
 ### 9.3 Owner edits the margin policy (versioned)
 
 **Path.**
@@ -1724,7 +1737,9 @@ in the console):
   too) and what survives in plaintext; stage 2 requires typing the org id
   exactly plus a ≥10-char reason. `POST /api/v1/trust/erasure` destroys the
   key and returns a **signed receipt** (re-verified on every later read)
-  attesting both halves. Idempotent — a second call returns the existing
+  attesting both halves. It also switches the connections to the books off: no
+  sync starts again, by hand or on the schedule, and one already running stops
+  at its next step, because a pull would read the names back in. Idempotent — a second call returns the existing
   status; an id mismatch → 400 with nothing changed. A receipt whose
   `key_destroyed` is false renders "that is a defect — report it."
 
@@ -1739,7 +1754,11 @@ chain, not the returned page), `…/audit/verify` (the pollable check — report
 the first break or a clean bill), `…/audit/export` (JSON or CSV carrying every
 signed field so a third party can recompute the hashes without the vendor).
 Owner-only is load-bearing: the chain carries margin-policy transitions, and a
-per-role filtered chain would not verify.
+per-role filtered chain would not verify. Besides sign-ins, approvals and API
+keys it records every edit to the margin and approval policies
+(`POLICY_CHANGED`, both sides of each field), who was given access and what
+changed about it (`MEMBER_ADDED`, `MEMBER_CHANGED`), a password reset
+(`PASSWORD_RESET`, never the password) and an erasure (`ORGANIZATION_ERASED`).
 **Ends.** Clean verdict · a named first break (an incident) · export
 downloaded · 403 for any non-owner.
 ---
@@ -1958,6 +1977,8 @@ shims, are mounted but are not flows and are not listed here.
 | PATCH | `/api/v1/admin/policy` | owner | Toggle the six policy flags (require_approval_for_quotes, below_cost_requires_owner, require_approval_below_review_floor, managers_may_edit_any_quote,… |
 | GET | `/api/v1/admin/quote-fields` | manager+ | The organization's quote-level field definitions, kinds, and whether the caller may edit them |
 | PUT | `/api/v1/admin/quote-fields` | owner | Replace the field list in order; a field left out is hidden, never deleted; 400 names a definition that cannot be rendered |
+| GET | `/api/v1/admin/erp-fields` | manager+ | The custom fields the ERP puts on its own quotes, with how many quotes carry each, one value, and whether a salesperson is shown it |
+| PUT | `/api/v1/admin/erp-fields` | owner | Say which of them a salesperson is shown; 400 names a field no quote carries; audited ERP_FIELDS_SHOWN |
 | GET | `/api/v1/admin/users` | manager/owner | List all members of the org (ended memberships included, greyed in UI); returns roles list and can_manage (true only for OWNER) |
 | POST | `/api/v1/admin/users` | owner | Add a member: create identity (409 if email exists anywhere) + membership; temporary password returned exactly once; must_change_password set |
 | PATCH | `/api/v1/admin/users/{user_id}` | owner | Change name/role/active(login)/member(this-org membership); refuses self role-change, self-deactivation, self-removal, and orphaning the last active… |
@@ -2022,9 +2043,9 @@ shims, are mounted but are not flows and are not listed here.
 | GET | `/api/v1/data/credentials/{credential_id}/organizations` | owner | Live list of Zoho companies one grant reaches, marked already_connected (502 if Zoho rejects it) |
 | POST | `/api/v1/data/credentials/{credential_id}/share` | owner | Full-replace which other organizations may connect through this grant |
 | DELETE | `/api/v1/data/credentials/{credential_id}` | owner | Remove a sign-in nothing is connected through; 409 while any connection still uses it, 403 unless this org owns it |
-| GET | `/api/v1/data/status` | signed-in | Connection state headline, auto_sync, last_sync run dict, per-company coverage, live sync state, read-model counts, can_sync/can_manage_connection |
+| GET | `/api/v1/data/status` | signed-in | Connection state headline, auto_sync, last_sync run dict, per-company coverage, live sync state, read-model counts, can_sync/can_manage_connection. A salesperson's unresolved lines carry no quantity, value or supplier name |
 | GET | `/api/v1/data/sync` | signed-in | Sync state for polling: active run(s), busy_connections, last, last_successful_at, can_start |
-| POST | `/api/v1/data/sync` | manager/owner | Queue a pull (since/full/connection_id) → 202; returns the existing job instead of erroring on overlap; 503 if sync_runs schema is behind |
+| POST | `/api/v1/data/sync` | manager/owner | Queue a pull (since/full/connection_id) → 202; returns the existing job instead of erroring on overlap; 503 if sync_runs schema is behind, 409 once the company has been erased |
 | GET | `/api/v1/data/sync-runs/{sync_run_id}/log` | manager/owner | The run's own log page (after_seq cursor, problems_only filter, next_seq, note explaining an empty log) |
 | GET | `/api/v1/data/sync-runs/{sync_run_id}/log.txt` | manager/owner | Whole log as a downloadable text file with header (status, error) |
 | GET | `/api/v1/data/sync-runs/{sync_run_id}/skipped` | manager/owner | Every skipped row of one run (org-scoped; 404 across tenants) with completeness note |
@@ -2109,7 +2130,7 @@ shims, are mounted but are not flows and are not listed here.
 | PUT | `/api/v1/insight/targets` | manager/owner | Create/update a principal target with scheme slabs |
 | DELETE | `/api/v1/insight/targets/{target_id}` | manager/owner | Delete a target |
 | POST | `/api/v1/insight/tenders` | manager/owner | Record a tender result observation (no frontend consumer found — API-only) |
-| GET | `/api/v1/insight/quote-book` | signed-in | Every quote the connected ERP raised, newest first, with the ERP's own status word beside the WON/LOST/UNRECORDED the sync read off it; counts partition the book and a missing total is reported, never summed as zero. Salesperson narrowed to their own accounts |
+| GET | `/api/v1/insight/quote-book` | signed-in | Every quote the connected ERP raised, newest first, with the ERP's own status word beside the WON/LOST/UNRECORDED the sync read off it; counts partition the book and a missing total is reported, never summed as zero. Salesperson narrowed to their own accounts, and sent the branch and only those custom fields an owner has switched on (Setup → Policy & people → ERP fields shown to sales) |
 | GET | `/api/v1/insight/quote-book/{quote_ref}/lines` | signed-in | What was on one ERP quote, in the order the ERP wrote it; scoped through the book itself so a quote the reader may not see is a 404, and `lines_held` distinguishes a quote with no lines from one whose breakdown has not been pulled |
 | GET | `/api/v1/insight/unrecorded-quotes` | signed-in | Ranked worklist of ERP quotes with no recorded outcome: three server-published groups (PAST_EXPIRY / EXPIRY_NOT_RECORDED / STILL_OPEN), totals over… |
 | GET | `/api/v1/insight/vendor-terms` | manager/owner | Agreed payment terms beside Zoho's, with schedule shift |
@@ -2148,10 +2169,10 @@ shims, are mounted but are not flows and are not listed here.
 | GET | `/api/v1/organizations/current` | signed-in | Current workspace identity: name, currency, timezone, country, caller's role |
 | POST | `/api/v1/organizations/{organization_id}/switch` | signed-in | Open a NEW session against another workspace (old session untouched); returns token, org, name, role |
 | GET | `/api/v1/outcomes` | signed-in | Every visible decision-outcome snapshot with its evaluation (PENDING/REALISED/UNKNOWN) computed on read; optional validated status_filter (400 on… |
-| POST | `/api/v1/quote-diagnosis/assess` | signed-in | Diagnose each line against evidence that was knowable when the quote was written, and record it; a salesperson receives the operations card, a manager the owner report; walk-guards: as_of ±90d, ≤200 lines |
+| POST | `/api/v1/quote-diagnosis/assess` | signed-in | Diagnose each line against evidence that was knowable when the quote was written, and record it; a salesperson receives the operations card, a manager the owner report, and an account the reader may not see answers as a customer nobody knows; walk-guards: as_of ±90d, ≤200 lines |
 | POST | `/api/v1/quote-diagnosis/erp-quote/{quote_ref}` | signed-in, narrowed to the accounts the reader holds | Diagnose a quote the ERP already issued, as of the day it was raised. Takes no lines and no date: both are read from the document, which is what lets it answer for quotes older than `/assess` will — a date a caller supplies is a date a caller can walk, and `erp_quotes` is written by the sync and by no endpoint. Records nothing; 404 rather than 403 on a quote the reader may not see |
 | GET | `/api/v1/quote-diagnosis/quote/{quote_id}` | signed-in | The diagnosis in force for each line of a quote, read from the stored rows rather than recomputed |
-| POST | `/api/v1/quote-diagnosis/{quote_diagnosis_id}/dismiss` | signed-in | Somebody read a card and judged it wrong: an append-only row carrying one of the seven reason codes; the diagnosis is untouched |
+| POST | `/api/v1/quote-diagnosis/{quote_diagnosis_id}/dismiss` | signed-in | Somebody read a card and judged it wrong: an append-only row carrying one of the seven reason codes; the diagnosis is untouched. 404 for a card on a quote the reader may not open |
 | GET | `/api/v1/quote-diagnosis/reasons` | signed-in | The dismissal vocabulary, served rather than duplicated in TypeScript so the front end cannot offer a reason the service refuses |
 | GET | `/api/v1/quote-diagnosis/evaluation` | managers/owners | How each diagnosis code has done against recorded outcomes, and what people dismissed it for — the tuning instrument, computed on read and written nowhere |
 | POST | `/api/v1/quote-intelligence/assess` | signed-in | Whole-quote deterministic assessment: per-line references, exceptions, economics (mgmt), quantity bands, outcome echo; walk-guards: as_of ±90d, ≤200… |

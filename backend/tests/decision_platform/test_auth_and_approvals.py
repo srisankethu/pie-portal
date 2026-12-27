@@ -27,6 +27,7 @@ from app.passwords import hash_password, verify_password
 from app.routers import admin, approvals as approvals_router, decisions, platform_auth
 from app.routers import quote_intelligence
 from app.seed import SEED_PASSWORD, ensure_org_and_users
+from app.store import Line
 
 ORG = "org_pie"
 AS_OF = date.today()
@@ -323,7 +324,32 @@ def _line(price, line_id="L1", qty=100):
             "proposed_price": price}
 
 
+def _put_on_quote(c, price, quote_id="q1", line_id="L1", qty=100):
+    """The line, at this price, on a quote the desk has saved.
+
+    The gate and the request both read the quote and not what is posted at them,
+    so a test that moves a price has to move it where the desk would.
+    """
+    s = c.Maker()
+    row = s.get(models.QuoteDraft, quote_id)
+    if row is None:
+        row = models.QuoteDraft(
+            quote_id=quote_id, organization_id=ORG, customer_id="c1",
+            customer_name="Acme Engineering", salesperson_id="usr_sales",
+            number=f"QB-{quote_id}", sequence=1, reference=f"ref-{quote_id}",
+            lines=[], fields={})
+        s.add(row)
+    line = Line(id=line_id, raw="ITEM-900", reqCode="ITEM-900",
+                reqDesc="CNMG 120408-MP insert", reqQty=qty, rel="EXACT",
+                supplyCode="ITEM-900", candidates=[], outcome="OK",
+                semantics="EXACT", quoted=price, priceSource="USER")
+    row.lines = [ln for ln in row.lines if ln["id"] != line_id] + [line.to_state()]
+    s.commit()
+    s.close()
+
+
 def _snapshot(c, email, price, quote_id="q1", line_id="L1"):
+    _put_on_quote(c, price, quote_id, line_id)
     r = c.post("/api/v1/quote-intelligence/snapshot",
                json={"quote_id": quote_id, "customer": "Acme Engineering",
                      "as_of": AS_OF.isoformat(), "lines": [_line(price, line_id)]},
@@ -333,9 +359,9 @@ def _snapshot(c, email, price, quote_id="q1", line_id="L1"):
 
 
 def _raise(c, email, price, quote_id="q1", line_id="L1", reason="Volume commitment"):
+    _put_on_quote(c, price, quote_id, line_id)
     return c.post("/api/v1/approvals/quote-line",
-                  json={"quote_id": quote_id, "customer": "Acme Engineering",
-                        "line_id": line_id, "product": "ITEM-900", "qty": 100,
+                  json={"quote_id": quote_id, "line_id": line_id, "qty": 100,
                         "proposed_price": price, "reason": reason,
                         "reason_code": "VOLUME_COMMITMENT"},
                   headers=_hdr(c, email))

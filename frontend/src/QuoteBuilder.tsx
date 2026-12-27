@@ -68,7 +68,8 @@ import type { Line, Quote, QuoteFieldDefinition, QuoteOwner } from "./types";
 import { IntakeModal } from "./components/IntakeModal";
 import { SupplyDrawer } from "./components/SupplyDrawer";
 import { LineGrid } from "./components/LineGrid";
-import { blockersFor, coverage, type Fix } from "./components/lineProblems";
+import { approvalRequestFor, approvalStanding, blockersFor, coverage, type Fix }
+  from "./components/lineProblems";
 import { NARROW_BREAKPOINT } from "./platform/DataGrid";
 import { QuoteOutcomeBar } from "./components/QuoteOutcomeBar";
 import { SummaryBar } from "./components/SummaryBar";
@@ -418,22 +419,6 @@ export default function QuoteBuilder({ session }: { session: PlatformSession }) 
   const selection = useMemo(
     () => selectedIds.filter((id) => visibleIds.has(id)), [selectedIds, visibleIds]);
 
-  /** Whether a line already has an approval waiting, so a strip offers to ask
-   *  once rather than every time it is drawn.
-   *
-   *  Up here with the other hooks, and it has to be: it sat below the
-   *  `if (!quote)` return further down, so the render that opened a draft ran
-   *  one hook more than the render before it and React threw "Rendered more
-   *  hooks than during the previous render" the instant the quote landed.
-   *  Nothing in this app catches that, so the whole tree unmounted and the
-   *  Quote Builder was a white page on every device. `quote` is null on the
-   *  first render of every visit, so the fault fired on every visit. */
-  const approvalPendingFor = useCallback(
-    (lineId: string) =>
-      (ci.gate?.requests ?? []).some(
-        (r) => r.subject_line_id === lineId && r.status === "PENDING"),
-    [ci.gate]);
-
   // Keyboard: `/` to search and Escape to close, both of which belong to the
   // page. Everything *inside* the grid — ↑↓, Enter to open a line, Space to
   // select — is ag-grid's now. It used to be re-implemented here over a
@@ -754,7 +739,7 @@ export default function QuoteBuilder({ session }: { session: PlatformSession }) 
   // problems the grid draws on the rows, counted once per kind. Computed here
   // rather than inside the bar so the bar cannot disagree with the grid about
   // what is wrong: one model, two renderings.
-  const blockers = blockersFor(quote, ci.byLineId, gateBlockedReason);
+  const blockers = blockersFor(quote, ci.byLineId, ci.gate);
   // Empty is the default, and the header treats it as a question still open.
   const hasCustomer = quote.customer.trim().length > 0;
   // The server's answer to "may this person change it" — the same rule every
@@ -1211,7 +1196,7 @@ export default function QuoteBuilder({ session }: { session: PlatformSession }) 
             readOnly={readOnly}
             systemShort={quote.systemShort}
             intel={ci.byLineId}
-            approvalPendingFor={approvalPendingFor}
+            gate={ci.gate}
             selectedIds={selection}
             onSelectionChange={setSelectedIds}
             onOpen={setDrawerLineId}
@@ -1312,9 +1297,8 @@ export default function QuoteBuilder({ session }: { session: PlatformSession }) 
           intelError={ci.error}
           onRecordOverride={ci.recordOverride}
           onRequestApproval={ci.requestApproval}
-          approvalStatus={
-            ci.gate?.requests.find((r) => r.subject_line_id === drawerLine.id) ?? null
-          }
+          approvalStatus={approvalRequestFor(drawerLine.id, ci.gate)}
+          approval={approvalStanding(drawerLine.id, ci.byLineId[drawerLine.id], ci.gate)}
           // A real navigation now: the drawer's "open the analysis" link lands
           // on a platform URL in the same shell, rather than swapping the app.
           onOpenPlatform={(path) => navigate(path)}

@@ -7,6 +7,7 @@ import Stack from "@mui/material/Stack";
 import TextField from "@mui/material/TextField";
 import Typography from "@mui/material/Typography";
 import type { Line, LineIntelligence } from "../types";
+import type { ApprovalStanding } from "./lineProblems";
 import { isFromOwnBook, relTone, sourceLabel } from "../rel";
 import { StatusChip } from "../platform/kit";
 import { DecisionSupport } from "./DecisionSupport";
@@ -28,6 +29,7 @@ export function SupplyDrawer({
   onRecordOverride,
   onRequestApproval,
   approvalStatus,
+  approval,
   onOpenPlatform,
   onClose,
   onSetCustomCost,
@@ -49,6 +51,9 @@ export function SupplyDrawer({
   onRecordOverride: (lineId: string, reasonCode: string, reason: string) => Promise<void>;
   onRequestApproval: (lineId: string, reasonCode: string, reason: string) => Promise<void>;
   approvalStatus: { status: string; required_authority: string; decision_note: string | null } | null;
+  /** Where this line's approval stands — the same reading the strip on its row
+   *  is drawn from, so the drawer cannot ask for what the grid says is given. */
+  approval: ApprovalStanding;
   /** Jump to a platform screen — the Customer × Item analysis drill-down. */
   onOpenPlatform?: (path: string) => void;
   onClose: () => void;
@@ -193,6 +198,7 @@ export function SupplyDrawer({
             onOverride={onRecordOverride}
             onRequestApproval={onRequestApproval}
             approvalStatus={approvalStatus}
+            approval={approval}
             // `pathFor` rather than a template literal: the platform owns where
             // its screens live, and a second spelling of that path here is the
             // one that would still say `/account/…` after the platform moved.

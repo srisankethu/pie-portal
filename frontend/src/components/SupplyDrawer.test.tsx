@@ -69,7 +69,7 @@ function renderDrawer(line: Line) {
       line={line} customer="Acme" quoteId="q-1" token="t" mgmt={false}
       intel={null} intelLoading={false} intelError={null}
       onRecordOverride={vi.fn()} onRequestApproval={vi.fn()}
-      approvalStatus={null} onClose={vi.fn()} onSetCustomCost={vi.fn()}
+      approvalStatus={null} approval="none" onClose={vi.fn()} onSetCustomCost={vi.fn()}
       onSelect={vi.fn()}
       onRevert={vi.fn()}
     />,

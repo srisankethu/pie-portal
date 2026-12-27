@@ -150,11 +150,17 @@ def test_both_cost_basis_implementations_answer_identically():
     from app.commercial.economics import cost_basis_asof as commercial_basis
     from app.signals.aggregates import cost_basis_asof as signals_basis
 
-    costs = [_cost("2026-01-01", 60), _cost("2026-06-01", 90, bill="BILL2")]
-    for d in ("2025-12-31", "2026-01-01", "2026-05-31", "2026-06-01", "2026-06-02"):
+    # The ₹0 bill is free goods or a field nobody filled in, and neither says
+    # what the item costs. It used to win for being the latest, after which every
+    # sale of the item was pure profit and no price could breach a floor.
+    costs = [_cost("2026-01-01", 60), _cost("2026-06-01", 90, bill="BILL2"),
+             _cost("2026-07-01", 0, bill="FREE")]
+    for d in ("2025-12-31", "2026-01-01", "2026-05-31", "2026-06-01", "2026-06-02",
+              "2026-07-01", "2026-08-01"):
         as_of = date.fromisoformat(d)
         a, b = commercial_basis(costs, as_of), signals_basis(costs, as_of)
         assert a == b, f"the two cost bases disagree at {d}"
+    assert commercial_basis(costs, date(2026, 8, 1)).unit_cost == Decimal("90")
     assert commercial_basis(costs, date(2026, 6, 1)).unit_cost == Decimal("90")
     assert commercial_basis(costs, date(2025, 12, 31)) is None
 

@@ -24,7 +24,7 @@ from ..approvals import ApprovalError, NotAuthorized, RationaleRequired
 from .. import quote_workspace
 from ..authz import Principal, current_principal
 from ..commercial.policy import load_for_org
-from ..commercial.quote_service import QuoteLineInput, assess_quote
+from ..commercial.quote_service import assess_quote
 from ..db import get_session
 from ..domain import models
 from ..domain.enums import (
@@ -75,33 +75,19 @@ def get_approval(
 
 
 class RaiseQuoteApproval(BaseModel):
-    """Ask for sign-off on one quote line, at the price currently on it."""
+    """Ask for sign-off on one line of a saved quote, as it stands.
+
+    ``proposed_price`` and ``qty`` are what the person asking had in front of
+    them, not what is asked about: they are compared with the saved line and
+    never used in its place. Everything else about the line is read from it.
+    """
 
     quote_id: str
-    customer: str
     line_id: str
-    product: str
-    qty: Decimal = Decimal("1")
-    proposed_price: Decimal
-    family: Optional[str] = None
+    qty: Optional[Decimal] = None
+    proposed_price: Optional[Decimal] = None
     reason_code: Optional[str] = None
     reason: Optional[str] = Field(default=None, max_length=2000)
-
-
-def _line_input(session: Session, org: str, body) -> QuoteLineInput:
-    """One assessment input, carrying both server-held costs for the line.
-
-    Both, and read here rather than taken from the request, for the reason the
-    handler below gives: an approval whose numbers came from the requester is a
-    request to approve whatever they typed. A hand-entered cost is a number a
-    person supplied — but through the quote, where it is attributed and
-    persisted, not through this body.
-    """
-    basis = quote_workspace.line_cost_basis(session, org, body.quote_id, body.line_id)
-    return QuoteLineInput(line_id=body.line_id, product_ref=body.product,
-                          qty=body.qty, proposed_price=body.proposed_price,
-                          family=body.family,
-                          item_master_cost=basis.system, custom_cost=basis.custom)
 
 
 @router.post("/quote-line", status_code=http.HTTP_201_CREATED)
@@ -112,9 +98,15 @@ def request_quote_line_approval(
 ) -> dict:
     """Raise an approval for a quote line.
 
-    The economics are re-derived here rather than taken from the request body,
-    for the same reason a quote snapshot is: an approval whose numbers were
-    supplied by the requester is a request to approve whatever they typed.
+    **The line, and not the request, says what is being asked.** The economics
+    were always re-derived here, because an approval whose numbers came from the
+    requester is a request to approve whatever they typed — and the item, the
+    customer and the price they were derived *from* still came from the body. So
+    a request could name a healthy item at a healthy price under the id of a
+    loss-making line, on a quote belonging to somebody else, and be signed.
+
+    The person asking must be able to change the quote, which is the same rule
+    as pricing it: an approval changes what may be sent.
 
     An unsaved form is refused. The request row keys on ``quote_id`` and
     outlives this call — a manager answers it later, and the gate reads it back
@@ -122,18 +114,41 @@ def request_quote_line_approval(
     quote's own. An approval pointing at an id that will not exist tomorrow is
     worse than being asked to press Save first.
     """
-    unsaved = quote_workspace.load(session, principal.organization_id,
-                                   body.quote_id, user_id=principal.user_id)
-    if unsaved is not None and not unsaved.saved:
+    org = principal.organization_id
+    policy = approvals.get_policy(session, org)
+    quote = quote_workspace.load(session, org, body.quote_id,
+                                 user_id=principal.user_id)
+    if quote is None:
+        raise HTTPException(http.HTTP_404_NOT_FOUND, "Quote not found")
+    if not quote.saved:
         raise HTTPException(
             http.HTTP_409_CONFLICT,
             "This quote has not been saved yet, so an approval cannot be "
             "raised against it. Press Save quote first.")
-    th = load_for_org(session, principal.organization_id)
-    result = assess_quote(
-        session, principal.organization_id, customer_ref=body.customer.strip(),
-        lines=[_line_input(session, principal.organization_id, body)],
-        th=th)
+    if not quote_workspace.may_edit(quote, user_id=principal.user_id,
+                                    role=principal.role, policy=policy):
+        raise HTTPException(
+            http.HTTP_403_FORBIDDEN,
+            "This quote is somebody else's. Ask its owner to raise the "
+            "approval, or to hand the quote over to you.")
+    line = next((ln for ln in quote.lines if ln.id == body.line_id), None)
+    if line is None:
+        raise HTTPException(http.HTTP_404_NOT_FOUND,
+                            "That line is no longer on the quote.")
+    ask = quote_workspace.line_input(line)
+    if ((body.proposed_price is not None and body.proposed_price != ask.proposed_price)
+            or (body.qty is not None and body.qty != ask.qty)):
+        # The reason they typed is about a price that is not on the line any
+        # more — another tab, or a colleague. Asking about the new one under the
+        # old reason puts words in their mouth.
+        raise HTTPException(
+            http.HTTP_409_CONFLICT,
+            "This line has changed since you opened it. Reload the quote and "
+            "ask again.")
+
+    th = load_for_org(session, org)
+    result = assess_quote(session, org, customer_ref=quote.customer_ref,
+                          lines=[ask], th=th)
     intel = result.lines[0]
 
     if not intel.requires_approval:
@@ -142,17 +157,14 @@ def request_quote_line_approval(
             "This price does not need approval — it is within policy.")
 
     econ = intel.economics
-    below_cost = bool(econ and econ.unit_cost is not None
-                      and econ.quoted_unit_price is not None
-                      and econ.quoted_unit_price <= econ.unit_cost)
-    policy = approvals.get_policy(session, principal.organization_id)
+    below_cost = intel.below_cost
     authority = approvals.authority_for(below_cost=below_cost, policy=policy)
 
     subject = {
-        "quote_id": body.quote_id,
-        "customer": body.customer.strip(),
+        "quote_id": quote.id,
+        "customer": quote.customer,
         "customer_id": result.customer_id,
-        "product_ref": body.product,
+        "product_ref": ask.product_ref,
         "product_id": intel.product_id,
         "qty": float(intel.qty),
         "quantity_band": intel.band.label,
@@ -160,6 +172,9 @@ def request_quote_line_approval(
                               if econ and econ.quoted_unit_price is not None else None),
         "unit_cost": (float(econ.unit_cost)
                       if econ and econ.unit_cost is not None else None),
+        # A lower cost the desk entered, which the figures here are not based on.
+        "cost_set_aside": (float(intel.cost_set_aside)
+                           if intel.cost_set_aside is not None else None),
         "margin": econ.margin if econ else None,
         "line_revenue": (float(econ.line_revenue)
                          if econ and econ.line_revenue is not None else None),
@@ -174,12 +189,12 @@ def request_quote_line_approval(
     blocking = [e for e in intel.exceptions if e.requires_approval]
     title = blocking[0].title if blocking else "Price approval"
     price = float(econ.quoted_unit_price) if econ and econ.quoted_unit_price else 0.0
-    summary = (f"{body.product} · {float(intel.qty):g} units at ₹{price:,.0f} "
-               f"for {body.customer.strip()}")
+    summary = (f"{ask.product_ref} · {float(intel.qty):g} units at ₹{price:,.0f} "
+               f"for {quote.customer or 'no customer yet'}")
 
     row = approvals.raise_request(
         session, principal, kind=ApprovalKind.QUOTE_LINE_PRICE,
-        subject_id=body.quote_id, subject_line_id=body.line_id, subject=subject,
+        subject_id=quote.id, subject_line_id=line.id, subject=subject,
         title=title, summary=summary, required_authority=authority,
         reason=body.reason, reason_code=body.reason_code,
         thresholds_version=th.version)
@@ -220,25 +235,6 @@ def decide_approval(
     return approvals.to_dict(row, principal, policy, names)
 
 
-def _below_floor_lines(session: Session, quote_id: str, org: str) -> dict[str, str]:
-    """The open quote's below-floor lines, or nothing if it is not this tenant's.
-
-    The same argument the send endpoint passes, so this window shows what that
-    gate will actually decide. Without it the two disagreed in the way that is
-    worst to be on the receiving end of: the button was enabled, said "Create
-    Zoho estimate", and returned a 403 when pressed.
-
-    ``below_floor`` is a margin predicate, so the org check is not optional:
-    ``quote_workspace.load`` answers a foreign quote_id exactly as it answers
-    an unknown one, and this must read as empty — never as another tenant's
-    below-floor set.
-    """
-    quote = quote_workspace.load(session, org, quote_id)
-    if quote is None:
-        return {}
-    return {ln.id: ln.reqCode for ln in quote.lines if ln.economics().below_floor}
-
-
 @router.get("/quotes/{quote_id}/gate")
 def quote_gate(
     quote_id: str,
@@ -250,11 +246,17 @@ def quote_gate(
     The same function the send endpoint calls, exposed so the UI can show the
     state before someone presses a button that will fail. It is not the gate —
     it is a window onto it.
+
+    ``load`` answers a foreign ``quote_id`` exactly as it answers an unknown one,
+    and both read as nothing to approve here: whether a line needs approval is a
+    fact about its margin, so another tenant's must never be told apart from an
+    id that names nothing.
     """
     org = principal.organization_id
-    blocked = approvals.quote_submission_block(
-        session, org, quote_id,
-        also_requiring=_below_floor_lines(session, quote_id, org))
+    quote = quote_workspace.load(session, org, quote_id, user_id=principal.user_id)
+    unsigned = ({} if quote is None
+                else quote_workspace.unsigned_lines(session, org, quote))
+    blocked = approvals.block_reason(unsigned)
     rows = list(session.scalars(
         select(models.ApprovalRequest)
         .where(models.ApprovalRequest.organization_id == org,
@@ -270,6 +272,9 @@ def quote_gate(
         "quote_id": quote_id,
         "can_submit": blocked is None,
         "blocked_reason": blocked,
+        # Which lines, so the screen marks those and not every line whose price
+        # would need signing if nobody had signed it.
+        "unsigned_line_ids": sorted(unsigned),
         "outcome": outcome.status if outcome else QuoteOutcomeStatus.DRAFT.value,
         "requests": [approvals.to_dict(r, principal, policy, names) for r in rows],
         "policy": {

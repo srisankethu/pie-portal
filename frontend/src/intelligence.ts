@@ -162,11 +162,15 @@ export const intelligence = {
                    lostTo, connectionId),
 
   /** Ask a manager or owner to sign off this line at the price on it now.
-   *  Recording a reason is not the same as being allowed — this is the ask. */
+   *  Recording a reason is not the same as being allowed — this is the ask.
+   *
+   *  What is asked about is the line as the server has it saved. The quantity
+   *  and the price go along only so that a screen showing something older is
+   *  told so, rather than raising a request for numbers nobody was looking at. */
   requestApproval: (
     token: string,
-    body: { quote_id: string; customer: string; line_id: string; product: string;
-            qty: number; proposed_price: number; reason?: string; reason_code?: string },
+    body: { quote_id: string; line_id: string; qty: number; proposed_price: number;
+            reason?: string; reason_code?: string },
   ) => post<{ approval_request_id: string; status: string; required_authority: string }>(
         "/api/v1/approvals/quote-line", body, token),
 
@@ -184,6 +188,9 @@ export interface QuoteGate {
   quote_id: string;
   can_submit: boolean;
   blocked_reason: string | null;
+  /** The lines still waiting for a signature, as they stand now. A line whose
+   *  price was signed and then lowered is back on it. */
+  unsigned_line_ids: string[];
   outcome: string;
   /** The live approval requests on this quote.
    *

@@ -19,6 +19,7 @@ the row-to-dataclass half is ``quote_workspace``'s, and ``to_state`` /
 from __future__ import annotations
 
 import itertools
+import math
 import re
 import uuid
 from dataclasses import asdict, dataclass, field, fields
@@ -526,9 +527,17 @@ class Line:
             return "CUSTOM"
         return self.costSource if self.cost is not None else None
 
-    def economics(self) -> pricing.Economics:
+    def economics(self, th: Optional[pricing.CommercialThresholds] = None
+                  ) -> pricing.Economics:
+        """What this line makes, under ``th`` — the organization's own policy.
+
+        ``None`` is the deployment's defaults, which is right for a line that
+        belongs to no quote yet and wrong for one that does: ``Quote`` passes
+        the policy its workspace read, so a floor or target an owner has moved
+        moves the figures on the grid with it.
+        """
         return pricing.compute_economics(self.effective_cost(), self.listPrice,
-                                         self.quoted, self.family)
+                                         self.quoted, self.family, th)
 
     def status(self) -> Dict[str, str]:
         """(kind, label) — matches the design's status taxonomy."""
@@ -575,9 +584,10 @@ class Line:
         }
 
     # ── serialization (role-gated) ───────────────────────────────────────────
-    def to_dict(self, mgmt: bool) -> Dict[str, Any]:
+    def to_dict(self, mgmt: bool,
+                th: Optional[pricing.CommercialThresholds] = None) -> Dict[str, Any]:
         st = self.status()
-        econ = self.economics()
+        econ = self.economics(th)
         sh = self.shortage()
         base: Dict[str, Any] = {
             "id": self.id, "raw": self.raw,
@@ -726,6 +736,12 @@ class Quote:
     #: that revises nothing. The company's *name* is added by the router,
     #: which has a session; this object does not.
     revisionOf: Optional[Dict[str, str]] = None
+    #: The organization's commercial policy, as ``quote_workspace`` read it for
+    #: this request. Not part of the quote and never written back: it is what
+    #: the lines are judged under, and it is attached here because this module
+    #: holds no session to read it with. ``None`` for a quote built outside the
+    #: workspace, which is judged under the deployment's defaults.
+    thresholds: Optional[pricing.CommercialThresholds] = None
 
     @property
     def customer_ref(self) -> str:
@@ -748,7 +764,7 @@ class Quote:
         return [ln.to_state() for ln in self.lines]
 
     def to_dict(self, mgmt: bool) -> Dict[str, Any]:
-        line_dicts = [ln.to_dict(mgmt) for ln in self.lines]
+        line_dicts = [ln.to_dict(mgmt, self.thresholds) for ln in self.lines]
         subtotal = sum(
             (ln.quoted * ln.reqQty) for ln in self.lines if ln.quoted is not None
         )
@@ -888,20 +904,22 @@ class Quote:
         # Omitted, not zeroed. A zero still answers "is any line below the
         # floor?" with "no", and that is the same oracle at lower resolution.
         if mgmt:
-            counts["MFLOOR"] = sum(
-                1 for ln in self.lines if ln.economics().below_floor)
+            counts["MFLOOR"] = len(self._below_floor())
         return counts
 
+    def _below_floor(self) -> List[pricing.Economics]:
+        return [e for e in (ln.economics(self.thresholds) for ln in self.lines)
+                if e.below_floor]
+
     def _margin_floor(self) -> Optional[Dict[str, Any]]:
-        below = [ln for ln in self.lines if ln.economics().below_floor]
+        below = self._below_floor()
         if not below:
             return None
-        worst = min(ln.economics().margin for ln in below
-                    if ln.economics().margin is not None)
         return {
             "count": len(below),
-            "worst": round(worst, 4),
-            "floor": pricing.MARGIN_FLOOR,
+            "worst": round(min(e.margin for e in below if e.margin is not None), 4),
+            "floor": (self.thresholds.margin_floor if self.thresholds is not None
+                      else pricing.MARGIN_FLOOR),
         }
 
 
@@ -1172,6 +1190,16 @@ class QuoteStore:
             ln.supplyDesc = cand.desc
 
     def set_price(self, ln: Line, price: Optional[float]) -> None:
+        """Set — or clear, with ``None`` — the rate on this line.
+
+        A negative rate, or one that is not a number, is refused: neither can be
+        a price, and both used to be stored, totalled and sent. Zero is a price.
+        Goods are given away on purpose sometimes, and whether *this* line may be
+        is the approval rule's question (``quote_exceptions.NO_CHARGE``).
+        """
+        if price is not None and not (math.isfinite(price) and price >= 0):
+            raise ValueError("A price must be zero or more. Clear the field to "
+                             "leave the line without one.")
         ln.quoted = price
         # A number a person typed, including one that happens to equal list.
         # Clearing the field puts the line back to having no price at all, so
@@ -1287,7 +1315,13 @@ class QuoteStore:
         A line with no rate yet has nothing to take a percentage of, so it falls
         back to list; a line with neither is skipped and not counted, which is
         what the caller reports back as "N line(s) discounted".
+
+        A percentage outside 0–100 is refused. Below nought it raises prices
+        under a label that says it lowers them, and past a hundred it writes a
+        negative rate — the one ``set_price`` already refuses.
         """
+        if not (math.isfinite(pct) and 0 <= pct <= 100):
+            raise ValueError("A discount is between 0 and 100 percent.")
         n = 0
         for ln in lines:
             base = ln.quoted if ln.quoted is not None else ln.listPrice

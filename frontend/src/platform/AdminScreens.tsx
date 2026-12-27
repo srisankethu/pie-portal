@@ -280,7 +280,8 @@ export function ApprovalsScreen({ session }: { session: PlatformSession }) {
                   A request is raised when a price crosses a policy boundary — under the
                   approval floor, or under cost. It is not advisory: a quote with an
                   unapproved line is refused at the point it would be sent, and an approval
-                  covers the price it was granted at, so re-pricing lower needs asking again.
+                  covers the item, quantity and price it was granted at, so changing one of
+                  them needs asking again.
                 </>
               }
             >

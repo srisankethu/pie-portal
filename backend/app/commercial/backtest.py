@@ -18,8 +18,8 @@ different floor reads the stored row and computes nothing from today's data.
 There is no lookahead here to get wrong, because the row *is* the snapshot.
 
 **It reuses the real evaluator rather than restating its two rules.** The verdict
-comes from ``quote_exceptions.evaluate`` over ``references.build_references`` —
-the same pair ``quote_intelligence.assess_line`` calls on the live quote screen.
+comes from ``approval_rule.verdict_for``, which is what the send gate and the
+quote list ask, over the same evaluator ``quote_intelligence.assess_line`` calls.
 A second implementation of "is this below the floor" would drift from the screen,
 and a backtest that disagrees with the product is worse than no backtest.
 
@@ -53,27 +53,15 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from ..domain import models
+from .approval_rule import verdict_for
 from .config import CommercialThresholds
 from .policy import load_for_org
-from .quantity import band_for
-from .quote_exceptions import evaluate
-from .references import MIN_MARGIN_PRICE, build_references, by_code
+from .quote_service import latest_per_line, review_floor_needs_approval
 
 log = logging.getLogger("pie_portal.commercial.backtest")
 
 _ZERO = Decimal("0")
 _PAISE = Decimal("0.01")
-
-
-@dataclass(frozen=True)
-class LineVerdict:
-    """One quote line under one policy."""
-
-    requires_approval: bool
-    #: Rupees between the quoted price and the approval floor, across the line.
-    #: ``None`` where no floor could be computed, which is not the same as zero.
-    shortfall: Optional[Decimal]
-    codes: tuple[str, ...]
 
 
 @dataclass
@@ -240,40 +228,6 @@ def _decimal(value: Any) -> Optional[Decimal]:
     return value if isinstance(value, Decimal) else Decimal(str(value))
 
 
-def verdict_for(*, quantity: Decimal, quoted_unit_price: Optional[Decimal],
-                unit_cost: Optional[Decimal], as_of: date,
-                th: CommercialThresholds) -> LineVerdict:
-    """Would this line have needed approval under ``th``?
-
-    The same two calls ``quote_intelligence.assess_line`` makes, over the values
-    frozen on the decision row. ``family`` is ``None`` because the row does not
-    record one and the only reference it would change — the target-margin price
-    — cannot set ``requires_approval``.
-
-    ``as_of`` is the line's own quote date and is required rather than defaulted
-    to today. With no trading history in scope it selects nothing, so it cannot
-    move the verdict — but a function that reads the clock is not reproducible,
-    and this one exists to be reproducible.
-    """
-    band = band_for(quantity, th)
-    references = build_references(
-        lines=[], band=band, unit_cost=unit_cost, benchmark=None,
-        historical_margin=None, family=None, as_of=as_of, th=th)
-    exceptions = evaluate(
-        proposed_price=quoted_unit_price, qty=quantity, unit_cost=unit_cost,
-        references=references, metrics=None, benchmark=None, th=th)
-
-    blocking = [e for e in exceptions if e.requires_approval]
-    floor_ref = by_code(references).get(MIN_MARGIN_PRICE)
-    shortfall = None
-    if floor_ref is not None and quoted_unit_price is not None:
-        shortfall = max(_ZERO, (floor_ref.value - quoted_unit_price) * quantity)
-    return LineVerdict(
-        requires_approval=bool(blocking),
-        shortfall=shortfall,
-        codes=tuple(e.code for e in blocking))
-
-
 def _baseline_for(session: Session, org: str, row: Any,
                   today: CommercialThresholds,
                   cache: dict[str, tuple[Optional[CommercialThresholds], str]],
@@ -347,6 +301,11 @@ def run(session: Session, org: str, *, min_margin: float,
         until: Optional[date] = None) -> BacktestReport:
     """Replay every recorded quote line under a variant approval floor.
 
+    Every *line*, once: the last snapshot of it in the window. The trail holds a
+    row each time a line was re-priced, annotated or sent again, and replaying
+    all of them told an owner a new floor would catch six lines worth ₹18,000
+    when it would catch one worth ₹3,000.
+
     Read-only. Nothing here writes, and the caller need not roll anything back.
     """
     baseline = load_for_org(session, org)
@@ -383,10 +342,17 @@ def run(session: Session, org: str, *, min_margin: float,
         stmt = stmt.where(models.QuoteDecision.as_of >= since)
     if until is not None:
         stmt = stmt.where(models.QuoteDecision.as_of <= until)
-    stmt = stmt.order_by(models.QuoteDecision.as_of,
-                         models.QuoteDecision.created_at)
+    # By when each was recorded, so the last one kept is the last one written.
+    # ``as_of`` is a date and two re-prices in one afternoon share it.
+    stmt = stmt.order_by(models.QuoteDecision.created_at)
+    rows = sorted(latest_per_line(session.scalars(stmt)).values(),
+                  key=lambda r: r.as_of)
+    # Today's answer for both sides, because the question is about the floor and
+    # not about the switch. A row judged before the switch moved then disagrees
+    # with its own replay, which ``baseline_disagreements`` counts.
+    review_needs_approval = review_floor_needs_approval(session, org)
 
-    for row in session.scalars(stmt):
+    for row in rows:
         report.lines_examined += 1
         report.versions_seen[row.thresholds_version or "(unstamped)"] = (
             report.versions_seen.get(row.thresholds_version or "(unstamped)", 0) + 1)
@@ -422,9 +388,11 @@ def run(session: Session, org: str, *, min_margin: float,
             variants[id(line_baseline)] = line_variant
 
         before = verdict_for(quantity=quantity, quoted_unit_price=price,
-                             unit_cost=cost, as_of=row.as_of, th=line_baseline)
+                             unit_cost=cost, as_of=row.as_of, th=line_baseline,
+                             review_needs_approval=review_needs_approval)
         after = verdict_for(quantity=quantity, quoted_unit_price=price,
-                            unit_cost=cost, as_of=row.as_of, th=line_variant)
+                            unit_cost=cost, as_of=row.as_of, th=line_variant,
+                            review_needs_approval=review_needs_approval)
 
         # The row records what actually happened. Where replaying its own
         # baseline does not reproduce it, something other than the floor moved,

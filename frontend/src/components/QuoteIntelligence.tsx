@@ -3,6 +3,7 @@ import MenuItem from "@mui/material/MenuItem";
 import TextField from "@mui/material/TextField";
 import { useState } from "react";
 import type { Line, LineIntelligence, QuoteException } from "../types";
+import type { ApprovalStanding } from "./lineProblems";
 import { Labelled, Tip } from "../Tip";
 import { money } from "../money";
 import { since } from "../when";
@@ -57,6 +58,7 @@ export function QuoteIntelligence({
   onOverride,
   onRequestApproval,
   approvalStatus,
+  approval,
   onDrilldown }: {
   line: Line;
   intel: LineIntelligence | null;
@@ -73,6 +75,9 @@ export function QuoteIntelligence({
     requested_at?: string | null;
     decided_by?: string | null;
   } | null;
+  /** Where it stands against what the line says *now* — a price signed and
+   *  then lowered is `needed` again, whatever `approvalStatus` last said. */
+  approval: ApprovalStanding;
   onDrilldown: (customerId: string, productId: string) => void;
 }) {
   const [reasonCode, setReasonCode] = useState(OVERRIDE_REASONS[0][0]);
@@ -111,7 +116,7 @@ export function QuoteIntelligence({
   const confidence =
     dq.data_sufficiency === "SUFFICIENT" ? "High" : dq.data_sufficiency === "PARTIAL" ? "Medium" : "Low";
 
-  const needsApproval = intel?.requires_approval ?? false;
+  const needsApproval = approval === "needed" || approval === "waiting";
 
   async function save() {
     setSaveError(null);
@@ -187,9 +192,14 @@ export function QuoteIntelligence({
               )}
             </>
           )}
-          {approvalStatus.status === "APPROVED" && (
+          {approvalStatus.status === "APPROVED" && (needsApproval ? (
+            /* What was signed is not what is on the line any more. This said
+               "Approved at this price" beside a send that was refusing it. */
+            <>Approved{approvalStatus.decided_by ? ` by ${approvalStatus.decided_by}` : ""}, and
+              the line has changed since. It needs asking for again.</>
+          ) : (
             <>Approved at this price{approvalStatus.decided_by ? ` by ${approvalStatus.decided_by}` : ""}.</>
-          )}
+          ))}
           {approvalStatus.status === "REJECTED" && (
             <>Rejected{approvalStatus.decided_by ? ` by ${approvalStatus.decided_by}` : ""}. This price cannot be sent.</>
           )}
@@ -207,10 +217,10 @@ export function QuoteIntelligence({
         <div className="qi-section">
           <div className="qi-section-h">
             What to check
-            {intel.requires_approval && (
+            {needsApproval && (
               <span className="qi-approval-badge">
                 Approval needed
-                <Tip text="This line crosses a policy boundary, so the quote cannot be sent until someone with the authority answers. An approval covers the price it was granted at — re-pricing lower means asking again." />
+                <Tip text="This line crosses a policy boundary, so the quote cannot be sent until someone with the authority answers. An approval covers the item, quantity and price it was granted at — change one and it means asking again." />
               </span>
             )}
           </div>
@@ -275,6 +285,16 @@ export function QuoteIntelligence({
               </dt>
               <dd>{intel.economics.unit_cost === null ? "not recorded" : money(intel.economics.unit_cost)}</dd>
             </div>
+            {intel.economics.cost_set_aside != null && (
+              <div>
+                <dt>
+                  <Labelled tip="A salesperson entered this cost on the line. It is lower than the cost on record, so the line is still judged on the one on record. Enter it yourself if it is right, and it will be used.">
+                    Entered by the desk, not used
+                  </Labelled>
+                </dt>
+                <dd>{money(intel.economics.cost_set_aside)}</dd>
+              </div>
+            )}
             <div>
               <dt>Line revenue</dt>
               <dd>{money(intel.economics.line_revenue)}</dd>

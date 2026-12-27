@@ -1081,16 +1081,22 @@ OTHER) + optional note. Two shapes:
   snapshot (nothing browser-computed is persisted) into the append-only
   `quote_decisions` trail and opens/refreshes the DRAFT outcome row.
 - **Request approval** (`requires_approval`) → snapshot first, then
-  `POST /api/v1/approvals/quote-line`. The server re-assesses at the line's
-  stored cost (never the request body), refuses 400 "within policy" when the
-  exception no longer fires, and computes the authority: **below cost →
-  OWNER**, otherwise manager per policy.
+  `POST /api/v1/approvals/quote-line`. The request is about the line as it is
+  saved, never what the body says: a price or quantity in the body that differs
+  from the saved line is refused 409, an unknown quote or line 404. The server
+  refuses 400 "within policy" when nothing on the line needs signing, and
+  computes the authority: **below cost, or given away at ₹0 → OWNER**, otherwise
+  manager per policy.
+
+What needs signing is one rule (`commercial/approval_rule.py`), judged on one
+cost: one entered on the line, else the latest bill, else the item card. A cost
+the desk enters cannot lower the bar below the cost on record; management's can.
 A live banner tracks the request (PENDING / APPROVED / REJECTED /
 CHANGES_REQUESTED + note) — re-fetched on every quote change, so an approval
 granted in another tab appears without reload. Re-pricing back within policy
 **auto-withdraws** a now-unneeded pending request; conversely an approval
-covers the price it was granted at — a lower re-price un-covers it and the
-gate re-blocks.
+covers the item, quantity and price it was granted at — a lower price, another
+quantity, a different item or a higher cost un-covers it and the gate re-blocks.
 **Branches.** No price yet → "Set a price first" · a salesperson snapshotting
 a quote another desk holds → uniform 404 (first save attributes the quote;
 strangers' quotes are refused indistinguishably).
@@ -1120,9 +1126,9 @@ failed to create still has to name it.
    so the gate judges every quote actually sent.
 4. **Approval gate** — any line needing approval without a covering APPROVED
    request → 403 with the reason ("price changed since approval" after an
-   uncovered re-price). The gate also folds in the screen's own below-floor
-   lines (screen margin uses catalogue cost; the assessment uses bill cost —
-   the parameter closes the gap).
+   uncovered re-price). Judged from the lines on the quote as they stand, by the
+   same function the screen's window, the quote list and the request read, so a
+   line taken off the quote takes its block with it.
 5. **Idempotency and revisions** — a fingerprint of (supply : qty : rate) per
    line is compared against the newest persisted document row (survives
    restarts): unchanged content answers "already covers this quote", creating
@@ -1588,8 +1594,9 @@ CHANGES_REQUESTED, re-pricing and asking again **reuses the same request**
 (back to PENDING, thread appends RESUBMITTED) — no duplicate queue items.
 **Branches.** Within policy at raise time → 400, nothing created · re-priced
 back within policy → the open request auto-withdraws ("no longer required") ·
-approval granted then price lowered → the gate re-blocks ("price changed since
-approval" — an approval is for a number, not a line) · opening someone else's
+approval granted then price lowered, quantity or item changed, or cost risen →
+the gate re-blocks ("price changed since approval" — an approval is for a price
+on a quantity of an item, not for a line) · opening someone else's
 request → 403; foreign org → 404 · withdrawing someone else's → 403.
 **Ends.** APPROVED (gate opens at that price) · REJECTED with note ·
 CHANGES_REQUESTED (resubmit) · WITHDRAWN (by hand or automatically) · refused

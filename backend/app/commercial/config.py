@@ -238,7 +238,7 @@ class CommercialThresholds:
     )
     min_margin: float = 0.12            # hard floor — below this needs approval
     margin_floor: float = 0.15          # soft floor — below this is flagged
-    sales_discretion_band: float = 0.03  # ±band off recommended without approval
+    sales_discretion_band: float = 0.03  # ±band off recommended; stated, not enforced
     # A recommended price is rounded to a multiple of this before it is shown,
     # because quoting ₹1,847.31 invites a conversation about the 31 paise. The
     # increment is currency-scaled, not universal: ₹5 is a sensible tick on a

@@ -153,7 +153,7 @@ export function SummaryBar({
           {" — "}
           {blockers.map((b) => b.text).join(" · ")}
           {gateBlockedReason && (
-            <Tip text="The block is enforced when the estimate is created, not merely advised — the request goes nowhere until the approval is answered. An approval covers the price it was granted at, so re-pricing a line lower reopens it." />
+            <Tip text="The block is enforced when the estimate is created, not merely advised — the request goes nowhere until the approval is answered. An approval covers the item, quantity and price it was granted at, so changing one of them reopens it." />
           )}
         </Alert>
       )}

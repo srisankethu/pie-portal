@@ -319,6 +319,11 @@ def avg_unit_price_range(sales: list[SaleRow], start: Optional[date],
 
 
 def cost_basis_asof(costs: list[CostRow], as_of: date) -> Optional[CostRow]:
-    """The applicable cost basis at a date: latest cost record with date ≤ as_of."""
-    applicable = [c for c in costs if c.date <= as_of]
+    """The applicable cost basis at a date: latest cost record with date ≤ as_of.
+
+    Skips a zero or negative record, which is a placeholder and not a purchase
+    — the same rule, for the same reason, as ``commercial.economics``.
+    """
+    applicable = [c for c in costs
+                  if c.date <= as_of and Decimal(c.unit_cost) > 0]
     return applicable[-1] if applicable else None

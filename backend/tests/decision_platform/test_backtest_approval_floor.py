@@ -91,6 +91,22 @@ def test_raising_the_floor_gates_the_lines_between_the_two_margins(session):
     assert report.no_longer_requires_approval == []
 
 
+def test_a_line_assessed_more_than_once_is_one_line(session):
+    """A snapshot is written each time a line is judged — re-priced, noted, sent
+    — so one line quoted once had been counted, and its revenue added up, as many
+    times as somebody had looked at it."""
+    _decision(session, quote_id="q1", line_id="l1", price="112", cost="100")
+    _decision(session, quote_id="q1", line_id="l1", price="114", cost="100")
+    last = _decision(session, quote_id="q1", line_id="l1", price="115", cost="100")
+
+    report = backtest.run(session, ORG, min_margin=0.14)
+
+    assert report.lines_examined == 1
+    (changed,) = report.newly_requires_approval
+    assert changed.quoted_unit_price == last.quoted_unit_price, "the last is what went out"
+    assert report.revenue_newly_gated == Decimal("1150")
+
+
 def test_lowering_the_floor_releases_lines_in_the_other_direction(session):
     # 10.71% margin: needs approval under the 12% default, not under 10%.
     # The margin has to straddle the *baseline* policy the harness actually

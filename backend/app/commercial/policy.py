@@ -120,14 +120,15 @@ FIELD_HELP: dict[str, tuple[str, str]] = {
         "approving it. This is the number with teeth."),
     "margin_floor": (
         "Review floor",
-        "Below this a line is flagged for review but can still go out. Sits "
-        "between the target and the approval floor; a warning nobody can act on "
-        "is noise, so keep the gap meaningful."),
+        "Below this a line is flagged for review. It can still go out unless "
+        "the approval policy says lines below this floor need a signature too. "
+        "Sits between the target and the approval floor; a warning nobody can "
+        "act on is noise, so keep the gap meaningful."),
     "sales_discretion_band": (
         "Sales discretion",
-        "How far off the recommended price a salesperson may move without "
-        "asking. Widen it and fewer approvals are raised; narrow it and the "
-        "queue fills."),
+        "How far off the recommended price a salesperson is expected to stay. "
+        "Recorded with the policy, and nothing checks it yet: changing it does "
+        "not add or remove any approval. The two floors above decide those."),
     "quantity_band_edges": (
         "Quantity bands",
         "Where one price bracket ends and the next begins. The same item at 5 "

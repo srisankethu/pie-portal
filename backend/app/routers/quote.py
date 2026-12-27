@@ -1168,7 +1168,10 @@ def set_price(quote_id: str, line_id: str, body: SetPriceRequest,
               session: Session = Depends(get_session)):
     q = _get_editable(session, principal, quote_id)
     ln = _get_line(q, line_id)
-    store.set_price(ln, body.price)
+    try:
+        store.set_price(ln, body.price)
+    except ValueError as e:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, str(e))
     return _saved(session, principal, q)
 
 
@@ -1220,7 +1223,10 @@ def apply_discount(quote_id: str, body: DiscountRequest,
                    session: Session = Depends(get_session)):
     q = _get_editable(session, principal, quote_id)
     selected = [ln for ln in q.lines if ln.id in set(body.lineIds)]
-    n = store.apply_discount(selected, body.percent)
+    try:
+        n = store.apply_discount(selected, body.percent)
+    except ValueError as e:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, str(e)) from e
     result = _saved(session, principal, q)
     result["applied"] = n
     return result
@@ -1389,18 +1395,15 @@ def _revision_plan(session: Session, org: str, q: Quote, system: str, *,
 
 
 def _assess_and_gate(session: Session, principal: Principal, q: Quote) -> None:
-    """Record the quote's own assessment *first*, then judge it — 403 if it
-    needs an approval it does not have.
+    """Record what this quote was judged on, then judge it — 403 if it needs an
+    approval it does not have.
 
-    The gate reads the latest snapshot per line, and until this call the only
-    thing writing snapshots was a salesperson choosing to open a drawer and
-    record an override — so the ordinary path wrote none, the gate found
-    nothing to judge, and `can_submit` was true no matter what the margins
-    were. A line priced at 0% against a 15% floor was reported sendable and
-    sent. The control the paragraph below describes existed; nothing ever
-    reached it. It also means the audit trail records every quote that was
-    *sent*, not only the ones somebody happened to annotate — and, since the
-    manual path shares this, every quote a person marked as sent too.
+    Recorded first and whatever the answer, so the trail holds every quote
+    somebody tried to send and not only the ones that went. The verdict does not
+    read it back: it is worked out from the lines on the quote
+    (``quote_workspace.submission_block``), which is also what the gate window
+    and the quote list report. The two share ``line_input``, so the row and the
+    refusal are about the same price and the same cost.
 
     The gate needs an organization. It reads it from the signed-in principal
     rather than from a second optional header — an identity the caller could
@@ -1412,30 +1415,13 @@ def _assess_and_gate(session: Session, principal: Principal, q: Quote) -> None:
         # Which company's catalogue resolved these lines, so the frozen row
         # says what it was judging as well as what it decided.
         connection_id=q.connectionId,
-        lines=[quote_service.QuoteLineInput(
-            line_id=ln.id,
-            # The code, matching what the screen's own assessment sends. The
-            # description is prose and, on an unresolved line, a status message.
-            product_ref=ln.supplyCode or ln.reqCode,
-            qty=Decimal(str(ln.reqQty)),
-            proposed_price=Decimal(str(ln.quoted)) if ln.quoted is not None else None,
-            family=ln.family)
-            for ln in q.lines],
+        lines=[quote_workspace.line_input(ln) for ln in q.lines],
         user_id=principal.user_id)
     session.flush()
 
-    approval_policy = approvals.get_policy(session, org)
-    if approval_policy.require_approval_for_quotes:
-        blocked = approvals.quote_submission_block(
-            session, org, q.id,
-            # The lines this screen is already showing a below-floor warning
-            # about. Its margin uses the item's cost from the books, which is
-            # present for items the assessment has no synced bill rows for — so
-            # a line the person can see flagged in an alert was sendable.
-            also_requiring={ln.id: ln.reqCode
-                            for ln in q.lines if ln.economics().below_floor})
-        if blocked:
-            raise HTTPException(status.HTTP_403_FORBIDDEN, blocked)
+    blocked = quote_workspace.submission_block(session, org, q)
+    if blocked:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, blocked)
 
 
 @router.post("/{quote_id}/mark-sent", response_model=EstimateResponse)

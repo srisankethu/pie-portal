@@ -23,6 +23,7 @@
  * this file would be cost ÷ (1 − floor) done in a browser, which is exactly the
  * arithmetic §1 keeps on the server.
  */
+import type { QuoteGate } from "../intelligence";
 import type { Line, LineIntelligence, Quote } from "../types";
 
 export type ProblemTone = "bad" | "warn" | "info";
@@ -58,6 +59,42 @@ export interface LineProblem {
   fixes: LineFix[];
 }
 
+/** Where one line stands with the approval it may need.
+ *
+ *  `needed` — somebody has to sign and nobody has been asked, or what was
+ *  signed has since changed. `waiting` — asked, not answered. `granted` — signed
+ *  at what the line says now. `none` — nothing to sign, or this company does not
+ *  ask for signatures at all. */
+export type ApprovalStanding = "none" | "needed" | "waiting" | "granted";
+
+/** The approval requests are append-only and served oldest first, so the one
+ *  that counts for a line is its last. */
+export function approvalRequestFor(
+  lineId: string, gate: QuoteGate | null,
+): QuoteGate["requests"][number] | null {
+  const own = gate?.requests.filter((r) => r.subject_line_id === lineId) ?? [];
+  return own[own.length - 1] ?? null;
+}
+
+/** Read off the server's gate, which is what the send enforces.
+ *
+ *  The assessment cannot answer this and used to be asked anyway: it knows a
+ *  price is one that needs signing and not that it *has been* signed, so a line
+ *  a manager had just approved went on being marked as blocked, counted in "1
+ *  price needs signing off", and offering to ask for the approval it already
+ *  had. The assessment is still the answer while the gate has not arrived —
+ *  "nothing to sign" is not a thing to say on the strength of not knowing. */
+export function approvalStanding(
+  lineId: string, intel: LineIntelligence | undefined, gate: QuoteGate | null,
+): ApprovalStanding {
+  const last = approvalRequestFor(lineId, gate)?.status;
+  const unsigned = gate
+    ? gate.unsigned_line_ids.includes(lineId)
+    : Boolean(intel?.requires_approval);
+  if (unsigned) return last === "PENDING" ? "waiting" : "needed";
+  return intel?.requires_approval && last === "APPROVED" ? "granted" : "none";
+}
+
 /** How many candidates a strip offers before it stops being a choice and starts
  *  being a list. The rest are behind the supply drawer, which is built for it. */
 const CANDIDATES_ON_THE_STRIP = 2;
@@ -72,14 +109,15 @@ export function problemsFor(
      *  something about it. */
     mgmt: boolean;
     systemShort: string;
-    /** An approval already asked for on this line, so the strip says it is
-     *  waiting rather than offering to ask again. */
-    approvalPending?: boolean;
+    /** Where this line's approval stands — `approvalStanding`. Left out, the
+     *  assessment's own word is taken for it. */
+    approval?: ApprovalStanding;
     readOnly?: boolean;
   },
 ): LineProblem[] {
   const out: LineProblem[] = [];
   const canFix = !opts.readOnly;
+  const approval = opts.approval ?? approvalStanding(line.id, intel, null);
 
   // A model read this line out of the customer's prose and nobody has checked
   // it. First, because everything below it is a fact about a product that may
@@ -131,8 +169,8 @@ export function problemsFor(
     });
   }
 
-  // The deterministic checks. `blocking` and `requires_approval` are the
-  // server's, and the sentence is the server's too — twice over, because a
+  // The deterministic checks. `requires_approval` is the server's, and so is
+  // whether it has been given; the sentence is the server's too — twice over, because a
   // manager's copy of it may name cost where a salesperson's may not.
   for (const e of intel?.exceptions ?? []) {
     if (e.severity === "INFO") continue;
@@ -148,7 +186,7 @@ export function problemsFor(
         fix: { kind: "set-price", price: line.recommended },
       });
     }
-    if (canFix && e.requires_approval && !opts.approvalPending) {
+    if (canFix && e.requires_approval && approval === "needed") {
       fixes.push({
         label: "Ask for approval",
         fix: { kind: "ask-approval", reasonCode: e.code, reason: e.title },
@@ -156,12 +194,15 @@ export function problemsFor(
     }
     out.push({
       key: `${line.id}:${e.code}`,
-      tone: e.severity === "CRITICAL" ? "bad" : "warn",
+      tone: e.severity === "CRITICAL" && approval !== "granted" ? "bad" : "warn",
       title: e.title,
       detail: [(opts.mgmt && e.manager_detail) || e.detail,
-               opts.approvalPending ? "Asked for — waiting on an answer." : null]
+               e.requires_approval && approval === "waiting"
+                 ? "Asked for — waiting on an answer." : null,
+               e.requires_approval && approval === "granted"
+                 ? "Approved at this rate — it can go out." : null]
         .filter(Boolean).join(" "),
-      blocking: Boolean(intel?.blocking) && e.requires_approval,
+      blocking: e.requires_approval && (approval === "needed" || approval === "waiting"),
       fixes,
     });
   }
@@ -209,13 +250,14 @@ export interface Blocker {
  *  seven things to do when there are three rows to look at is the summary bar
  *  arguing with the grid.
  *
- *  The gate is the server's answer and outranks anything derived here — it is
- *  added as its own blocker when it refuses for a reason the lines do not
- *  already say. */
+ *  The gate is the server's answer and outranks anything derived here. Which
+ *  prices still need signing is its list, not a count of the ones that would
+ *  need it if nobody had answered; and it is added as its own blocker when it
+ *  refuses for a reason the lines do not already say. */
 export function blockersFor(
   quote: Quote,
   intel: Record<string, LineIntelligence>,
-  gateBlockedReason: string | null,
+  gate: QuoteGate | null,
 ): Blocker[] {
   const out: Blocker[] = [];
   const n = (count: number, one: string, many: string) =>
@@ -239,16 +281,19 @@ export function blockersFor(
     out.push({ key: "reading", text: n(proposed, "reading to check", "readings to check") });
   }
 
-  const needsApproval = quote.lines.filter((l) => intel[l.id]?.blocking).length;
+  const needsApproval = quote.lines.filter((l) => {
+    const standing = approvalStanding(l.id, intel[l.id], gate);
+    return standing === "needed" || standing === "waiting";
+  }).length;
   if (needsApproval) {
     out.push({
       key: "approval",
       text: n(needsApproval, "price needs signing off", "prices need signing off"),
     });
-  } else if (gateBlockedReason) {
+  } else if (gate && !gate.can_submit && gate.blocked_reason) {
     // The gate refused for something the lines above do not account for. Its
     // own sentence, verbatim: it is the only one that knows why.
-    out.push({ key: "gate", text: gateBlockedReason });
+    out.push({ key: "gate", text: gate.blocked_reason });
   }
 
   if (quote.missingFields.length) {

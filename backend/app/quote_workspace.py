@@ -31,11 +31,10 @@ from __future__ import annotations
 
 import logging
 import uuid
-from dataclasses import dataclass
 from datetime import timedelta
 from decimal import Decimal
 from types import SimpleNamespace
-from typing import Any, Optional
+from typing import Any, Iterable, Optional
 
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
@@ -43,6 +42,8 @@ from sqlalchemy.orm import Session
 
 from . import approvals, clock, memberships, quote_fields
 from .commercial import quote_service
+from .commercial.config import CommercialThresholds
+from .commercial.policy import load_for_org
 from .domain import models
 from .domain.enums import ApprovalKind, ApprovalStatus, QuoteDocumentWriteState, Role
 from .domain.origin import Companies
@@ -149,9 +150,9 @@ def _mint(session: Session, org: str, *, user_id: Optional[str],
             # prevent.
             done = _promoted(session, org, form_draft_id) if form_draft_id else None
             if done is not None:
-                return _to_quote(done)
+                return _to_quote(done, load_for_org(session, org))
             continue
-        return _to_quote(row)
+        return _to_quote(row, load_for_org(session, org))
     raise RuntimeError(
         f"could not mint a quote number for {org} after {_MINT_ATTEMPTS} attempts")
 
@@ -186,9 +187,9 @@ def load(session: Session, org: str, quote_id: str,
     """
     row = _row(session, org, quote_id)
     if row is not None:
-        return _to_quote(row)
+        return _to_quote(row, load_for_org(session, org))
     form = _form_row(session, org, quote_id, user_id)
-    return None if form is None else _to_unsaved(form)
+    return None if form is None else _to_unsaved(form, load_for_org(session, org))
 
 
 def save(session: Session, quote: Quote, user_id: Optional[str]) -> None:
@@ -258,62 +259,63 @@ def delete(session: Session, org: str, quote_id: str,
     return True
 
 
-@dataclass(frozen=True)
-class LineCostBasis:
-    """The two costs a quote line can hold, kept apart.
-
-    ``system`` is what the books returned for the item; ``custom`` is what a
-    person sourced for this deal. They are separate fields rather than one
-    resolved number because the assessment has to *say* which answered — a
-    cost with no traceable origin is what §1 forbids, and "a manager typed
-    it" and "a bill says so" are different claims about the same rupees.
-    """
-
-    system: Optional[Decimal] = None
-    custom: Optional[Decimal] = None
-
-
-def line_cost_basis(session: Session, org: str, quote_id: str,
-                    line_id: str) -> LineCostBasis:
-    """Both of one quote line's costs, in one load.
-
-    One accessor rather than two, because the callers read them together and
-    ``load`` walks the whole quote: a second call per line doubles that on a
-    forty-line assessment to answer half a question.
-    """
-    quote = load(session, org, quote_id)
-    if quote is None:
-        return LineCostBasis()
-    line = next((row for row in quote.lines if row.id == line_id), None)
-    if line is None:
-        return LineCostBasis()
-    return LineCostBasis(system=_money(line.cost), custom=_money(line.customCost))
-
-
 def _money(value: Optional[float]) -> Optional[Decimal]:
     # `Decimal(str(...))` rather than `Decimal(float)`: money is Decimal (§1),
     # and the binary-float detour is how 420.0 becomes 419.99999999999994.
     return None if value is None else Decimal(str(value))
 
 
-def line_cost(session: Session, org: str, quote_id: str,
-              line_id: str) -> Optional[Decimal]:
-    """The landed cost this server already holds against one quote line.
+# ── what the approval rule reads ─────────────────────────────────────────────
+def line_input(ln: Line) -> quote_service.QuoteLineInput:
+    """One saved line, as the assessment and the approval rule read it.
 
-    Read by the assessment path so the gate is judging the same cost the
-    grid is showing. One accessor rather than the same lookup in the
-    approvals router and the quote-intelligence router, because "where does
-    a quote line's cost come from" is exactly the question that had two
-    answers in the first place.
+    The only place a ``Line`` becomes one. The send built its own and left the
+    costs out, the approval request built another from what the browser posted,
+    and the screen's assessment a third — so the three judged one line on three
+    different costs and disagreed about whether it needed signing.
 
-    Server-held, never requester-supplied: the cost arrived from the books at
-    intake and lives in the row, so passing it into an assessment is not the
-    same thing as trusting a number in a request body.
-
-    ``org`` is enforced: this returns a *cost*, and a caller naming another
-    tenant's ``quote_id`` must read exactly what an unknown id reads — ``None``.
+    Every cost here is server-held: the item's arrived from the books and a
+    hand-entered one was recorded through an endpoint that says who entered it.
+    Both, kept apart, because the assessment has to *say* which answered — "a
+    manager typed it" and "a bill says so" are different claims about the same
+    rupees. They belong to whoever holds this quote and to nobody who merely
+    names it; ``routers.quote_intelligence._inputs`` is where that is asked.
     """
-    return line_cost_basis(session, org, quote_id, line_id).system
+    return quote_service.QuoteLineInput(
+        line_id=ln.id,
+        # The code, matching what the screen's own assessment sends. The
+        # description is prose and, on an unresolved line, a status message.
+        product_ref=ln.supplyCode or ln.reqCode,
+        qty=Decimal(str(ln.reqQty)),
+        proposed_price=_money(ln.quoted),
+        family=ln.family,
+        item_master_cost=_money(ln.cost),
+        custom_cost=_money(ln.customCost),
+        custom_cost_from_desk=not ln.customCostRestricted)
+
+
+def approval_needs(session: Session, org: str, quotes: Iterable[Quote],
+                   ) -> dict[str, dict[str, quote_service.ApprovalNeed]]:
+    """Which lines of these quotes need a signature, as they stand now."""
+    return quote_service.approval_needs(
+        session, org, {q.id: [line_input(ln) for ln in q.lines] for q in quotes})
+
+
+def submission_block(session: Session, org: str, quote: Quote) -> Optional[str]:
+    """Why this quote may not go out yet, or None — the send's own answer.
+
+    What the send enforces, what the gate window shows beforehand and what the
+    list reports as readiness, all from the lines on the quote. One function, so
+    a button that is enabled is a button that works.
+    """
+    return approvals.block_reason(unsigned_lines(session, org, quote))
+
+
+def unsigned_lines(session: Session, org: str, quote: Quote) -> dict[str, str]:
+    """Which of its lines are holding it, for a screen that marks them."""
+    return approvals.unsigned_lines(
+        session, org, quote.id,
+        approval_needs(session, org, [quote]).get(quote.id, {}))
 
 
 def _row(session: Session, org: str, quote_id: str) -> Optional[models.QuoteDraft]:
@@ -325,8 +327,9 @@ def _row(session: Session, org: str, quote_id: str) -> Optional[models.QuoteDraf
     return row
 
 
-def _to_quote(row: models.QuoteDraft) -> Quote:
+def _to_quote(row: models.QuoteDraft, th: CommercialThresholds) -> Quote:
     return Quote(
+        thresholds=th,
         id=row.quote_id, customer=row.customer_name or "", number=row.number,
         organizationId=row.organization_id, connectionId=row.connection_id,
         customerId=row.customer_id or None, reference=row.reference or "",
@@ -379,7 +382,7 @@ def create_form(session: Session, org: str, *, user_id: Optional[str],
         lines=[], fields={}, created_at=clock.now(), updated_at=clock.now())
     session.add(row)
     session.flush()
-    return _to_unsaved(row)
+    return _to_unsaved(row, load_for_org(session, org))
 
 
 def _collect_empty_forms(session: Session, org: str,
@@ -431,7 +434,7 @@ def save_form(session: Session, org: str, form_id: str,
     """
     already = _promoted(session, org, form_id)
     if already is not None:
-        return _to_quote(already)
+        return _to_quote(already, load_for_org(session, org))
 
     row = _form_row(session, org, form_id, user_id)
     if row is None:
@@ -488,7 +491,7 @@ def _form_row(session: Session, org: str, form_id: str,
     return row
 
 
-def _to_unsaved(row: models.QuoteFormDraft) -> Quote:
+def _to_unsaved(row: models.QuoteFormDraft, th: CommercialThresholds) -> Quote:
     """The form as the working object, wearing no number.
 
     ``saved=False`` is a field rather than something a reader infers from an
@@ -496,6 +499,7 @@ def _to_unsaved(row: models.QuoteFormDraft) -> Quote:
     a consumer re-deriving that from the output shape would be guessing.
     """
     return Quote(
+        thresholds=th,
         id=row.form_draft_id, customer=row.customer_name or "", number="",
         organizationId=row.organization_id, connectionId=row.connection_id,
         customerId=row.customer_id or None, reference="",
@@ -665,7 +669,8 @@ def list_drafts(session: Session, org: str, *, user_id: str = "",
     policy = approvals.get_policy(session, org)
     defs = quote_fields.definitions_for(session, org)
     companies = Companies(session, org)
-    quotes = [_to_quote(row) for row in rows]
+    th = load_for_org(session, org)
+    quotes = [_to_quote(row, th) for row in rows]
     # Two documents per quote, usually the same row. ``newest`` is what the
     # last press left behind and is what readiness reads — it may be an
     # UNVERIFIED row with a reference and no number. ``sent`` is the newest
@@ -692,6 +697,7 @@ def list_drafts(session: Session, org: str, *, user_id: str = "",
     # the record joins through the newest ERP-channel document instead.
     records = quote_service.outcomes_of_record(
         session, org, human_by_quote.values(), written=sent_by_quote)
+    needs = approval_needs(session, org, quotes)
     out = []
     for row, quote in zip(rows, quotes):
         summary = quote.to_dict(False)["summary"]
@@ -710,7 +716,8 @@ def list_drafts(session: Session, org: str, *, user_id: str = "",
             "total": summary["grand"],
             "readiness": readiness(session, org, quote, policy,
                                    newest_by_quote[quote.id], defs,
-                                   record=records.get(quote.id)),
+                                   record=records.get(quote.id),
+                                   needs=needs.get(quote.id, {})),
             "ownerId": quote.ownerId,
             "owner": names.get(quote.ownerId or "", ""),
             "canEdit": (may_edit(quote, user_id=user_id, role=role, policy=policy)
@@ -742,7 +749,8 @@ def readiness(session: Session, org: str, quote: Quote,
               policy: models.OrgPolicy,
               newest: Optional[models.QuoteDocument],
               defs: Optional[list[models.QuoteFieldDefinition]] = None, *,
-              record: Optional[quote_service.OutcomeOfRecord] = None) -> str:
+              record: Optional[quote_service.OutcomeOfRecord] = None,
+              needs: Optional[dict[str, quote_service.ApprovalNeed]] = None) -> str:
     """What this draft is waiting on — one of ``READINESS``.
 
     A decided quote is waiting on nothing: ``record`` is its outcome of
@@ -752,8 +760,9 @@ def readiness(session: Session, org: str, quote: Quote,
     The same tests the send runs, in the same order: technical blockers and
     unpriced lines first (``store.blockers``, the unpriced check), then the
     organization's mandatory fields (``quote_fields.missing_required``), then
-    the customer, then the approval gate (``approvals.quote_submission_block`` with the screen's own
-    below-floor lines, exactly as ``create_estimate`` passes them). A draft
+    the customer, then the approval gate (``submission_block``). ``needs`` is
+    that gate's own input for this quote, passed by the list because it reads
+    every draft's in one pass; left out, it is read here. A draft
     this reports READY is one the send would accept; one it reports
     NEEDS_APPROVAL is one the send would refuse with 403. "Approved" is not a
     state of its own here because it is not one for the send either: an
@@ -785,13 +794,9 @@ def readiness(session: Session, org: str, quote: Quote,
         return "UNVERIFIED_SEND"
     if newest is not None and newest.fingerprint == store.priced_fingerprint(quote):
         return "SENT"
-    if not policy.require_approval_for_quotes:
-        return "READY"
-    blocked = approvals.quote_submission_block(
-        session, org, quote.id,
-        also_requiring={ln.id: ln.reqCode
-                        for ln in quote.lines if ln.economics().below_floor})
-    if not blocked:
+    if needs is None:
+        needs = approval_needs(session, org, [quote]).get(quote.id, {})
+    if not approvals.quote_submission_block(session, org, quote.id, needs):
         return "READY"
     pending = session.scalar(
         select(func.count()).select_from(models.ApprovalRequest).where(

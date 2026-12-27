@@ -50,8 +50,10 @@ import Tooltip from "@mui/material/Tooltip";
 import Typography from "@mui/material/Typography";
 import DeleteOutlineOutlined from "@mui/icons-material/DeleteOutlineOutlined";
 
+import type { QuoteGate } from "../intelligence";
 import type { Line, LineIntelligence } from "../types";
-import { problemsFor, type Fix, type LineProblem, type ProblemTone } from "./lineProblems";
+import { approvalStanding, problemsFor, type Fix, type LineProblem, type ProblemTone }
+  from "./lineProblems";
 import { relTone } from "../rel";
 import { money } from "../money";
 import { formatDate } from "../when";
@@ -490,7 +492,7 @@ export function LineGrid({
   readOnly = false,
   systemShort,
   intel,
-  approvalPendingFor,
+  gate = null,
   selectedIds,
   onSelectionChange,
   onOpen,
@@ -510,9 +512,9 @@ export function LineGrid({
    *  ERP. */
   systemShort: string;
   intel: Record<string, LineIntelligence>;
-  /** Whether an approval has already been asked for on this line, so the strip
-   *  says it is waiting instead of offering to ask a second time. */
-  approvalPendingFor?: (lineId: string) => boolean;
+  /** The send's own answer about this quote: which prices are still waiting
+   *  for a signature. Null until it arrives. */
+  gate?: QuoteGate | null;
   selectedIds: string[];
   onSelectionChange: (ids: string[]) => void;
   onOpen: (id: string) => void;
@@ -564,10 +566,10 @@ export function LineGrid({
       cost: intel[l.id]?.economics?.unit_cost ?? l.economics?.cost ?? null,
       problems: problemsFor(l, intel[l.id], {
         mgmt, systemShort, readOnly,
-        approvalPending: approvalPendingFor?.(l.id) ?? false,
+        approval: approvalStanding(l.id, intel[l.id], gate),
       }),
     })),
-    [lines, intel, mgmt, systemShort, readOnly, approvalPendingFor],
+    [lines, intel, mgmt, systemShort, readOnly, gate],
   );
 
   const columns = useMemo<ColDef<Row>[]>(() => [

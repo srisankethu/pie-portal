@@ -66,6 +66,7 @@ _SEVERITY_RANK = {CRITICAL: 0, WARNING: 1, INFO: 2}
 
 # Stable codes — persisted in quote decision snapshots.
 NEGATIVE_MARGIN = "NEGATIVE_MARGIN"
+NO_CHARGE = "NO_CHARGE"
 BELOW_MIN_MARGIN = "BELOW_MIN_MARGIN"
 BELOW_MARGIN_FLOOR = "BELOW_MARGIN_FLOOR"
 BELOW_LAST_PRICE = "BELOW_LAST_PRICE"
@@ -78,6 +79,11 @@ NO_COST_BASIS = "NO_COST_BASIS"
 NO_PRICE_SET = "NO_PRICE_SET"
 NEW_RELATIONSHIP = "NEW_RELATIONSHIP"
 THIN_HISTORY = "THIN_HISTORY"
+
+#: The rules that mean the price does not cover what the item costs. Read by
+#: ``approvals.authority_for`` through ``below_cost``: selling at a loss is the
+#: owner's decision, and giving an item away is a loss whatever it cost.
+BELOW_COST_CODES = frozenset({NEGATIVE_MARGIN, NO_CHARGE})
 
 #: Substituted for the cost-derived rules when the recipient may not see cost.
 #: Not a rule anything here evaluates — see ``quote_service.project``.
@@ -165,8 +171,18 @@ def evaluate(
     metrics: Optional[RelationshipMetrics],
     benchmark: Optional[ItemBenchmark],
     th: CommercialThresholds,
+    review_needs_approval: bool = False,
 ) -> list[QuoteException]:
-    """Run every rule, then rank. Pure; identical inputs give an identical list."""
+    """Run every rule, then rank. Pure; identical inputs give an identical list.
+
+    ``review_needs_approval`` is ``OrgPolicy.require_approval_below_review_floor``
+    — whether a line under the *review* floor needs a signature or only a
+    second look. It arrives as an argument rather than inside ``th`` because it
+    is not a threshold: adding it to the dataclass would move every stamp this
+    platform has ever written to say something about none of them. The exception
+    it changes records the answer in its own ``inputs``, so a snapshot still
+    explains itself.
+    """
     refs = by_code(references)
     found: list[QuoteException] = []
     tol = Decimal(str(th.quote_price_tolerance_pct))
@@ -214,11 +230,27 @@ def evaluate(
     price = proposed_price
     line_value = price * qty
 
+    if price <= _ZERO:
+        # Before the cost rules, and instead of them. They sit behind "is there
+        # a cost", so an item nobody has costed went out at ₹0 with nothing
+        # said — the guard was wrapped around the objection rather than around
+        # the arithmetic. No cost is needed to know that nothing is not enough.
+        #
+        # ``boundary_refs`` is empty because the boundary is zero for every
+        # item: there is nothing for a caller to find by walking to it.
+        found.append(QuoteException(
+            code=NO_CHARGE, severity=CRITICAL,
+            title="This line is priced at nothing",
+            detail=("At this price the goods are given away. It needs approval "
+                    "before it can go out."),
+            impact_data_class=RESTRICTED, requires_approval=True, policy=True,
+            inputs={"quoted": float(price), "qty": float(qty)}))
+
     # ── cost-based rules ────────────────────────────────────────────────────
     # Valid regardless of how thin the sales history is: they depend on today's
     # cost and today's price, not on a trend.
-    if unit_cost is not None and unit_cost > _ZERO:
-        margin = float((price - unit_cost) / price) if price > _ZERO else None
+    elif unit_cost is not None and unit_cost > _ZERO:
+        margin = float((price - unit_cost) / price)
         floor_ref = refs.get(MIN_MARGIN_PRICE)
         to_floor = (_shortfall(floor_ref.value, price, qty)
                     if floor_ref is not None else None)
@@ -241,7 +273,7 @@ def evaluate(
                 # needs no knowledge of any policy parameter to interpret.
                 boundary_refs=frozenset({COST_BASIS}),
                 inputs={"quoted": float(price), "qty": float(qty)}))
-        elif margin is not None and margin < th.min_margin:
+        elif margin < th.min_margin:
             found.append(QuoteException(
                 code=BELOW_MIN_MARGIN, severity=CRITICAL,
                 title="Below the approval floor for this item",
@@ -256,7 +288,7 @@ def evaluate(
                 policy=True,
                 boundary_refs=frozenset({COST_BASIS, MIN_MARGIN_PRICE}),
                 inputs={"quoted": float(price), "qty": float(qty)}))
-        elif margin is not None and margin < th.margin_floor:
+        elif margin < th.margin_floor:
             # Measured against the *review* floor, not the approval floor —
             # against the latter the gap is zero by construction (the price
             # already clears it), and the exception would be suppressed as
@@ -268,15 +300,20 @@ def evaluate(
                 code=BELOW_MARGIN_FLOOR, severity=WARNING,
                 title="Thin on this line",
                 detail=("This price is below the level the business normally "
-                        "reviews. It can go out, but it will be looked at."),
+                        "reviews. "
+                        + ("It needs approval before it can go out."
+                           if review_needs_approval else
+                           "It can go out, but it will be looked at.")),
                 manager_detail=(f"Margin {_pct(margin)} against a "
                                 f"{_pct(th.margin_floor)} review floor on a "
                                 f"{th.money(line_value)} line — "
                                 f"{th.money(to_review)} short."),
                 impact_amount=to_review, impact_data_class=RESTRICTED,
-                reference_code=MARGIN_FLOOR_PRICE, policy=True,
+                reference_code=MARGIN_FLOOR_PRICE,
+                requires_approval=review_needs_approval, policy=True,
                 boundary_refs=frozenset({COST_BASIS, MARGIN_FLOOR_PRICE}),
-                inputs={"quoted": float(price), "qty": float(qty)}))
+                inputs={"quoted": float(price), "qty": float(qty),
+                        "review_needs_approval": review_needs_approval}))
 
     # ── this customer's own past prices ─────────────────────────────────────
     last = refs.get(LAST_PRICE_PAID)

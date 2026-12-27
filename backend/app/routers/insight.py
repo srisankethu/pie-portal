@@ -1382,14 +1382,7 @@ def _scoped_outcomes(session: Session, org: str, principal: Principal,
 
 def _latest_lines(session: Session, org: str,
                   quote_ids: list[str]) -> dict[str, list[models.QuoteDecision]]:
-    """The last snapshot of each line, per quote.
-
-    ``quote_decisions`` is append-only, so a line re-priced three times has
-    three rows and the customer answered the third. Taking the latest is not
-    discarding the earlier ones — they stay in the audit trail, where the
-    negotiation is the point; they are simply not the price that was accepted
-    or refused, and summing all three would triple that line's value.
-    """
+    """The last snapshot of each line, per quote — ``quote_service.latest_per_line``."""
     if not quote_ids:
         return {}
     rows = session.scalars(
@@ -1397,11 +1390,8 @@ def _latest_lines(session: Session, org: str,
         .where(models.QuoteDecision.organization_id == org,
                models.QuoteDecision.quote_id.in_(quote_ids))
         .order_by(models.QuoteDecision.created_at)).all()
-    latest: dict[tuple[str, str], models.QuoteDecision] = {}
-    for row in rows:
-        latest[(row.quote_id, row.quote_line_id)] = row
     out: dict[str, list[models.QuoteDecision]] = {}
-    for (quote_id, _line), row in latest.items():
+    for (quote_id, _line), row in quote_service.latest_per_line(rows).items():
         out.setdefault(quote_id, []).append(row)
     return out
 

@@ -42,7 +42,9 @@ the one that goes the other way: run on a schedule, it sends what has arrived
 since the last time it sent anything and stamps those rows, so an enquiry is
 announced once and a run with nothing new says nothing at all. The stamp is
 ``notified_at`` and it is written only after a delivery succeeded — what a
-failed webhook loses is an announcement, never an enquiry.
+failed webhook loses is an announcement, never an enquiry. The same run
+announces a customer's own request for a plan (``PlanChangeRequest``): they were
+told whoever runs this will be in touch, and that person has to hear of it.
 """
 from __future__ import annotations
 
@@ -55,7 +57,7 @@ from typing import Optional
 from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
-from . import clock, mailer, onboarding
+from . import clock, entitlements, mailer, onboarding
 from .domain import models
 
 log = logging.getLogger("pie_portal.contact")
@@ -213,7 +215,8 @@ def unemailed(session: Session) -> list[models.ContactRequest]:
 
 
 def mark_announced(session: Session,
-                   rows: list[models.ContactRequest]) -> None:
+                   rows: list[models.ContactRequest] | list[models.PlanChangeRequest],
+                   ) -> None:
     """Stamp the rows an alert actually delivered.
 
     One timestamp for the batch rather than one per row: they were announced by
@@ -252,6 +255,37 @@ def alert_text(rows: list[models.ContactRequest], *, waiting: int) -> str:
             lines.append(trimmed)
     lines.append(f"\n{waiting} waiting for a reply in total.")
     return "\n".join(lines)
+
+
+def plan_request_text(session: Session, row: models.PlanChangeRequest) -> str:
+    """One customer asking for a plan, as an operator needs it to answer."""
+    org = session.get(models.Organization, row.organization_id)
+    label = {tier.value: name for tier, name in entitlements.PLAN_LABEL.items()}
+    lines = [f"{org.name if org else row.organization_id} asks for "
+             f"{label.get(row.requested_plan, row.requested_plan)}",
+             f"on {label.get(row.plan_at_request, row.plan_at_request)} · "
+             + " · ".join(filter(None, [_asker(session, row), row.request_id]))]
+    if row.note:
+        lines.append(row.note)
+    return "\n".join(lines)
+
+
+def _asker(session: Session, row: models.PlanChangeRequest) -> str:
+    user = session.get(models.User, row.requested_by)
+    return user.email if user else ""
+
+
+def plan_request_email(session: Session,
+                       row: models.PlanChangeRequest) -> mailer.EmailMessage:
+    """The same words by mail, answerable with reply."""
+    text = plan_request_text(session, row)
+    return {
+        "to": mailer.recipients(),
+        "subject": f"Plan request — {text.splitlines()[0]}",
+        "html": f'<div style="white-space:pre-line">{html.escape(text)}</div>',
+        "text": text,
+        "reply_to": _asker(session, row),
+    }
 
 
 # ── telling one person, by email, that one enquiry arrived ───────────────────
@@ -473,9 +507,12 @@ def _alert(session: Session, *, mark_only: bool = False) -> int:  # pragma: no c
         for row in stale:
             row.notification_status = SKIPPED
         mark_announced(session, fresh)
+        asks = entitlements.unannounced_requests(session)
+        mark_announced(session, asks)
         session.commit()
         print(f"Marked {len(fresh)} enquiries as already announced and "
-              f"{len(stale)} as already emailed. Nothing sent.")
+              f"{len(stale)} as already emailed, with {len(asks)} open plan "
+              f"requests. Nothing sent.")
         return 0
 
     # The email channel, independently: it has its own key, its own retry and
@@ -487,18 +524,32 @@ def _alert(session: Session, *, mark_only: bool = False) -> int:  # pragma: no c
         for row in unemailed(session):
             notify_one(session, row)
 
+    # A plan request has one stamp and not one per channel: whichever reaches
+    # somebody first is enough, and both are tried on the run that finds it.
+    asks = entitlements.unannounced_requests(session)
+    told = []
+    if mailer.configured():
+        told = [ask for ask in asks if mailer.select_sender().send(
+            plan_request_email(session, ask)).ok]
+
     # Read after the mail pass, not before: `notify_one` commits, and a list of
     # ORM rows collected either side of a commit is a list this function would
     # rather not be holding. The two channels share no state, so re-reading
     # costs one query and removes the question entirely.
     fresh = unannounced(session)
-    if not fresh:
+    mark_announced(session, told)
+    session.commit()
+    if not fresh and not asks:
         return 0
 
-    text = alert_text(fresh, waiting=len(pending(session)))
+    text = "\n\n".join(
+        ([alert_text(fresh, waiting=len(pending(session)))] if fresh else [])
+        + [plan_request_text(session, ask) for ask in asks])
     if not alerts.configured():
         # No destination. Print it and say so — a deployment that has not chosen
         # one must find that out, rather than running a silent job forever.
+        if not fresh and len(told) == len(asks):
+            return 0
         print(text)
         print("\nALERT_WEBHOOK is not set, so this was not sent anywhere and "
               "nothing was stamped. Set it, or pipe this command's output.",
@@ -511,8 +562,10 @@ def _alert(session: Session, *, mark_only: bool = False) -> int:  # pragma: no c
         return 0
 
     mark_announced(session, fresh)
+    mark_announced(session, asks)
     session.commit()
-    log.info("announced %d contact requests", len(fresh))
+    log.info("announced %d contact requests and %d plan requests",
+             len(fresh), len(asks))
     return 0
 
 

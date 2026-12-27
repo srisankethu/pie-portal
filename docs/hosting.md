@@ -410,7 +410,7 @@ first pull after that upgrade lists every window whole, once, at the cost of a
 The public site's demo-request form writes to `contact_requests`, and until this
 job existed the only thing standing between a buyer and silence was somebody
 remembering to run `python -m app.contact list`. This is the job that says an
-enquiry arrived.
+enquiry arrived, or that an owner has asked for a plan from inside the product.
 
 Set one variable in `.env.production`:
 

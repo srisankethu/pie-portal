@@ -314,8 +314,8 @@ deliberately never for a salesperson (a worry with no lever attached).
 until ≤3; then warning. After expiry the notice stays: the locked features are
 named from the server's lists, and "quoting, margin floors and approvals carry
 on — nothing was deleted." The owner-only button records a
-`PlanChangeRequest` (`POST /api/v1/entitlements`) which **grants nothing** — an
-operator decides via `python -m app.entitlements`; the button is then replaced
+`PlanChangeRequest` (`POST /api/v1/entitlements`) which **grants nothing** — the
+scheduled `python -m app.contact alert` tells an operator, who decides via `python -m app.entitlements`; the button is then replaced
 by "You asked to move to {plan} on {date}." Expiry is enforced server-side:
 the decisions/insight surfaces 403 with a plan-shaped message; the quote desk
 keeps working.

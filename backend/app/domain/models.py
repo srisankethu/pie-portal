@@ -608,6 +608,10 @@ class PlanChangeRequest(Base):
     requested_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_now)
     #: Anything the owner wanted to say — how many companies, when they need it.
     note: Mapped[str] = mapped_column(Text, default="")
+    #: When an operator was told. `ContactRequest.notified_at` says why it is
+    #: stamped only on a delivery that worked.
+    notified_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True)
 
     #: REQUESTED until an operator acts. Then APPLIED or DECLINED, with who and
     #: when. Never back to REQUESTED: a second ask is a second row.

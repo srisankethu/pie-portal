@@ -217,8 +217,8 @@ job.
   document.
 - ~~No notification.~~ **Done, and it is a job rather than a screen.**
   `python -m app.contact alert` sends what has arrived since it last said
-  anything and stamps those rows, so an enquiry is announced once and a quiet
-  run is silent. `docs/hosting.md` has the cron entry and the destinations. The
+  anything and stamps those rows, so an enquiry or an in-product plan request is
+  announced once and a quiet run is silent. `docs/hosting.md` has the cron entry and the destinations. The
   console makes the queue *visible*; that job is what makes it *noticed*, and
   the two are different problems — which is why the Enquiries tab now carries an
   **Alerted** column: a webhook broken for a week is a column of "not sent" and

@@ -676,6 +676,16 @@ def pending_request(session: Session,
         .limit(1)).first()
 
 
+def unannounced_requests(session: Session) -> list[models.PlanChangeRequest]:
+    """Every open request no operator has been told about, oldest first. A
+    decided one is left out: somebody read it to decide it."""
+    return list(session.scalars(
+        select(models.PlanChangeRequest)
+        .where(models.PlanChangeRequest.status == REQUESTED,
+               models.PlanChangeRequest.notified_at.is_(None))
+        .order_by(models.PlanChangeRequest.requested_at)))
+
+
 def request_plan_change(session: Session, organization_id: str, *,
                         requested_plan: PlanTier, requested_by: str,
                         note: str = "") -> models.PlanChangeRequest:

@@ -206,6 +206,7 @@ type Request = QuoteGate["requests"][number];
 function gate(over: Partial<QuoteGate> = {}): QuoteGate {
   return {
     quote_id: "q1", can_submit: true, blocked_reason: null, unsigned_line_ids: [],
+    waiting_line_ids: [],
     outcome: "DRAFT", requests: [], policy: { require_approval_for_quotes: true },
     ...over,
   };
@@ -250,11 +251,22 @@ describe("a line that has been signed", () => {
   });
 
   it("reads the last request on the line, not the first one ever raised", () => {
-    const both = gate({ unsigned_line_ids: ["l1"], can_submit: false,
+    const both = gate({ unsigned_line_ids: ["l1"], waiting_line_ids: ["l1"], can_submit: false,
                         requests: [request("REJECTED"), request("PENDING")] });
     expect(approvalRequestFor("l1", both)?.status).toBe("PENDING");
     expect(approvalStanding("l1", thin, both)).toBe("waiting");
     expect(approvalRequestFor("l2", both)).toBeNull();
+  });
+
+  // The answer on its way is about the line as it was. "Waiting" took the button
+  // to ask again away, and no answer to that request could have released it.
+  it("offers to ask again when the line changed after it was asked about", () => {
+    const stale = gate({ unsigned_line_ids: ["l1"], can_submit: false,
+                         requests: [request("PENDING")] });
+    const approval = approvalStanding("l1", thin, stale);
+    expect(approval).toBe("needed");
+    const [problem] = problemsFor(line({ quoted: 298, recommended: 361 }), thin, { ...OPTS, approval });
+    expect(problem.fixes.map((f) => f.label)).toContain("Ask for approval");
   });
 
   it("asks for nothing where the company does not ask for signatures", () => {

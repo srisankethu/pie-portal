@@ -1283,6 +1283,13 @@ def set_custom_cost(quote_id: str, line_id: str, body: SetCustomCostRequest,
             restricted=principal.is_manager_or_owner)
     except ValueError as e:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, str(e))
+    # A manager recording the cost nobody had can be what settles the line, and
+    # then the request about it has nothing left to answer.
+    needed = quote_workspace.approval_needs(
+        session, principal.organization_id, [q]).get(q.id, {})
+    approvals.release_if_no_longer_needed(
+        session, principal, quote_id=q.id, line_id=ln.id,
+        still_requires_approval=ln.id in needed)
     return _saved(session, principal, q)
 
 

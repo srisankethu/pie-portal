@@ -99,6 +99,9 @@ def _line(id_: str, code: str = "2001174", price: float | None = 500.0) -> Line:
     return Line(id=id_, raw=f"{code} x10", reqCode=code, reqDesc=code, reqQty=10,
                 rel="EXACT", supplyCode=code, candidates=[], outcome="OK",
                 semantics="EXACT", inBooks=True, listPrice=520.0, quoted=price,
+                # A healthy cost on record, because a line without one is held
+                # for a signature and these tests are about everything else.
+                cost=300.0,
                 priceSource="USER" if price is not None else "LIST")
 
 
@@ -943,6 +946,9 @@ def test_a_registry_customers_quote_sends_with_item_ids_from_the_master(client, 
     held = _line("L1", code="CNMG 120408-MP", price=None)
     held.inBooks, held.listPrice, held.itemId = None, None, None
     store._enrich_from_zoho(held, catalogue)
+    # This master carries no cost, and a line without one waits for a signature.
+    # Costed by a person here, so the send is what is under test.
+    held.customCost, held.customCostRestricted = 300.0, True
     held.quoted, held.priceSource = 480.0, "USER"
     _seed_lines(client, q["id"], held)
 
@@ -968,6 +974,7 @@ def test_a_registry_customers_quote_sends_with_item_ids_from_the_master(client, 
         absent = _line("L2", code="KCMT 090304 LF", price=None)
         absent.inBooks, absent.listPrice, absent.itemId = None, None, None
         store._enrich_from_zoho(absent, catalogue)
+        absent.customCost, absent.customCostRestricted = 200.0, True
         absent.quoted, absent.priceSource = 300.0, "USER"
         assert absent.status()["label"] == "NOT IN BOOKS"
         _seed_lines(client, q["id"], absent)
@@ -1278,9 +1285,18 @@ def test_readiness_follows_the_send_gates_own_order(client, owner):
         draft.customer = "Pitti"
         quote_workspace.save(s, draft, None)
         s.commit()
-    # No snapshot has judged this price and the line carries no cost, so the
-    # gate has nothing to hold it on — READY is the send's own answer here too.
     assert _readiness(client, owner, q["id"]) == "READY"
+
+    # The same line with no cost on record: nobody can say what it makes.
+    def _cost(value):
+        with client.Maker() as s:
+            draft = quote_workspace.load(s, ORG, q["id"])
+            draft.lines[0].cost = value
+            quote_workspace.save(s, draft, None)
+            s.commit()
+    _cost(None)
+    assert _readiness(client, owner, q["id"]) == "NEEDS_APPROVAL"
+    _cost(300.0)
 
     # Sent, for exactly this content.
     with client.Maker() as s:
@@ -1346,9 +1362,17 @@ def test_readiness_reports_the_approval_the_gate_is_waiting_on(client, owner):
         s.add(models.ApprovalRequest(
             organization_id=ORG, kind=ApprovalKind.QUOTE_LINE_PRICE.value,
             status=ApprovalStatus.PENDING.value, subject_id=q["id"],
-            subject_line_id="L1", requested_by_user_id="usr_owner"))
+            subject_line_id="L1", requested_by_user_id="usr_owner",
+            required_authority="MANAGER",
+            subject={"product_ref": ln.supplyCode, "qty": ln.reqQty,
+                     "quoted_unit_price": 310.0, "unit_cost": 300.0}))
         s.commit()
     assert _readiness(client, owner, q["id"]) == "AWAITING_APPROVAL"
+
+    # A request about the price before this one is not an answer on its way.
+    client.post(f"/api/v1/quotes/{q['id']}/lines/L1/price", json={"price": 305},
+                headers=owner)
+    assert _readiness(client, owner, q["id"]) == "NEEDS_APPROVAL"
 
 
 def test_readiness_is_ready_when_the_policy_does_not_require_approval(client, owner):

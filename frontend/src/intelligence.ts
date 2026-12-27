@@ -191,6 +191,10 @@ export interface QuoteGate {
   /** The lines still waiting for a signature, as they stand now. A line whose
    *  price was signed and then lowered is back on it. */
   unsigned_line_ids: string[];
+  /** The ones among them somebody has been asked to sign as they stand now. A
+   *  line changed after it was asked about is not on it: that answer, when it
+   *  comes, will not be about this line. */
+  waiting_line_ids: string[];
   outcome: string;
   /** The live approval requests on this quote.
    *

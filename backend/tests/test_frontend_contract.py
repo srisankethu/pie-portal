@@ -361,6 +361,19 @@ def test_the_browser_and_the_server_agree_what_an_own_book_candidate_is_called()
 # closes on, and the worklist row is the whole unanswered-quotes screen.
 
 @pytest.mark.requires_pie
+def test_the_settings_form_knows_every_kind_of_setting_the_server_serves():
+    """A kind the browser had not heard of fell to the rule for a plain ratio,
+    which refuses an empty box — and the two settings that kind was made for are
+    the two that start out empty. So the whole form refused to save."""
+    from app.commercial import policy
+
+    source = _COMMENTS.sub("", PLATFORM_TYPES_TS.read_text())
+    declared = re.search(r"export type PolicyKind\s*=([^;]+);", source)
+    assert declared, "PolicyKind is not where this test looks for it"
+    assert ({policy._kind(name) for name in policy.EDITABLE}
+            == set(re.findall(r'"(\w+)"', declared.group(1))))
+
+
 def test_the_send_answers_the_estimate_result_the_summary_bar_reads(client, mgmt_hdr, types):
     qid = _clean_quote(client, mgmt_hdr)
     sent = client.post(f"/api/v1/quotes/{qid}/estimate", headers=mgmt_hdr)

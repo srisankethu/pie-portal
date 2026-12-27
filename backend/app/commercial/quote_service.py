@@ -91,6 +91,12 @@ class QuoteLineInput:
     #: ``approval_rule.judged_cost``.
     custom_cost_from_desk: bool = False
 
+    @property
+    def desk_cost(self) -> Optional[Decimal]:
+        """The cost the desk typed, or ``None`` where it typed none."""
+        typed = self.custom_cost if self.custom_cost_from_desk else None
+        return typed if typed is not None and typed > _ZERO else None
+
 
 @dataclass
 class QuoteAssessment:
@@ -286,7 +292,7 @@ class ApprovalNeed:
 
     Everything an approval has to be *about* for it to count: signing one price
     for one quantity of one item, at the cost it was judged on, is not signing
-    the next version of any of them. See ``approvals.covers``.
+    the next version of any of them. See ``approvals.not_covered``.
     """
 
     line_id: str
@@ -296,6 +302,9 @@ class ApprovalNeed:
     price: Optional[Decimal]
     unit_cost: Optional[Decimal]
     below_cost: bool
+    #: The cost the desk typed on this line, whether or not it is the one the
+    #: line was judged on. ``approvals.not_covered`` says why it needs both.
+    desk_cost: Optional[Decimal] = None
 
 
 def approval_needs(
@@ -343,7 +352,8 @@ def approval_needs(
                 out.setdefault(quote_id, {})[ln.line_id] = ApprovalNeed(
                     line_id=ln.line_id, product_ref=ln.product_ref,
                     product_id=pid, qty=qty, price=ln.proposed_price,
-                    unit_cost=cost.unit_cost, below_cost=verdict.below_cost)
+                    unit_cost=cost.unit_cost, below_cost=verdict.below_cost,
+                    desk_cost=ln.desk_cost)
     return out
 
 

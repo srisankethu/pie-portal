@@ -183,6 +183,8 @@ def request_quote_line_approval(
         # The cost here is one the desk typed. Without this it sat in front of
         # the person signing under "Landed cost", as if a bill said so.
         "cost_desk_only": intel.cost_desk_only,
+        # What the desk had typed when it asked, for `approvals.not_covered`.
+        "desk_cost": float(ask.desk_cost) if ask.desk_cost is not None else None,
         "margin": econ.margin if econ else None,
         "line_revenue": (float(econ.line_revenue)
                          if econ and econ.line_revenue is not None else None),
@@ -283,6 +285,11 @@ def quote_gate(
         # Which lines, so the screen marks those and not every line whose price
         # would need signing if nobody had signed it.
         "unsigned_line_ids": sorted(unsigned),
+        # And which of those an open request would release if it were signed as
+        # it was asked. Not every one that has an open request: the line may
+        # have changed since.
+        "waiting_line_ids": sorted(
+            quote_workspace.waiting_lines(session, org, quote) if unsigned else ()),
         "outcome": outcome.status if outcome else QuoteOutcomeStatus.DRAFT.value,
         "requests": [approvals.to_dict(r, principal, policy, names) for r in rows],
         "policy": {

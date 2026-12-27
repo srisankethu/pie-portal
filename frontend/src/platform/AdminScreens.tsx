@@ -422,13 +422,19 @@ function num(v: unknown): number {
   return typeof v === "number" ? v : Number(v);
 }
 
+/** Stored as 0.24 and typed as 24, whether or not it may be left empty. */
+function isRatio(f: PolicyField): boolean {
+  return f.kind === "ratio" || f.kind === "optional_ratio";
+}
+
 /** A stored value rendered into the box the user types in.
  *
  * Ratios are the only kind that scale — a ratio is stored as 0.24 and typed as
  * 24. A day count that fell through to this branch was shown as "36500" for a
  * 365-day threshold, so the kinds are exhaustive here rather than defaulting. */
 function toInput(f: PolicyField): string {
-  if (f.kind === "ratio") return String(Math.round(num(f.value) * 10000) / 100);
+  if (f.kind === "optional_ratio" && f.value === null) return "";
+  if (isRatio(f)) return String(Math.round(num(f.value) * 10000) / 100);
   if (f.kind === "money") return String(num(f.value));
   if (f.kind === "days") return String(Math.round(num(f.value)));
   if (f.kind === "flag") return f.value ? "true" : "false";
@@ -446,13 +452,14 @@ function toFamilies(f: PolicyField | undefined): Families {
 function unitFor(f: PolicyField): string {
   // The symbol follows the organization's currency; it was "₹" regardless.
   if (f.kind === "money") return moneySymbol();
-  if (f.kind === "ratio") return PP_FIELDS.has(f.field) ? "pp" : "%";
+  if (isRatio(f)) return PP_FIELDS.has(f.field) ? "pp" : "%";
   if (f.kind === "days") return "days";
   return "";
 }
 
 /** "reset to 24%", "reset to ₹500", "reset to 365 days", "reset to off". */
 function resetLabel(f: PolicyField): string {
+  if (f.default === null) return "not set";
   if (f.kind === "flag") return f.default ? "on" : "off";
   const value = toInput({ ...f, value: f.default });
   const unit = unitFor(f);
@@ -582,7 +589,7 @@ function FloorBacktestPanel({ token, minMargin, marginFloor, ready }: {
 }
 
 
-function MarginPolicySection({
+export function MarginPolicySection({
   token,
   policy,
   fixed,
@@ -643,7 +650,7 @@ function MarginPolicySection({
     scalars.forEach((f) => {
       const raw = Number(draft[f.field]);
       if (!Number.isFinite(raw)) return;
-      out[f.field] = f.kind === "ratio" ? raw / 100 : raw;
+      out[f.field] = isRatio(f) ? raw / 100 : raw;
     });
     return out;
   }, [draft, scalars]);
@@ -701,6 +708,10 @@ function MarginPolicySection({
           patch.quantity_band_edges = edges.map((n) => Math.round(n));
         } else if (f.kind === "flag") {
           (patch as Record<string, unknown>)[f.field] = raw === "true";
+        } else if (f.kind === "optional_ratio" && raw.trim() === "") {
+          // Emptied on purpose: back to not decided. Sent as a number it would
+          // be 0%, which is a claim.
+          clear.push(f.field);
         } else {
           const n = Number(raw);
           if (!Number.isFinite(n)) throw new Error(`${f.label}: not a number.`);
@@ -708,7 +719,7 @@ function MarginPolicySection({
             throw new Error(`${f.label}: must be at least one day.`);
           }
           (patch as Record<string, unknown>)[f.field] =
-            f.kind === "ratio" ? n / 100
+            isRatio(f) ? n / 100
               : f.kind === "days" ? Math.round(n)
               : n;
         }
@@ -852,7 +863,7 @@ function MarginPolicySection({
                     id={`mp-${f.field}`}
                     className="input"
                     type={f.kind === "band_edges" ? "text" : "number"}
-                    step={f.kind === "ratio" ? "0.5" : "1"}
+                    step={isRatio(f) ? "0.5" : "1"}
                     // A day count has no fractional part and the spinner should
                     // not offer one.
                     min={f.kind === "days" ? 1 : undefined}

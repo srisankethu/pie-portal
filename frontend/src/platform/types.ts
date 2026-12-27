@@ -1604,6 +1604,9 @@ export interface ThresholdView {
  * rendered as a ratio reads "36500 %". */
 export type PolicyKind =
   | "ratio" | "money" | "days" | "flag" | "band_edges" | "family_margins"
+  /** A ratio the owner may not have decided yet. Its value is `null` and its box
+   *  is empty, which is an answer and not a mistake. */
+  | "optional_ratio"
   /** Owner-confirmed retained profit: (entity, financial year, amount) rows.
    *  Its own editor, like `family_margins` — a row is three values and one of
    *  them names a company, which no scalar control can express. */
@@ -1619,8 +1622,8 @@ export interface PolicyField {
   field: string;
   label: string;
   help: string;
-  value: number | boolean | number[] | Record<string, number> | RetainedPatRow[];
-  default: number | boolean | number[] | Record<string, number> | RetainedPatRow[];
+  value: number | boolean | number[] | Record<string, number> | RetainedPatRow[] | null;
+  default: number | boolean | number[] | Record<string, number> | RetainedPatRow[] | null;
   overridden: boolean;
   kind: PolicyKind;
 }

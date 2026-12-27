@@ -48,7 +48,7 @@ from .commercial.policy import load_for_org
 from .company import sales_tax_for
 from .config import settings
 from .domain import models
-from .domain.enums import (ApprovalKind, ApprovalStatus, QuoteDocumentWriteState,
+from .domain.enums import (QuoteDocumentWriteState,
                            QuoteOutcomeStatus, Role)
 from .domain.origin import Companies
 from .ingestion import connections as conn
@@ -408,6 +408,13 @@ def submission_block(session: Session, org: str, quote: Quote) -> Optional[str]:
 def unsigned_lines(session: Session, org: str, quote: Quote) -> dict[str, str]:
     """Which of its lines are holding it, for a screen that marks them."""
     return approvals.unsigned_lines(
+        session, org, quote.id,
+        approval_needs(session, org, [quote]).get(quote.id, {}))
+
+
+def waiting_lines(session: Session, org: str, quote: Quote) -> set[str]:
+    """Which of them somebody has been asked about, as the line now stands."""
+    return approvals.waiting_lines(
         session, org, quote.id,
         approval_needs(session, org, [quote]).get(quote.id, {}))
 
@@ -911,13 +918,8 @@ def readiness(session: Session, org: str, quote: Quote,
         needs = approval_needs(session, org, [quote]).get(quote.id, {})
     if not approvals.quote_submission_block(session, org, quote.id, needs):
         return "READY"
-    pending = session.scalar(
-        select(func.count()).select_from(models.ApprovalRequest).where(
-            models.ApprovalRequest.organization_id == org,
-            models.ApprovalRequest.kind == ApprovalKind.QUOTE_LINE_PRICE.value,
-            models.ApprovalRequest.subject_id == quote.id,
-            models.ApprovalRequest.status == ApprovalStatus.PENDING.value))
-    return "AWAITING_APPROVAL" if pending else "NEEDS_APPROVAL"
+    waiting = approvals.waiting_lines(session, org, quote.id, needs)
+    return "AWAITING_APPROVAL" if waiting else "NEEDS_APPROVAL"
 
 
 def _won(record: Optional[quote_service.OutcomeOfRecord]) -> bool:

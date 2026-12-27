@@ -182,7 +182,11 @@ export function QuoteIntelligence({
             * the state a salesperson is most exposed in, and it was the
             * thinnest sentence on the screen. Every field below was already
             * in the response; the client's own type dropped them. */}
-          {approvalStatus.status === "PENDING" && (
+          {approvalStatus.status === "PENDING" && approval === "needed" && (
+            <>Asked{approvalStatus.requested_at ? ` ${since(approvalStatus.requested_at)}` : ""}, and the
+              line has changed since. It needs asking for again.</>
+          )}
+          {approvalStatus.status === "PENDING" && approval !== "needed" && (
             <>
               Waiting on {approvalStatus.required_authority === "OWNER" ? "an owner" : "a manager"} to
               approve this price.

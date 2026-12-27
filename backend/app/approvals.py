@@ -212,7 +212,9 @@ def raise_request(
         # A returned request that is being resubmitted goes back to pending with
         # the new facts; the thread keeps the whole exchange.
         existing.subject = subject
-        existing.summary = summary
+        existing.title = title[:255]
+        existing.summary = summary[:1024]
+        existing.thresholds_version = thresholds_version
         existing.reason = reason or existing.reason
         existing.reason_code = reason_code or existing.reason_code
         existing.required_authority = required_authority.value
@@ -343,7 +345,8 @@ def _audit(session: Session, principal, request: models.ApprovalRequest,
 
 def release_if_no_longer_needed(session: Session, principal, *, quote_id: str,
                                 line_id: str, still_requires_approval: bool) -> None:
-    """Close an open request whose line has been re-priced back within policy.
+    """Close an open request whose line no longer needs one: re-priced back
+    within policy, or a manager has recorded the cost nobody had.
 
     Without this, a manager who says "try ₹150" and gets ₹150 is left with the
     request sitting in their queue forever: open, unanswerable, and quietly
@@ -359,7 +362,7 @@ def release_if_no_longer_needed(session: Session, principal, *, quote_id: str,
     request.status = ApprovalStatus.WITHDRAWN.value
     request.decided_at = datetime.now(timezone.utc)
     request.thread = list(request.thread or []) + [
-        _entry(principal, "WITHDRAWN", "Re-priced within policy — approval no "
+        _entry(principal, "WITHDRAWN", "Now within policy — approval no "
                                        "longer required")]
     session.flush()
 
@@ -428,7 +431,39 @@ def unsigned_lines(session: Session, org: str, quote_id: str,
     if not needs or not policy.require_approval_for_quotes:
         return {}
 
-    granted = {
+    asked = _last_asked(session, org, quote_id)
+    unsigned: dict[str, str] = {}
+    for need in needs.values():
+        label = need.product_ref or need.line_id
+        request = asked.get(need.line_id)
+        if request is None or request.status != ApprovalStatus.APPROVED.value:
+            unsigned[need.line_id] = label
+        elif (moved := not_covered(request, need, policy)) is not None:
+            unsigned[need.line_id] = f"{label} ({moved})"
+    return unsigned
+
+
+def waiting_lines(session: Session, org: str, quote_id: str,
+                  needs: Mapping[str, "ApprovalNeed"]) -> set[str]:
+    """The lines somebody is being asked to sign *as they now stand*.
+
+    A request that is open is not always about the line any more: a price moved,
+    or a cost was entered, after it was asked. Signing it would release nothing,
+    so a screen that said "waiting on an answer" was waiting for one that could
+    not help, with the button to ask again taken away.
+    """
+    policy = get_policy(session, org)
+    asked = _last_asked(session, org, quote_id) if needs else {}
+    return {need.line_id for need in needs.values()
+            if (request := asked.get(need.line_id)) is not None
+            and request.status == ApprovalStatus.PENDING.value
+            and not_covered(request, need, policy) is None}
+
+
+def _last_asked(session: Session, org: str, quote_id: str,
+                ) -> dict[str, models.ApprovalRequest]:
+    """The request that counts for each line of a quote: its latest."""
+    return {
         (r.subject_line_id or ""): r
         for r in session.scalars(select(models.ApprovalRequest).where(
             models.ApprovalRequest.organization_id == org,
@@ -436,16 +471,6 @@ def unsigned_lines(session: Session, org: str, quote_id: str,
             models.ApprovalRequest.subject_id == quote_id,
         ).order_by(models.ApprovalRequest.requested_at))
     }
-
-    unsigned: dict[str, str] = {}
-    for need in needs.values():
-        label = need.product_ref or need.line_id
-        request = granted.get(need.line_id)
-        if request is None or request.status != ApprovalStatus.APPROVED.value:
-            unsigned[need.line_id] = label
-        elif (moved := not_covered(request, need, policy)) is not None:
-            unsigned[need.line_id] = f"{label} ({moved})"
-    return unsigned
 
 
 def block_reason(unsigned: Mapping[str, str]) -> Optional[str]:
@@ -470,7 +495,15 @@ def not_covered(request: models.ApprovalRequest, need: "ApprovalNeed",
     * a different **item** under the same line is a different sale;
     * a different **quantity** is too — a price agreed for five hundred was
       agreed because it was five hundred;
-    * a higher **cost** means the margin somebody accepted is no longer there.
+    * a higher **cost** means the margin somebody accepted is no longer there,
+      and one that is now unknown means nobody can say whether it is.
+
+    A cost the **desk** typed is compared with what the desk had typed when it
+    asked, and any difference counts. It is not enough to ask whether the cost
+    the line is judged on rose: that is the higher of the desk's figure and the
+    one on record (``approval_rule.judged_cost``), so typing upwards until the
+    approval lapsed found the recorded cost exactly, on every line somebody had
+    asked about. Changed at all is a question whose answer the desk already has.
 
     Below cost it also has to have been *asked* of the right person: a request a
     manager could answer does not become the owner's signature because the cost
@@ -487,8 +520,11 @@ def not_covered(request: models.ApprovalRequest, need: "ApprovalNeed",
         return "item changed since approval"
     if _money(subject.get("qty")) != _money(need.qty):
         return "quantity changed since approval"
+    desk = _money(need.desk_cost)
+    if desk is not None and desk != _money(subject.get("desk_cost")):
+        return "terms changed since approval"
     cost, signed_cost = _money(need.unit_cost), _money(subject.get("unit_cost"))
-    if cost is not None and (signed_cost is None or cost > signed_cost):
+    if (cost is None) != (signed_cost is None) or (cost is not None and cost > signed_cost):
         return "terms changed since approval"
     if (authority_for(below_cost=need.below_cost, policy=policy) is ApprovalAuthority.OWNER
             and ApprovalAuthority(request.required_authority) is not ApprovalAuthority.OWNER):

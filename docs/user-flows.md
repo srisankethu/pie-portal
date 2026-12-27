@@ -1678,11 +1678,18 @@ on an open request is **Withdraw**. The quote's send button pre-reads the same
 gate the send enforces (`GET /api/v1/approvals/quotes/{id}/gate`). After
 CHANGES_REQUESTED, re-pricing and asking again **reuses the same request**
 (back to PENDING, thread appends RESUBMITTED) — no duplicate queue items.
+A line that changes *after* it was asked about — price lowered, quantity or
+item changed, a cost typed — stops reading "waiting" and offers to ask again:
+the answer on its way is about the line as it was (`waiting_line_ids` on the
+gate).
 **Branches.** Within policy at raise time → 400, nothing created · re-priced
-back within policy → the open request auto-withdraws ("no longer required") ·
+back within policy, or a manager records the cost nobody had → the open request
+auto-withdraws ("no longer required") ·
 approval granted then price lowered, quantity or item changed, or cost risen →
 the gate re-blocks ("price changed since approval" — an approval is for a price
-on a quantity of an item, not for a line) · opening someone else's
+on a quantity of an item, not for a line) · the desk types a different cost →
+re-blocks whatever the figure, because lapsing only above the cost on record
+would say what that cost is · opening someone else's
 request → 403; foreign org → 404 · withdrawing someone else's → 403.
 **Ends.** APPROVED (gate opens at that price) · REJECTED with note ·
 CHANGES_REQUESTED (resubmit) · WITHDRAWN (by hand or automatically) · refused

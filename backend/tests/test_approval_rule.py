@@ -496,6 +496,78 @@ def test_a_manager_recording_the_cost_settles_it_without_a_signature(client):
     _agree(client, qid, needs=False, price=500.0)
 
 
+def _type_cost(c, email, qid, cost, line_id="L1"):
+    r = c.post(f"/api/v1/quotes/{qid}/lines/{line_id}/cost", headers=_hdr(c, email),
+               json={"cost": cost})
+    assert r.status_code == 200, r.text
+
+
+def test_a_cost_typed_after_asking_has_to_be_asked_about(client):
+    """The manager's request went on saying the cost was not known, the desk's
+    screen went on saying "waiting", and signing it released nothing."""
+    qid = _quote(client, _line(price=500.0, cost=None))
+    rid = _ask(client, SALES, qid).json()["approval_request_id"]
+    assert _gate(client, qid)["waiting_line_ids"] == ["L1"]
+    assert _readiness(client, qid) == "AWAITING_APPROVAL"
+
+    _type_cost(client, SALES, qid, 100)
+    seen = _gate(client, qid)
+    assert (seen["unsigned_line_ids"], seen["waiting_line_ids"]) == (["L1"], [])
+    assert _readiness(client, qid) == "NEEDS_APPROVAL"
+
+    # The same request, now about the line as it stands.
+    assert _ask(client, SALES, qid).json()["approval_request_id"] == rid
+    assert _gate(client, qid)["waiting_line_ids"] == ["L1"]
+    subject = client.get(f"/api/v1/approvals/{rid}", headers=_hdr(client, MANAGER)
+                         ).json()["subject"]
+    assert (subject["unit_cost"], subject["cost_desk_only"]) == (100.0, True)
+    assert _decide(client, MANAGER, rid).status_code == 200
+    assert _gate(client, qid)["can_submit"] is True
+
+
+def test_a_manager_recording_the_cost_takes_the_request_off_the_queue(client):
+    qid = _quote(client, _line(price=500.0, cost=None))
+    rid = _ask(client, SALES, qid).json()["approval_request_id"]
+    _type_cost(client, MANAGER, qid, 100)
+    assert _gate(client, qid)["can_submit"] is True
+    row = client.get(f"/api/v1/approvals/{rid}", headers=_hdr(client, MANAGER)).json()
+    assert row["status"] == "WITHDRAWN"
+
+    # One that leaves the line below the floor settles nothing.
+    qid = _quote(client, _line(price=105.0, cost=None))
+    rid = _ask(client, SALES, qid).json()["approval_request_id"]
+    _type_cost(client, MANAGER, qid, 100)
+    row = client.get(f"/api/v1/approvals/{rid}", headers=_hdr(client, MANAGER)).json()
+    assert row["status"] == "PENDING"
+
+
+@pytest.mark.parametrize("signed", [False, True], ids=["asked", "signed"])
+@pytest.mark.parametrize("asked_with", [None, 60, 140])
+def test_typing_a_cost_does_not_find_the_one_on_record(client, asked_with, signed):
+    """An approval lapses when the cost behind it rises, and the cost behind it is
+    the higher of the desk's and the one on record. So typing upwards on a line
+    somebody had asked about found the recorded cost to the paisa."""
+    qid = _quote(client, _line(price=105.0))   # 100 on record
+    if asked_with:
+        _type_cost(client, SALES, qid, asked_with)
+    rid = _ask(client, SALES, qid).json()["approval_request_id"]
+    if signed:
+        assert _decide(client, OWNER, rid, note="ok").status_code == 200
+    seen = set()
+    for typed in (1, 59, 61, 99, 99.99, 100, 100.01, 101, 139, 141, 500):
+        _type_cost(client, SALES, qid, typed)
+        g = _gate(client, qid, SALES)
+        seen.add((g["can_submit"], g["blocked_reason"], tuple(g["unsigned_line_ids"]),
+                  tuple(g["waiting_line_ids"]), _readiness(client, qid)))
+    assert len(seen) == 1, seen
+
+    # And what it was asked with is still what it was asked with.
+    _type_cost(client, SALES, qid, asked_with)
+    seen = _gate(client, qid, SALES)
+    assert seen["can_submit"] is signed
+    assert seen["waiting_line_ids"] == ([] if signed else ["L1"])
+
+
 def test_the_desks_own_cost_does_not_find_the_margin_policy(client):
     """Typing a cost on an item with none on record and walking the price found
     ``cost/(1 - min_margin)`` for a cost the desk already knew — the margin, and

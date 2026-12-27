@@ -61,8 +61,8 @@ export interface LineProblem {
 
 /** Where one line stands with the approval it may need.
  *
- *  `needed` — somebody has to sign and nobody has been asked, or what was
- *  signed has since changed. `waiting` — asked, not answered. `granted` — signed
+ *  `needed` — somebody has to sign and nobody has been asked, or what was asked
+ *  or signed has since changed. `waiting` — asked, not answered. `granted` — signed
  *  at what the line says now. `none` — nothing to sign, or this company does not
  *  ask for signatures at all. */
 export type ApprovalStanding = "none" | "needed" | "waiting" | "granted";
@@ -91,7 +91,7 @@ export function approvalStanding(
   const unsigned = gate
     ? gate.unsigned_line_ids.includes(lineId)
     : Boolean(intel?.requires_approval);
-  if (unsigned) return last === "PENDING" ? "waiting" : "needed";
+  if (unsigned) return gate?.waiting_line_ids.includes(lineId) ? "waiting" : "needed";
   return intel?.requires_approval && last === "APPROVED" ? "granted" : "none";
 }
 

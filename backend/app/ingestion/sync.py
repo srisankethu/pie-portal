@@ -28,7 +28,7 @@ from dataclasses import dataclass, field, fields
 from datetime import date
 from typing import Any, Callable, Optional
 
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, select
 from sqlalchemy.orm import Session
 
 from ..clock import today as _clock_today
@@ -406,6 +406,8 @@ class SyncService:
         # `_resolve_product`. Per-service, because an id is only meaningful
         # inside the book that issued it.
         self._item_fetch_missed: set[str] = set()
+        # Kinds this run has a reason to list whole — see `_reopen_unplaced`.
+        self._relist: set[str] = set()
         # The repository writes on behalf of this connected company, so every
         # row it upserts carries where it came from. Without this the read
         # model keys customers and items on an external id alone, which is
@@ -508,6 +510,50 @@ class SyncService:
         # a name changed in the ERP has to reach the vault on the same pull that
         # changed it, or the vault becomes a stale second source of truth.
         self._secure_names()
+        self._reopen_unplaced()
+
+    def _reopen_unplaced(self) -> None:
+        """Have a held document read again once its customer or supplier is on
+        file.
+
+        The parties are listed once, at the start of a pull, so one created
+        while it runs is on a document before it is in that list. The header is
+        kept naming nobody, an invoice's sales lines are left out, and the
+        document is marked read: unless somebody edits it, nothing asks for it
+        again.
+
+        Asked of the rows, not remembered by the run that met it, so a document
+        any earlier pull left like this is found too. The id the source gave is
+        in the event log; the header has no column for it. One whose party
+        never arrives stays read, and costs this query and nothing else.
+        """
+        customer, vendor = (self.repo.get_customer_by_external,
+                            self.repo.get_vendor_by_external)
+        event = models.BusinessEvent
+        for kind, logged_as, table, party, key, on_file in (
+                ("invoice", "invoice", models.InvoiceDoc, "customer_id",
+                 "customer_external_id", customer),
+                ("bill", "bill", models.BillDoc, "vendor_id",
+                 "vendor_external_id", vendor),
+                ("vendorpayment", "vendor_payment", models.VendorPaymentDoc,
+                 "vendor_id", "vendor_external_id", vendor)):
+            rows = self.s.execute(
+                select(event.source_doc_id, event.payload)
+                .join(table, and_(
+                    table.organization_id == event.organization_id,
+                    table.connection_id == event.connection_id,
+                    table.external_ref == event.source_doc_id))
+                .where(event.organization_id == self.org,
+                       event.connection_id == self.connection_id,
+                       event.source_doc_type == logged_as,
+                       event.superseded_at.is_(None),
+                       getattr(table, party).is_(None))).all()
+            arrived = {doc_id for doc_id, payload in rows
+                       if payload.get(key) and on_file(payload[key]) is not None}
+            if arrived:
+                self.repo.forget_ingested(kind, arrived)
+                self._relist.add(kind)
+        self.s.flush()
 
     def _secure_names(self) -> None:
         """Vault the display names, degrading if the tenant key cannot be used.
@@ -1231,7 +1277,7 @@ class SyncService:
             self.report.windows_listed_in_full += 1
             return {}
         marks = {kind: mark for kind in self.INCREMENTAL_KINDS
-                 if kind in listing.kinds
+                 if kind in listing.kinds and kind not in self._relist
                  and (mark := self.repo.ingested_high_water(kind, listing))}
         # A source that has never heard of this is left alone — the fixture
         # source has no listing to short-circuit and no window to speak of.
@@ -1287,7 +1333,11 @@ class SyncService:
 
         Covered once is not enough either, so the run that vouches is asked for
         by name: ``finished_listing`` finds the last one that read this window
-        whole, and the mark is held to what *it* saw. ``covered_since`` still
+        whole, and the mark is held to what *it* saw. It saw no further than its
+        own last day. A document already raised and dated after that was not in
+        any listing, and its stamp is under the mark by the time its date comes
+        round, so a window reaching past that day is listed whole. In practice
+        that is the current one, once a day. ``covered_since`` still
         goes first because it answers something else — whether this connection
         lists incrementally at all. It reads only runs aimed at this one
         company, so a book pulled solely by "Sync every company" goes on being
@@ -1301,7 +1351,9 @@ class SyncService:
             start = getattr(source, "_cutoff", lambda: None)()
         if start is None or start < floor:
             return None
-        return self.repo.finished_listing(start)
+        listing = self.repo.finished_listing(start)
+        until = getattr(source, "_until", None) or date.max
+        return listing if listing is not None and until <= listing.until else None
 
     def _skipper(self, doc_type: str):
         """A predicate the source can use to avoid re-fetching known documents."""
@@ -1587,7 +1639,11 @@ class SyncService:
             except NormalizationError as e:
                 self.report.skip("invoice", ref, e.code, e.detail)
                 if e.code == "NO_LINES":
+                    # Read, and that is all there is to it: a document of
+                    # free-text lines has a header to keep and nothing to add.
                     self._replace_lines(held, [])
+                    self.repo.mark_ingested(
+                        "invoice", ref, str(raw.get("last_modified_time") or ""))
                 continue
             self._replace_lines(held, lines)
             by_line = {str(ln.get("line_item_id") or i): ln
@@ -1608,7 +1664,9 @@ class SyncService:
                             "document_date": t.date.isoformat(),
                             "line_value": float(t.line_revenue),
                             "fix": ("This customer is not in the contact list "
-                                    "this pull read. If they were merged or "
+                                    "this pull read. If they were added while "
+                                    "it ran, the next sync picks the sale up "
+                                    "by itself. If they were merged or "
                                     "deleted in Zoho, the invoice now points at "
                                     "a contact that no longer exists and needs "
                                     "reassigning there."),
@@ -1747,6 +1805,8 @@ class SyncService:
                 self.report.skip("bill", ref, e.code, e.detail)
                 if e.code == "NO_LINES":
                     self._replace_lines(held, [])
+                    self.repo.mark_ingested(
+                        "bill", ref, str(raw.get("last_modified_time") or ""))
                 continue
             self._replace_lines(held, lines)
             self._read_lines(ev.COST_LINE_RECORDED, "bill", ref, raw, lines)

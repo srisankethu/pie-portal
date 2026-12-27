@@ -87,7 +87,7 @@ from ..clock import aware as _aware, now as _now, today as _clock_today
 from ..config import settings
 from ..domain import models, spec
 from ..observability import logs
-from ..repositories import LISTED_NOTE
+from ..repositories import LISTED_NOTE, LISTED_UNTIL_NOTE
 
 log = logging.getLogger("pie_portal.sync_jobs")
 
@@ -336,7 +336,7 @@ def resolve_since(value: Optional[date]) -> date:
     the first call — and a run row that records "rolling window" cannot later
     say which months it actually read.
     """
-    return value or (date.today() - timedelta(days=settings.ZOHO_HISTORY_DAYS))
+    return value or (_clock_today() - timedelta(days=settings.ZOHO_HISTORY_DAYS))
 
 
 def _add_months(d: date, n: int) -> date:
@@ -355,7 +355,7 @@ def plan_windows(since: date, until: Optional[date] = None,
     Returns a single window when the range is short enough that slicing would
     cost more round trips than it saves.
     """
-    until = until or date.today()
+    until = until or _clock_today()
     if until < since:
         return [(since, since)]
 
@@ -778,7 +778,12 @@ def execute_sync(session: Session, run: models.SyncRun, *,
         targets = _sync_targets(session, org, connection_id)
         several = len(targets) > 1
 
-        windows = plan_windows(since)
+        # To the end of the business's own day. The server's is UTC, and until
+        # 05:30 in India that is yesterday: an invoice raised this morning is
+        # dated after the last window and is not listed.
+        org_row = session.get(models.Organization, org)
+        windows = plan_windows(since, _clock_today(
+            getattr(org_row, "timezone", None) or None))
         # Per company, because that is what the progress counter is counting.
         run.windows_total = len(windows) * len(targets)
         run.windows_done = 0
@@ -1019,6 +1024,7 @@ def execute_sync(session: Session, run: models.SyncRun, *,
                     kind for kind, whole in done.report.listings_finished.items()
                     if whole)
                 for done in services}
+            notes[LISTED_UNTIL_NOTE] = windows[-1][1].isoformat()
         # How each company's own pull ended. The run carries one status for all
         # of them, and that cannot say whose figures are the old ones.
         notes[COMPANIES_NOTE] = {
@@ -1186,14 +1192,22 @@ def execute_analysis(session: Session, run: models.SyncRun, organization_id: str
     # rebuilt here rather than on the next page load. The whole book, not the
     # customers the pull touched: every row is a trailing window ending on the
     # book's last sale, so one new sale moves all of them, and a customer who
-    # stopped buying is by definition never touched. Only the touched customers'
-    # findings go to the decision queue.
+    # stopped buying is by definition never touched. Only the findings about
+    # customers whose figures the pull moved go to the decision queue.
     phase("Recomputing customer × item metrics")
     with _isolated(session, "Recomputing customer × item metrics", notes):
         from ..commercial.compute import recompute as recompute_commercial
 
-        ci = recompute_commercial(
-            session, org, signals_for=set(customer_ids) if customer_ids else None)
+        # And the other customers of the items it moved: a corrected bill
+        # changes the margin of everybody who buys that item, and the bill
+        # names none of them.
+        moved = set(customer_ids or ())
+        if moved and product_ids:
+            moved.update(session.scalars(
+                select(models.SalesTxn.customer_id).distinct().where(
+                    models.SalesTxn.organization_id == org,
+                    models.SalesTxn.product_id.in_(product_ids))))
+        ci = recompute_commercial(session, org, signals_for=moved or None)
         run.signals_emitted += sum(ci.signals_by_type.values())
         notes["commercial"] = ci.to_dict()
 

@@ -24,6 +24,7 @@ from datetime import date, datetime, timedelta, timezone
 
 import dbsupport
 import pytest
+from app import clock
 from app.config import settings
 from app.domain import models
 from app.ingestion import jobs
@@ -186,7 +187,7 @@ class _Repo:
         What happens when one did not is the last section's subject."""
         now = datetime.now(timezone.utc)
         return FinishedListing(now, now, frozenset(
-            ("invoice", "bill", "customerpayment")))
+            ("invoice", "bill", "customerpayment")), date.max)
 
 
 #: The floor these tests run under. ``_source`` builds a window starting
@@ -203,6 +204,7 @@ def _svc(*, resume=True, incremental=True, marks=None, covered=COVERED):
     svc.incremental = incremental
     svc.repo = _Repo(marks or {}, covered)
     svc.source = None
+    svc._relist = set()
     svc.report = SyncReport(organization_id="o")
     return svc
 
@@ -438,7 +440,8 @@ ORG = "org_listing"
 CONN = "conn_sls"
 OTHER = "conn_ups"
 
-TODAY = date.today()
+#: The day a pull reads up to, which is the business's and not the server's.
+TODAY = clock.today()
 THIS_MONTH = TODAY.replace(day=1)
 LAST_MONTH = (THIS_MONTH - timedelta(days=1)).replace(day=1)
 
@@ -469,6 +472,10 @@ class _Book:
         self.allowance: float = float("inf")
         #: Called with (path, params) after a listing has been answered.
         self.after_listing = None
+        #: Who the contact list names, and who the supplier list does.
+        self.customers, self.vendors = ["c1"], ["v1"]
+        #: What a detail reply says differently from the list row it came from.
+        self.detail_says: dict = {}
         #: path -> exception, for a stage this book refuses outright.
         self.refuses: dict = {}
 
@@ -488,10 +495,10 @@ class _Book:
         if path in self.refuses:
             raise self.refuses[path]
         if path == "contacts":
-            if params.get("contact_type") != "customer":
-                return {}
-            return {"contacts": [{"contact_id": "c1", "contact_name": "Acme",
-                                  "status": "active"}]}
+            named = {"customer": self.customers, "vendor": self.vendors}.get(
+                params.get("contact_type"), [])
+            return {"contacts": [{"contact_id": c, "contact_name": f"Acme {c}",
+                                  "status": "active"} for c in named]}
         if path == "items":
             return {"items": [{"item_id": "i1", "name": "CNMG 120408",
                                "unit": "pcs", "status": "active"}]}
@@ -505,7 +512,7 @@ class _Book:
                 raise ZohoThrottleError(f"Zoho rate limited the pull at {path}")
             self.allowance -= 1
             self.details.append(path)
-            return {detail_key: dict(self.docs[head][doc_id])}
+            return {detail_key: {**self.docs[head][doc_id], **self.detail_says}}
         self.lists.append({"path": path, **params})
         rows = [r for r in self.docs[head].values()
                 if r["date"] >= params["date_start"]
@@ -772,6 +779,110 @@ def test_a_stage_that_failed_is_not_vouched_for_by_the_run_around_it(desk):
 
     assert run.status == "OK"
     assert run.notes[LISTED_NOTE] == {CONN: ["bill", "invoice"]}
+
+
+# ── documents that could not settle ─────────────────────────────────────────
+def test_a_post_dated_invoice_arrives_when_its_date_does(desk, monkeypatch):
+    """Raised today, dated next week. No listing asks past today, and by next
+    week its stamp is older than plenty this connection holds, so a listing
+    that stops at the newest of those never gets down to it."""
+    book = desk.books[CONN]
+    book.put("invoice", "now", TODAY, _ago(1))
+    book.put("invoice", "post-dated", TODAY + timedelta(days=5), _ago(5))
+    desk.sync()
+    assert set(desk.held("invoice")) == {"now"}
+
+    monkeypatch.setattr(jobs, "_clock_today",
+                        lambda tz=None: TODAY + timedelta(days=10))
+    assert desk.sync().status == "OK"
+    assert set(desk.held("invoice")) == {"now", "post-dated"}
+    assert book.details == ["invoices/now", "invoices/post-dated"], (
+        "the month was listed whole, and what is held not fetched again")
+
+
+@pytest.mark.parametrize("zone, last_day", [("Asia/Kolkata", date(2026, 8, 10)),
+                                            ("America/Chicago", date(2026, 8, 9))])
+def test_a_pull_reads_up_to_the_business_s_day_not_the_server_s(
+        desk, monkeypatch, zone, last_day):
+    """20:00 UTC on the 9th is 01:30 on the 10th in Mumbai, and an invoice
+    raised there that night is dated the 10th."""
+    desk.s.get(models.Organization, ORG).timezone = zone
+    desk.s.commit()
+    monkeypatch.setattr(clock, "now", lambda: datetime(
+        2026, 8, 9, 20, 0, tzinfo=timezone.utc))
+
+    desk.sync(since=date(2026, 8, 1))
+
+    assert {c["date_end"] for c in desk.books[CONN].lists
+            if c["path"] == "invoices"} == {last_day.isoformat()}
+
+
+@pytest.mark.parametrize("kind", ["invoice", "bill"])
+def test_a_document_is_read_again_once_its_party_is_on_file(desk, kind):
+    """The parties are listed first, so one created while the pull runs is on a
+    document and not in the list. The sale was left out, the invoice marked as
+    read, and no later pull asked for it again."""
+    book = desk.books[CONN]
+    party = {"invoice": "customer_id", "bill": "vendor_id"}[kind]
+    book.put(kind, "new", TODAY, _ago(20), amount=90000)
+    book.docs[_SHAPE[kind][0]]["new"][party] = "c9"
+    book.put(kind, "later", TODAY, _ago(18))
+    desk.sync()
+    table = {"invoice": models.InvoiceDoc, "bill": models.BillDoc}[kind]
+
+    def named(ref):
+        return getattr(desk.s.query(table).filter_by(external_ref=ref).one(), party)
+
+    assert named("later") and named("new") is None
+    desk.a_day_passes()
+
+    book.details.clear()
+    desk.sync()
+    assert book.details == [], "still nobody's: it costs nothing to go on waiting"
+
+    book.customers.append("c9")
+    book.vendors.append("c9")
+    desk.sync()
+    assert named("new")
+    assert book.details == [f"{_SHAPE[kind][0]}/new"]
+    if kind == "invoice":
+        assert {t.external_ref for t in desk.s.query(models.SalesTxn)} == {
+            "new:1", "later:1"}
+
+    desk.a_day_passes()
+    book.lists.clear()
+    desk.sync()
+    assert {c["sort_column"] for c in book.lists
+            if c["path"] == _SHAPE[kind][0]} == {"last_modified_time"}
+
+
+@pytest.mark.parametrize("kind", ["invoice", "bill"])
+def test_a_document_of_free_text_lines_is_read_once(desk, kind):
+    """Rent and freight. The header is money owed and is kept; with no line
+    that names an item there is nothing else to read, this time or the next."""
+    book = desk.books[CONN]
+    book.put(kind, "rent", TODAY, _ago(20))
+    del book.docs[_SHAPE[kind][0]]["rent"]["line_items"][0]["item_id"]
+    desk.sync()
+    assert "rent" in desk.held(kind)
+
+    book.details.clear()
+    desk.sync(incremental=False)
+    assert book.details == []
+
+
+def test_a_payment_is_not_fetched_again_for_a_stamp_its_detail_words_differently(desk):
+    """The next pull compares the list's stamp, so the list's is the one kept.
+    `_documents` learnt this for invoices and bills."""
+    book = desk.books[CONN]
+    book.put("customerpayment", "p1", TODAY, _ago(20))
+    book.detail_says = {"last_modified_time": _ago(19)}
+    desk.sync()
+    assert book.details == ["customerpayments/p1"]
+
+    book.details.clear()
+    desk.sync()
+    assert book.details == []
 
 
 # ── all companies at once ───────────────────────────────────────────────────

@@ -1908,8 +1908,10 @@ class ZohoApiSource(ZohoTransport):
                 "created_time": detail.get("created_time"),
                 "customer_id": str(detail.get("customer_id") or ""),
                 "date": detail.get("date"),
-                "last_modified_time": (detail.get("last_modified_time")
-                                       or row.get("last_modified_time")),
+                # The list's stamp, because that is what `skip` compares. See
+                # `_documents`.
+                "last_modified_time": (row.get("last_modified_time")
+                                       or detail.get("last_modified_time")),
                 "amount": detail.get("amount"),
                 "payment_mode": detail.get("payment_mode"),
                 "is_advance_payment": bool(detail.get("is_advance_payment")),
@@ -2150,8 +2152,8 @@ class ZohoApiSource(ZohoTransport):
                 "vendor_id": (str(source["vendor_id"]) if source.get("vendor_id")
                               else None),
                 "date": source.get("date"),
-                "last_modified_time": (source.get("last_modified_time")
-                                       or p.get("last_modified_time")),
+                "last_modified_time": (p.get("last_modified_time")
+                                       or source.get("last_modified_time")),
                 "amount": source.get("amount"),
                 "payment_mode": source.get("payment_mode"),
                 "reference_number": source.get("reference_number"),

@@ -195,7 +195,8 @@ here by session expiry with a notice).
    `replace` — Back never returns to the card.
 
 **Branches.** 5+ consecutive failures on a real account → 429 with exponential
-backoff (checked before the password) · unknown email / wrong password /
+backoff, never more than 15 minutes, which an owner's password reset ends
+(checked before the password) · unknown email / wrong password /
 inactive account / **no active membership anywhere** → one uniform 401
 "Incorrect email or password" · home membership ended but another exists →
 lands in the oldest remaining workspace · `must_change_password` →
@@ -1977,7 +1978,7 @@ shims, are mounted but are not flows and are not listed here.
 | GET | `/api/v1/admin/users` | manager/owner | List all members of the org (ended memberships included, greyed in UI); returns roles list and can_manage (true only for OWNER) |
 | POST | `/api/v1/admin/users` | owner | Add a member: create identity (409 if email exists anywhere) + membership; temporary password returned exactly once; must_change_password set |
 | PATCH | `/api/v1/admin/users/{user_id}` | owner | Change name/role/active(login)/member(this-org membership); refuses self role-change, self-deactivation, self-removal, and orphaning the last active… |
-| POST | `/api/v1/admin/users/{user_id}/reset-password` | owner | Issue a new temporary password (returned once), set must_change_password, and retire the account's existing sessions via password_changed_at |
+| POST | `/api/v1/admin/users/{user_id}/reset-password` | owner | Issue a new temporary password (returned once), set must_change_password, end any wait for failed sign-ins, and retire the account's existing sessions via password_changed_at |
 | PUT | `/api/v1/ai/active` | owner | Choose which provider runs the AI layer; empty string restores the deployment default; 400 if unusable |
 | GET | `/api/v1/ai/providers` | owner | BYOK view: active choice, environment provider, per-provider key-on-file/last-4 hint/model/env-key-present; plaintext key never returned |
 | PUT | `/api/v1/ai/providers/{provider}` | owner | Save/rotate an org API key (encrypted, write-only) and optional model; 404 unknown provider |

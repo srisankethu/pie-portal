@@ -37,9 +37,9 @@ from pydantic import BaseModel, Field, create_model, field_validator
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from .. import clock, approvals, erp_fields, memberships, quote_fields
+from .. import clock, approvals, erp_fields, memberships, quote_fields, tenancy
 from ..authz import (Principal, current_principal, open_session,
-                     require_manager_or_owner, require_owner,
+                     require_manager_or_owner, require_owner, reset_login_failures,
                      revoke_all_sessions, set_session_cookie)
 from ..commercial import policy as commercial_policy
 from ..db import get_session
@@ -188,7 +188,13 @@ def create_user(
     stored only as a hash. The account is flagged to change it at first sign-in.
     """
     email = body.email
-    if session.scalar(select(models.User).where(models.User.email == email)):
+    # As sign-up asks it, and with the answer it gave before row-level security
+    # hid the other company's user from this query.
+    taken = tenancy.email_registered(session, email)
+    if taken is None:
+        taken = session.scalar(
+            select(models.User).where(models.User.email == email)) is not None
+    if taken:
         raise HTTPException(http.HTTP_409_CONFLICT,
                             "An account already exists with that email")
 
@@ -340,6 +346,8 @@ def reset_password(
     # password because it may be compromised should not leave the compromised
     # session working.
     user.password_changed_at = clock.now()
+    # The wait was for guesses at the password this replaces.
+    reset_login_failures(user)
     session.flush()
     _audit_member(session, principal, audit.PASSWORD_RESET, user, {})
     log.info("password reset org=%s user=%s by=%s", principal.organization_id,

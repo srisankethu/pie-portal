@@ -327,3 +327,14 @@ def cost_basis_asof(costs: list[CostRow], as_of: date) -> Optional[CostRow]:
     applicable = [c for c in costs
                   if c.date <= as_of and Decimal(c.unit_cost) > 0]
     return applicable[-1] if applicable else None
+
+
+def only_placeholder_costs(costs: list[CostRow], as_of: date) -> bool:
+    """There are cost records at that date, and every one is a placeholder.
+
+    ``cost_basis_asof`` answers ``None`` for this and for no record at all. They
+    are put right differently — a bill to correct, a bill to enter — so whoever
+    reports the gap says which it is.
+    """
+    return (cost_basis_asof(costs, as_of) is None
+            and any(c.date <= as_of for c in costs))

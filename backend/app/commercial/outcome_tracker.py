@@ -376,7 +376,12 @@ def _product_price_and_cost(session: Session, snap: models.OutcomeSnapshot,
 
     costs = _cost_rows(session, snap.organization_id, snap.subject_entity_id, end)
     basis = agg.cost_basis_asof(costs, end)
-    if basis is None:
+    if agg.only_placeholder_costs(costs, end):
+        missing.append(
+            f"The cost on record by {end.isoformat()} is unreliable (zero or less, "
+            "which is a placeholder and not a price) — a margin computed from it would be "
+            "asserted on bad cost.")
+    elif basis is None:
         missing.append(
             f"No cost record on or before {end.isoformat()} for the product — "
             "a realised margin cannot be computed without a cost basis.")

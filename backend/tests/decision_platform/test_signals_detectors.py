@@ -282,6 +282,26 @@ def test_a_book_with_no_purchase_costs_says_so_rather_than_going_quiet():
         Withholding.NO_COST_ON_RECORD: coverage.considered}
 
 
+def test_a_cost_of_zero_is_reported_as_a_bad_cost_and_not_as_a_missing_one():
+    """One is put right by correcting a bill and the other by entering one.
+
+    A zero is skipped when the cost is looked up, so by itself the look-up
+    answers "nothing" for both.
+    """
+    sales, _ = margin_deterioration_product()
+    pid = sales[0].product_id
+    only_zero = [cost(pid, "2025-06-01", 10, 0, bill="b0")]
+    coverage = margin.examine(snap(sales=sales, costs=only_zero), TH, AS_OF)
+    assert coverage.withheld_counts() == {
+        Withholding.COST_NOT_RELIABLE: coverage.considered}
+
+    # Bought for the first time after the earlier period closed: truly no cost.
+    too_late = [cost(pid, AS_OF.isoformat(), 10, 70, bill="b1")]
+    coverage = margin.examine(snap(sales=sales, costs=too_late), TH, AS_OF)
+    assert coverage.withheld_counts() == {
+        Withholding.NO_COST_BASIS_IN_PERIOD: coverage.considered}
+
+
 def test_a_result_below_the_threshold_is_clear_and_not_withheld():
     """The good news has to be real news.
 

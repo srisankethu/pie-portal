@@ -54,10 +54,13 @@ from app.ingestion.errors import (IngestionError, SourceAuthError,
                                   SourceWriteUnknown)
 from app.ingestion.erp.transport import RestTransport
 from app.ingestion.normalize import (normalize_bill, normalize_invoice,
-                                     normalize_quote_document)
+                                     normalize_purchase_order,
+                                     normalize_quote_document, normalize_sales_order)
 from app.ingestion.sync import SyncService
 from app.repositories import ReadModelRepository
 from app.routers import connections as connections_router, platform_auth
+from app.state import events as ev
+from app.state.reducers.commitments import CommitmentsReducer
 from app.seed import SEED_PASSWORD, ensure_org_and_users
 
 ORG = "org_pie"
@@ -709,6 +712,91 @@ def test_a_reply_with_no_list_in_it_is_not_an_empty_book(client, read, monkeypat
     monkeypatch.setattr(client, "request", lambda *a, **k: {"message": "try later"})
     with pytest.raises(IngestionError, match="without a list"):
         list(read(client))
+
+
+class _PagedOData:
+    """Answers one listing the way each server documents: ``$top`` bounds the
+    whole answer and earns no next link, a preferred page size does."""
+
+    def __init__(self, count, *, cap=10_000, key="id"):
+        self._rows = [{key: str(n)} for n in range(count)]
+        self._cap = cap
+        self.calls = 0
+
+    def request(self, method, url, *, params=None, headers=None, **_k):
+        self.calls += 1
+        params = dict(params or {})
+        start = int(url.partition("#")[2] or params.get("$skip") or 0)
+        prefer = re.search(r"odata\.maxpagesize=(\d+)", (headers or {}).get("Prefer", ""))
+        size = min(int(params.get("$top") or self._cap), self._cap,
+                   int(prefer[1]) if prefer else self._cap)
+        body = {"value": self._rows[start:start + size]}
+        if start + size < len(self._rows) and (prefer or size == self._cap):
+            body["@odata.nextLink"] = f"{url.partition('#')[0]}#{start + size}"
+        return body
+
+
+def test_business_central_reads_past_its_first_page(monkeypatch):
+    """Cut at one page, the listing still ended as complete, and the sweep then
+    removed every live invoice it had not reached."""
+    server = _PagedOData(450)
+    client = dynamics365.BusinessCentralClient(tenant_id="t", client_id="c",
+                                               client_secret="s")
+    monkeypatch.setattr(client, "request", server.request)
+
+    src = dynamics365.BusinessCentralSource(client, "co")
+    assert len(list(src.list_invoices())) == 450
+    assert len(src.listed["invoice"]) == 450
+    assert server.calls == 3
+
+
+def test_prophet_21_reads_on_when_the_server_caps_a_page(monkeypatch):
+    client = prophet21.Prophet21Client(base_url="https://erp.example", username="u",
+                                       password="p")
+    monkeypatch.setattr(client, "request", _PagedOData(250, cap=100).request)
+    assert len(list(client.view("customer"))) == 250
+
+
+@pytest.mark.parametrize("connector, sale, purchase, still_open", [
+    ("netsuite", {"id": "1", "entity": "p1", "status": "Billed"},
+     {"id": "1", "entity": "p1", "status": "Fully Billed"},
+     {"status": "Pending Billing"}),
+    ("netsuite", {"id": "1", "entity": "p1", "status": "Sales Order : Closed"},
+     {"id": "1", "entity": "p1", "status": "Purchase Order : Closed"},
+     {"status": "Sales Order : Pending Fulfillment"}),
+    ("acumatica", {"OrderNbr": "1", "CustomerID": "p1", "Status": "Completed"},
+     {"OrderNbr": "1", "VendorID": "p1", "Status": "Closed"},
+     {"Status": "Invoiced"}),
+    ("prophet21", {"order_no": "1", "customer_id": "p1", "completed": "Y"},
+     {"po_no": "1", "supplier_id": "p1", "complete": "Y"},
+     {"completed": "N", "complete": "N"}),
+])
+def test_a_finished_order_is_not_counted_as_open(
+        connector, sale, purchase, still_open):
+    """Each system says it in its own words, and none of them was read: every
+    order in the window looked outstanding."""
+    def open_orders(so, po):
+        found = 0
+        for listing, row, normal, kind in (
+                ("list_sales_orders", so, normalize_sales_order, ev.SALES_ORDER_PLACED),
+                ("list_purchase_orders", po, normalize_purchase_order,
+                 ev.PURCHASE_ORDER_PLACED)):
+            [raw] = list(getattr(_source_over([row], connector), listing)())
+            doc = normal({**raw, "date": "2026-06-01"})
+            event = SimpleNamespace(
+                event_type=kind, occurred_on=date(2026, 6, 1), payload={
+                    "customer_external_id": "p1", "vendor_external_id": "p1",
+                    "status": doc.status, "total": "100",
+                    "invoiced_status": getattr(doc, "invoiced_status", None),
+                    "received_status": getattr(doc, "received_status", None)})
+            masters = SimpleNamespace(customer=lambda *_: "p1", vendor=lambda *_: "p1")
+            [delta] = CommitmentsReducer().apply(event, masters, date(2026, 7, 1))
+            found += sum(1 for _op, name, _v in delta.changes
+                         if name in ("open_sales_orders", "open_purchase_orders"))
+        return found
+
+    assert open_orders(sale, purchase) == 0
+    assert open_orders({**sale, **still_open}, {**purchase, **still_open}) == 2
 
 
 # ── the Business Central quote write ────────────────────────────────────────

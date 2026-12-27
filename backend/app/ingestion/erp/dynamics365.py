@@ -39,6 +39,8 @@ SYSTEM = "dynamics365"
 #: Sales-document statuses that are not trade.
 _EXCLUDED_STATUS = {"draft", "in review", "canceled", "cancelled"}
 
+_PAGE = 200
+
 
 class BusinessCentralClient(RestTransport):
     """Token-caching OData against one tenant + environment."""
@@ -113,14 +115,20 @@ class BusinessCentralClient(RestTransport):
     def pages(self, path: str, *, company_id: Optional[str] = None,
               params: Optional[dict[str, Any]] = None
               ) -> Iterator[dict[str, Any]]:
-        """Every record under one entity set, following @odata.nextLink."""
+        """Every record under one entity set, following @odata.nextLink.
+
+        The page size is a preference and never ``$top``, which bounds the whole
+        answer: the server returns that many records and no next link, and a
+        listing cut there reads as complete to the deletion sweep.
+        """
         prefix = f"/companies({company_id})" if company_id else ""
         url: Optional[str] = f"{self._api}{prefix}/{path.lstrip('/')}"
-        query: Optional[dict[str, Any]] = {"$top": 200, **(params or {})}
+        query: Optional[dict[str, Any]] = params
         while url:
-            body = self.request("GET", url, params=query)
+            body = self.request("GET", url, params=query, headers={
+                "Prefer": f"odata.maxpagesize={_PAGE}"})
             yield from self.rows(body.get("value"), path)
-            # nextLink already carries every parameter, including $top.
+            # nextLink already carries every parameter.
             url, query = body.get("@odata.nextLink"), None
 
     def companies(self) -> list[dict[str, Any]]:

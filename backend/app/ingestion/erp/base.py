@@ -520,6 +520,16 @@ def first(record: dict[str, Any], *keys: str) -> Any:
     return None
 
 
+def closed_if(status: Any, finished: set[str]) -> Optional[str]:
+    """``"closed"`` when the source's own word says nothing more is to come.
+
+    What ``state.reducers.commitments`` reads to stop counting an order as
+    outstanding. ``finished`` holds only words the vendor defines that way; any
+    other leaves the order open, which overstates rather than hides it.
+    """
+    return "closed" if str(status or "").strip().lower() in finished else None
+
+
 class DocumentTally:
     """The listing bookkeeping the sync layer reads off a source.
 

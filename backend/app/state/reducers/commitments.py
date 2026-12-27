@@ -40,10 +40,11 @@ from ..engine import ADD, MIN, SET, Delta, Masters, as_decimal, register
 COMMITMENTS = "COMMITMENTS"
 
 #: A sales order Zoho has fully invoiced is no longer a promise to ship
-#: something unbilled. Read from Zoho's own field, never inferred.
-_INVOICED = {"invoiced"}
+#: something unbilled. Read from Zoho's own field, never inferred. ``closed`` is
+#: what a connector sends whose system states only that the order is finished.
+_INVOICED = {"invoiced", "closed"}
 #: Likewise for goods: a fully received purchase order has arrived.
-_RECEIVED = {"received"}
+_RECEIVED = {"received", "closed"}
 #: Statuses that never were a commitment. A draft promises nobody anything and
 #: a cancelled order promises nobody anything any more.
 NOT_A_PROMISE = {"draft", "void", "cancelled", "canceled", "rejected"}

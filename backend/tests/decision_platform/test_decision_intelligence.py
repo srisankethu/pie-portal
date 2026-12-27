@@ -52,6 +52,7 @@ ORG = "org_pie"
 #:
 #: The dated documents below are written relative to this, so they move with it.
 TODAY = clock.today(CommercialThresholds().timezone)
+pytestmark = pytest.mark.usefixtures("one_business_day")
 
 #: INV-3's due date: Wednesday of the week AFTER the one TODAY falls in —
 #: never overdue, never in the current-week bucket, always beyond a one-week

@@ -156,9 +156,10 @@ function OutcomePanel({
   const floor = num(data?.min_decided_quotes);
   const sourcesDiffer = Boolean(data?.sources_differ);
   const unpriced = num(data?.unpriced_quotes);
-  // Decided in the books rather than here: counted in the rate, and named
-  // because a loss with no reason is one the loss mix cannot learn from.
+  // Decided in the books rather than here, wins and losses both.
   const erpDecided = num(data?.erp_decided_quotes);
+  // Named because a loss with no reason is one the loss mix cannot learn from.
+  const unexplained = num(reasons.find((r) => r.reason === "NOT_RECORDED")?.count);
   // The books record a win far more readily than a loss, so the rate says how
   // many of their quotes it could not count either way.
   const unanswered = num(data?.unanswered_in_books);
@@ -261,7 +262,7 @@ function OutcomePanel({
           <MetricCard label="Value lost" value={<CurrencyValue value={num(data?.lost_value)} />}
                       sub={[
                         unpriced ? `${unpriced} decided quote${unpriced === 1 ? "" : "s"} had no priced lines` : "",
-                        erpDecided ? `${erpDecided} decided in the books, reason not recorded` : "",
+                        unexplained ? `${unexplained} with no reason recorded` : "",
                       ].filter(Boolean).join(" · ") || undefined} />
         </Box>
       </Stack>
@@ -370,7 +371,8 @@ function OutcomePanel({
       </Paper>
 
       <Paper variant="outlined" sx={{ p: 2 }}>
-        <SectionHeader level="widget" title="Every decided quote" />
+        <SectionHeader level="widget" title="Every decided quote"
+                       sub={erpDecided ? `${erpDecided} of these decided in the books.` : undefined} />
         <Box sx={{ mt: 1.5 }}>
           <DataGrid<QuoteRow>
             ariaLabel="Decided quotes"

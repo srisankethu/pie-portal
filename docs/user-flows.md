@@ -532,7 +532,9 @@ half-filled client pair → the button stays disabled.
 before any insert · double-start → the existing job handed back (in-process
 lock + partial unique indexes; a second click is absorbed) · process dies →
 the next status read reaps the run to FAILED after a 10-min cold heartbeat,
-with "anything written was kept; running it again carries on" · exception
+with "anything written was kept; running it again carries on" · one company of
+several refused → the others are still read; the run ends PARTIAL naming it, and
+its `notes.companies` says how each company's own pull ended · exception
 after rows were written → **PARTIAL**, resumable, amber; FAILED only when
 nothing was written; both offer "Try again", which re-lists back to the last run
 that finished and so reads what this one did not · optional scope refused → not
@@ -567,7 +569,8 @@ an explanation. Out-of-range → 400.
 **Scheduled run (system).** A 60-second ticker in every API process; only the
 holder of the `sync-scheduler` database lease acts. Due orgs are queued through
 the **exact same path a click uses** — same double-start guard, same run row,
-same screens watching it. `since` is always the earliest window the org ever
+same screens watching it. An org is due when the company it pulled longest ago
+is, so refreshing one company by hand does not put off the rest. `since` is always the earliest window the org ever
 covered (Zoho filters by document date; a bill dated the 3rd but entered the
 11th would fall outside a narrower window) — cheap because the resume cursor
 skips unchanged documents. Dispatch is a daemon thread, or a durable queue

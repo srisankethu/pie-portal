@@ -133,33 +133,67 @@ def scheduled_since(session: Session, org_id: str) -> Optional[date]:
         .limit(1))
 
 
+def _oldest_pull(session: Session,
+                 organization_ids: list[str]) -> dict[str, Optional[datetime]]:
+    """When the least recently pulled company of each organization was pulled.
+
+    ``None`` where one of them never has been. An organization with no enabled
+    company is absent: there is nothing to schedule for it.
+
+    Asked per company because a pull of one is not a pull of the others. Read as
+    the organization's newest run, a person refreshing one book every morning
+    put off the automatic sync of the rest for as long as they kept doing it. A
+    run that names no company read all of them, so it counts for each.
+    """
+    companies = session.execute(
+        select(models.ZohoConnection.organization_id,
+               models.ZohoConnection.connection_id)
+        .where(models.ZohoConnection.enabled.is_(True),
+               models.ZohoConnection.organization_id.in_(organization_ids))).all()
+    # `max(started_at)` rather than an ordered limit per company: the question
+    # is only "when did the newest one begin".
+    started = {(org_id, connection_id): _aware(at)
+               for org_id, connection_id, at in session.execute(
+                   select(models.SyncRun.organization_id,
+                          models.SyncRun.connection_id,
+                          func.max(models.SyncRun.started_at))
+                   .where(models.SyncRun.organization_id.in_(organization_ids))
+                   .group_by(models.SyncRun.organization_id,
+                             models.SyncRun.connection_id))}
+    oldest: dict[str, Optional[datetime]] = {}
+    for org_id, connection_id in companies:
+        looks = [at for at in (started.get((org_id, connection_id)),
+                               started.get((org_id, None))) if at is not None]
+        last = max(looks, default=None)
+        held = oldest.get(org_id, last)
+        oldest[org_id] = None if last is None or held is None else min(held, last)
+    return oldest
+
+
 def next_run_at(session: Session, org: models.Organization) -> Optional[datetime]:
     """When the next automatic pull is expected, for the screen to say so.
 
     An estimate, honestly: the tick has up-to-a-minute granularity and a run
     already in flight postpones nothing here. ``None`` means the schedule is
-    off (or the deployment does not sync a live book at all).
+    off, or there is no live book for it to read.
     """
     if settings.ZOHO_SOURCE != "api":
         return None
     hours = auto_sync_hours(org)
     if hours <= 0:
         return None
-    last = session.scalar(
-        select(models.SyncRun.started_at)
-        .where(models.SyncRun.organization_id == org.organization_id)
-        .order_by(models.SyncRun.started_at.desc())
-        .limit(1))
-    if last is None:
-        return _now()
-    return _aware(last) + timedelta(hours=hours)
+    pulls = _oldest_pull(session, [org.organization_id])
+    if org.organization_id not in pulls:
+        return None
+    last = pulls[org.organization_id]
+    return _now() if last is None else last + timedelta(hours=hours)
 
 
 def tick(session: Session) -> int:
     """One pass over every organization with a connected book. Returns how many
     syncs were queued — the observable a test can hold onto.
 
-    Three queries, whatever the tenant count. It used to be two *per
+    Four queries, whatever the tenant count. It used to be two *per
     organization* — a row read for the config and a sort of that org's runs for
     the last start — which at 150 connected books and a wake a minute is most
     of a million statements a day spent asking a question whose answer is
@@ -175,17 +209,10 @@ def tick(session: Session) -> int:
     if not org_ids:
         return 0
 
-    # Every cadence, and every organization's most recent start, in one query
-    # each. `max(started_at)` rather than an ordered limit per org: the question
-    # is only "when did the newest one begin".
     orgs = {o.organization_id: o for o in session.scalars(
         select(models.Organization)
         .where(models.Organization.organization_id.in_(org_ids)))}
-    last_started = dict(session.execute(
-        select(models.SyncRun.organization_id,
-               func.max(models.SyncRun.started_at))
-        .where(models.SyncRun.organization_id.in_(org_ids))
-        .group_by(models.SyncRun.organization_id)).all())
+    last_started = _oldest_pull(session, org_ids)
 
     for org_id in org_ids:
         hours = auto_sync_hours(orgs.get(org_id))

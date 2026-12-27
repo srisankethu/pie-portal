@@ -608,6 +608,12 @@ def catalogue_due(session: Session, organization_id: str,
     return True
 
 
+#: Where a run records how each connected company's own pull ended, keyed by the
+#: connection: ``{"status": OK | PARTIAL | FAILED, "error": str | None}``. A
+#: company missing from it was not attempted. The newest run naming a connection
+#: here is the last look at that company, whichever kind of run it was.
+COMPANIES_NOTE = "companies"
+
 #: How many recent runs to look back through for today's reading. A handful:
 #: the question is "did *a* run do this today", and today's runs are the newest
 #: rows there are. Deliberately not "every run today" — an organization pulling
@@ -713,9 +719,18 @@ def execute_sync(session: Session, run: models.SyncRun, *,
     failure: Optional[BaseException] = None
     svc: Optional[SyncService] = None
     report = SyncReport(organization_id=org)   # placeholder until a source resolves
-    # Declared out here so the `finally` can persist the skips of a run that
-    # died before the loop ever built this list.
+    # Every company's service, from the moment it exists, so the `finally` can
+    # report what one had read when it was stopped. `finished` is the ones that
+    # reached the end, and `failed` the ones that did not, with why.
     services: list[SyncService] = []
+    finished: list[SyncService] = []
+    failed: list[tuple[_Target, Exception]] = []
+
+    def merged() -> SyncReport:
+        total = SyncReport(organization_id=org)
+        for s_ in services:
+            total.merge(s_.report)
+        return total
 
     try:
         ensure_org_and_users(session)
@@ -766,7 +781,9 @@ def execute_sync(session: Session, run: models.SyncRun, *,
         run.windows_total = len(windows) * len(targets)
         run.windows_done = 0
 
-        for index, target in enumerate(targets):
+        def pull(target: _Target) -> None:
+            """One company's whole pull, start to finish."""
+            nonlocal svc
             # Named in every phase line, so a pull that takes minutes says which
             # company it is on rather than reading the same six phases three
             # times over.
@@ -786,12 +803,11 @@ def execute_sync(session: Session, run: models.SyncRun, *,
                               connection_id=target.connection_id,
                               incremental=incremental,
                               catalogue_due=due)
-            # Once per run, not once per company: it clears the document cursor
-            # for the whole organization, and clearing it again after the first
-            # company had already recorded its documents would make the next
-            # resume re-read them.
-            if index == 0:
-                svc.begin()
+            services.append(svc)
+            # Every company: the cursor a full re-read clears is this
+            # connection's own, and one left standing would have its documents
+            # skipped as already held.
+            svc.begin()
             # Customers and items are the whole master list whatever the window,
             # so they are read once per company rather than once per slice.
             svc.run_reference()
@@ -808,7 +824,23 @@ def execute_sync(session: Session, run: models.SyncRun, *,
             # After the documents, because payments resolve to customers the
             # document pass may have created, and stock resolves to products.
             svc.run_supply()
-            services.append(svc)
+            finished.append(svc)
+
+        for target in targets:
+            try:
+                pull(target)
+            except Exception as e:  # noqa: BLE001 — one company, not the run
+                # The companies are separate books behind separate sign-ins, so
+                # one that refuses says nothing about the next. A run aimed at
+                # one company has no next, and fails the way it always has.
+                failed.append((target, e))
+                if not several:
+                    raise
+                log.exception("the pull of %s failed; carrying on with the "
+                              "other companies", target.label or target.connection_id)
+                run = _revive(session, run)
+        if not finished:
+            raise failed[0][1]
 
         # Assignments run per company, each against its own book. They used to
         # run once, on the last service, because customers were pooled across
@@ -817,12 +849,10 @@ def execute_sync(session: Session, run: models.SyncRun, *,
         # list, and every miss was reported as that company's problem. Now that
         # a service's customers are its own, the last service's pass would
         # cover only the last book; every service closes out its own.
-        for svc_done in services:
+        for svc_done in finished:
             svc_done.finish()
 
-        report = SyncReport(organization_id=org)
-        for svc in services:
-            report.merge(svc.report)
+        report = merged()
         session.flush()
 
         if analysis:
@@ -839,11 +869,10 @@ def execute_sync(session: Session, run: models.SyncRun, *,
                 "touched_customer_ids": sorted(report.touched_customer_ids or []),
                 "touched_product_ids": sorted(report.touched_product_ids or []),
             }
-        run.status = "OK"
+        run.status = "PARTIAL" if failed else "OK"
     except Exception as e:  # noqa: BLE001 — a failed sync must be visible, not silent
         log.exception("sync failed")
-        if svc is not None:
-            report = svc.report
+        report = merged()
         failure = e
         # Before writing anything onto the row: a rejected flush leaves the
         # transaction unusable, and assignments made on it are discarded.
@@ -859,6 +888,13 @@ def execute_sync(session: Session, run: models.SyncRun, *,
         if failure is not None and not run.error:
             run.status = "PARTIAL" if report.wrote_anything else "FAILED"
             run.error = f"{type(failure).__name__}: {failure}"[:1000]
+        if finished and failed:
+            # Which company, because the remedy is that company's: the run's
+            # own status says only that something was left unread.
+            named = [f"{t.label or t.connection_id}: {type(e).__name__}: {e}"
+                     for t, e in failed]
+            run.error = "; ".join(
+                named + ([run.error] if failure is not None else []))[:1000]
         # Counters come from the report either way: a run that wrote 336 sales
         # lines and then died wrote 336 sales lines, and saying zero would make
         # the database unreadable from its own audit trail.
@@ -907,8 +943,6 @@ def execute_sync(session: Session, run: models.SyncRun, *,
         # failed skipped 300 rows.
         pulls: list[tuple[Optional[str], list[dict]]] = [
             (s.connection_id, s.report.skipped) for s in services]
-        if svc is not None and svc not in services:
-            pulls.append((svc.connection_id, svc.report.skipped))
         _persist_skips(session, run, pulls)
         # Capped, but on *distinct problems* rather than on rows: forty things
         # to fix is a long afternoon, four hundred identical lines is one.
@@ -981,6 +1015,17 @@ def execute_sync(session: Session, run: models.SyncRun, *,
                     kind for kind, whole in done.report.listings_finished.items()
                     if whole)
                 for done in services}
+        # How each company's own pull ended. The run carries one status for all
+        # of them, and that cannot say whose figures are the old ones.
+        notes[COMPANIES_NOTE] = {
+            **{(done.connection_id or ""): {"status": "OK", "error": None}
+               for done in finished},
+            **{(t.connection_id or ""): {
+                "status": ("PARTIAL" if any(
+                    s_.report.wrote_anything for s_ in services
+                    if s_.connection_id == t.connection_id) else "FAILED"),
+                "error": f"{type(e).__name__}: {e}"[:300]}
+               for t, e in failed}}
         run.notes = notes
         # Everything logged since the last phase boundary, the traceback of a
         # failed run included. The caller commits; `run_job` writes anything

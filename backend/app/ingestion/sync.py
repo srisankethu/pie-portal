@@ -35,7 +35,7 @@ from ..clock import today as _clock_today
 from ..clock import utc_stamp
 from ..config import settings
 from ..domain import models
-from ..repositories import ReadModelRepository
+from ..repositories import FinishedListing, ReadModelRepository
 from ..state import events as ev
 from ..state.events import EventLog, Source
 from ..trust import keys, vault
@@ -120,11 +120,18 @@ class SyncReport:
     stock_locations: int = 0
     documents_fetched: int = 0
     documents_resumed: int = 0
-    #: Calendar windows this run listed in full because they had never been
-    #: covered before. Counted so a backfill can *say* it was a backfill: a run
-    #: that widens the window costs list calls over the new months, and a run
-    #: that reports zero here read nothing it had not already read.
+    #: Calendar windows this run listed in full because no finished listing
+    #: vouched for them — never covered before, or not covered whole. Counted so
+    #: a backfill can *say* it was a backfill: a run that widens the window
+    #: costs list calls over the new months, and a run that reports zero here
+    #: read nothing it had not already read.
     windows_listed_in_full: int = 0
+    #: ``{document kind: whether every listing of it reached its end}``, for the
+    #: kinds this pull got to the end of at all. What lets the next run stop
+    #: early — see ``ReadModelRepository.finished_listing``. A dict, so
+    #: ``merge`` leaves it alone: it is a fact about one connected company, and
+    #: folding three of them together would let one book vouch for another.
+    listings_finished: dict[str, bool] = field(default_factory=dict)
     #: Whether this pull read the item catalogue and its shelf, or found
     #: today's reading already taken and went straight to the documents.
     #: Reported rather than inferred: a run with no new items is
@@ -554,10 +561,12 @@ class SyncService:
         """Bills and invoices for one window. ``label`` names it on screen."""
         previous, self.source = self.source, (source or self.source)
         try:
-            # Per window, because each window gets its own source object. The
-            # mark is global to the connection, so every window short-circuits
-            # against the same floor — an old window whose documents have not
-            # been touched since the last pull stops on its first page.
+            # Per window, because each window gets its own source object. What a
+            # window may stop at was settled by the last run that finished
+            # reading it and never by this one, so an edit this run fetched from
+            # an older window cannot hide a new document in the next. An old
+            # window whose documents have not been touched since that run stops
+            # on its first page.
             self.arm_incremental_listing(self.source)
             suffix = f" · {label}" if label else ""
             # Probed, the way run_supply probes every stage it reads. A
@@ -786,6 +795,7 @@ class SyncService:
             self.repo.mark_ingested("customerpayment", ref,
                                     str(raw.get("last_modified_time") or ""))
             self.report.payments += 1
+        self._note_listing_finished("customerpayment")
 
     def _sync_purchase_orders(self) -> None:
         for raw in self.source.list_purchase_orders():
@@ -1199,22 +1209,46 @@ class SyncService:
         source = source if source is not None else self.source
         if not (self.resume and self.incremental):
             return {}
-        if not self._window_already_covered(source):
+        listing = self._vouching_listing(source)
+        if listing is None:
             self.report.windows_listed_in_full += 1
             return {}
         marks = {kind: mark for kind in self.INCREMENTAL_KINDS
-                 if (mark := self.repo.ingested_high_water(kind))}
+                 if kind in listing.kinds
+                 and (mark := self.repo.ingested_high_water(kind, listing))}
         # A source that has never heard of this is left alone — the fixture
         # source has no listing to short-circuit and no window to speak of.
         if hasattr(source, "modified_since"):
             source.modified_since = dict(marks)
         return marks
 
-    def _window_already_covered(self, source: ZohoSource) -> bool:
-        """Whether the high-water mark says anything about *this* window.
+    def _note_listing_finished(self, kind: str) -> None:
+        """This kind's listing ran to its end in the window just read.
 
-        It does not, for a window that has never been listed — and that was a
-        silent, total data-loss bug rather than a missed optimisation.
+        Called after the loop that consumed it, so a listing abandoned by an
+        exception never gets here. A stage whose failure ``_supply_phase``
+        swallowed leaves no entry, so the OK run around it does not speak for
+        that kind.
+
+        "To its end" includes stopping at the mark — everything below it is
+        what an earlier finished listing saw. It does not include stopping at
+        ``ZOHO_MAX_PAGES``, which is why ``truncated`` is consulted: that
+        listing has documents behind it nobody has read. Any capped path
+        disqualifies the kind rather than only its own, because which path
+        serves which kind is the connector's business and re-listing is cheap.
+        One capped window is enough, whatever the others did.
+        """
+        whole = not getattr(self.source, "truncated", None)
+        self.report.listings_finished[kind] = (
+            self.report.listings_finished.get(kind, True) and whole)
+
+    def _vouching_listing(self, source: ZohoSource) -> Optional[FinishedListing]:
+        """The earlier run whose look at *this* window the mark may stand on,
+        or ``None`` when the window has to be listed in full.
+
+        The mark says nothing about a window that has never been listed — and
+        assuming it did was a silent, total data-loss bug rather than a missed
+        optimisation.
 
         The mark is ``max(modified_at)`` over everything held, with no notion of
         which window earned it. An incremental listing sorts newest-modified
@@ -1233,14 +1267,24 @@ class SyncService:
 
         A window with no lower bound cannot be compared, and is treated as
         uncovered: listing too much is a cost, listing too little is a hole.
+
+        Covered once is not enough either, so the run that vouches is asked for
+        by name: ``finished_listing`` finds the last one that read this window
+        whole, and the mark is held to what *it* saw. ``covered_since`` still
+        goes first because it answers something else — whether this connection
+        lists incrementally at all. It reads only runs aimed at this one
+        company, so a book pulled solely by "Sync every company" goes on being
+        listed whole each time, which is what lets that book see a deletion.
         """
         floor = self.repo.covered_since()
         if floor is None:
-            return False
+            return None
         start = getattr(source, "_since", None)
         if start is None:
             start = getattr(source, "_cutoff", lambda: None)()
-        return start is not None and start >= floor
+        if start is None or start < floor:
+            return None
+        return self.repo.finished_listing(start)
 
     def _skipper(self, doc_type: str):
         """A predicate the source can use to avoid re-fetching known documents."""
@@ -1591,6 +1635,7 @@ class SyncService:
             self.repo.mark_ingested("invoice", ref, str(raw.get("last_modified_time") or ""))
         # After the loop, so the listing has run to the end and `_mirror` can
         # tell a finished pull from one the rate limiter cut short.
+        self._note_listing_finished("invoice")
         self._mirror("invoice", "invoice")
         self._store_owners()
 
@@ -1720,6 +1765,7 @@ class SyncService:
                 # item, not just the buyer of this bill.
                 self.report.touched_product_ids.add(prod.product_id)
             self.repo.mark_ingested("bill", ref, str(raw.get("last_modified_time") or ""))
+        self._note_listing_finished("bill")
         self._mirror("bill", "bill")
 
     def _read_lines(self, event_type: str, doc_type: str, doc_id: str,

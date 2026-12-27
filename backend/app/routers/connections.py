@@ -113,10 +113,11 @@ def _covered_from(session: Session, row: models.ZohoConnection) -> Optional[str]
     """The earliest date this company has been listed from, as an ISO string.
 
     Delegates rather than re-deriving. ``ReadModelRepository.covered_since`` is
-    what the sync itself consults to decide whether the incremental short-circuit
-    is valid for a window, and a screen that computed the same floor a second way
-    could disagree with the pull it is describing — telling somebody a date is
-    cheap while the sync lists those months in full, or the reverse.
+    what the sync itself asks first when deciding whether the incremental
+    short-circuit is valid for a window, and a screen that computed the same
+    floor a second way could disagree with the pull it is describing — telling
+    somebody a date is cheap while the sync lists those months in full, or the
+    reverse.
     """
     from ..repositories import ReadModelRepository
 

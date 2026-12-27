@@ -461,11 +461,11 @@ without editing the timer's environment and putting it back.
 ### Incremental nightly, full weekly
 
 **A full pull is not the nightly one.** Incremental stops listing at the
-high-water mark, so a nightly run over two years of history costs a handful of
-calls instead of thousands. A full pull re-reads everything in the window —
-minutes to hours against a real book — and Zoho's rate limit is a shared daily
-budget, so running one every night spends the allowance the day's real work
-needs.
+high-water mark — where the last run to finish `OK` had read up to — so a
+nightly run over two years of history costs a handful of calls instead of
+thousands. A full pull re-reads everything in the window — minutes to hours
+against a real book — and Zoho's rate limit is a shared daily budget, so running
+one every night spends the allowance the day's real work needs.
 
 What it is for is *repair*: a document that changed in a way its
 `last_modified_time` did not record, or history skipped by a bug since fixed

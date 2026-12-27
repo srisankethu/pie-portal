@@ -87,6 +87,7 @@ from ..clock import aware as _aware, now as _now, today as _clock_today
 from ..config import settings
 from ..domain import models, spec
 from ..observability import logs
+from ..repositories import LISTED_NOTE
 
 log = logging.getLogger("pie_portal.sync_jobs")
 
@@ -969,6 +970,17 @@ def execute_sync(session: Session, run: models.SyncRun, *,
             for row in report.retired:
                 by_kind[row["kind"]] = by_kind.get(row["kind"], 0) + 1
             notes["retired"] = by_kind
+        # What this run read to the end, per connected company: the evidence the
+        # next incremental listing needs before it may stop early. Only on a run
+        # that finished. One cut short has committed its newest documents and
+        # not the ones beneath them, and vouching for it is how a retry came to
+        # report success having skipped everything the first attempt missed.
+        if run.status == "OK":
+            notes[LISTED_NOTE] = {
+                (done.connection_id or ""): sorted(
+                    kind for kind, whole in done.report.listings_finished.items()
+                    if whole)
+                for done in services}
         run.notes = notes
         # Everything logged since the last phase boundary, the traceback of a
         # failed run included. The caller commits; `run_job` writes anything

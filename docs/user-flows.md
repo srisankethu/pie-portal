@@ -533,7 +533,8 @@ lock + partial unique indexes; a second click is absorbed) · process dies →
 the next status read reaps the run to FAILED after a 10-min cold heartbeat,
 with "anything written was kept; running it again carries on" · exception
 after rows were written → **PARTIAL**, resumable, amber; FAILED only when
-nothing was written; both offer "Try again" · optional scope refused → not
+nothing was written; both offer "Try again", which re-lists back to the last run
+that finished and so reads what this one did not · optional scope refused → not
 fatal: a `SCOPE_NOT_GRANTED` skip naming scope, endpoint and fix · an unusable
 row (missing item, foreign currency) → a `SyncSkip` with a reason code, never
 silently dropped · fixture source → "Finished cleanly — sample source, not

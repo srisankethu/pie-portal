@@ -10,7 +10,8 @@ sync is idempotent and never duplicates a source record.
 """
 from __future__ import annotations
 
-from datetime import date, datetime, timezone
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta, timezone
 from typing import Any, Optional, Sequence
 
 from sqlalchemy import func, or_, select
@@ -41,6 +42,49 @@ from .domain.schemas import (BillIn, CostRecordIn, CreditNoteApplicationIn,
 #: carrying no offset) do not match, which is what keeps them out of the
 #: high-water max below.
 _CANONICAL_STAMP_LIKE = "____-__-__T__:__:__Z"
+
+#: Where a finished run records which document kinds it listed to the end, keyed
+#: by the connection it listed them for. Written by ``jobs.execute_sync`` and
+#: read by ``finished_listing`` below. On the run row's notes rather than in a
+#: column for the reason ``jobs.CATALOGUE_READ_NOTE`` gives: it is a fact about
+#: one pull, and the run row is already the record of a pull.
+LISTED_NOTE = "listed_to_the_end"
+
+#: How many runs ``finished_listing`` looks back through. The answer is almost
+#: always the newest row; past this many the window is listed in full, which
+#: costs list calls and loses nothing.
+_LISTING_LOOKBACK = 40
+
+#: Taken off a run's start before a source's stamps are compared with it. The
+#: start is this server's clock and the stamps are the ERP's, and a server
+#: running minutes fast would otherwise vouch for edits made after it had looked.
+#: Costs no calls: the rows inside the margin are on a page already fetched, and
+#: the detail cursor skips them.
+_CLOCK_MARGIN = timedelta(minutes=15)
+
+
+@dataclass(frozen=True)
+class FinishedListing:
+    """A run that read its listings to the end, and so can say where the next
+    one may stop. See ``ReadModelRepository.finished_listing``."""
+
+    started_at: datetime
+    finished_at: datetime
+    #: The kinds it finished. A stage the run swallowed the failure of, or one
+    #: cut off at the page cap, is not among them.
+    kinds: frozenset[str]
+
+    @property
+    def vouches_until(self) -> str:
+        """The newest modification stamp this listing can answer for.
+
+        When the run *started*, not when it finished: a long pull reads one
+        window after another, and a document edited after its own window was
+        read is one the run never saw, whatever it went on to fetch from the
+        windows after it.
+        """
+        start = clock.aware(self.started_at) - _CLOCK_MARGIN
+        return clock.utc_stamp(start.isoformat())
 
 
 def _same(column: Any, value: Any):
@@ -651,6 +695,10 @@ class ReadModelRepository:
 
         Returns None when this connection has never completed a run, which
         correctly means "nothing has been covered; list everything".
+
+        Necessary for a listing to stop early and not sufficient: it says these
+        months were looked at once, not when, nor whether the look was whole.
+        ``finished_listing`` answers that half.
         """
         stmt = select(func.min(models.SyncRun.since)).where(
             models.SyncRun.organization_id == self.org,
@@ -660,8 +708,53 @@ class ReadModelRepository:
         )
         return self.s.scalar(stmt)
 
-    def ingested_high_water(self, doc_type: str) -> Optional[str]:
-        """The newest modification stamp this connection has already pulled.
+    def finished_listing(self, start: date) -> Optional[FinishedListing]:
+        """The last run that read this connection's window from ``start`` whole.
+
+        What an incremental listing is allowed to lean on. "Nothing below the
+        mark is news" is a claim about a *look*, and only a run that finished
+        its look can make it. Two ways of assuming it instead lost documents for
+        good, both under a green run: the mark was re-read between windows, so a
+        payment on last month's invoice raised it above this month's new ones
+        before this month was listed; and a run cut short had already committed
+        the newest documents, so the retry stopped at those and never reached
+        the ones it had not read.
+
+        A run counts when it ended OK, asked for a window reaching back at least
+        to ``start``, and says in ``LISTED_NOTE`` that it listed *this*
+        connection. An all-companies run carries no connection of its own and
+        names each company it read there, so it counts for all of them.
+
+        **A run that carries no note never counts**, and that is the recovery
+        for a book the old rule has already cost documents. Those runs say OK
+        and cannot be believed, so the first pull after this rule arrived finds
+        nobody to vouch and lists every window whole. That is list calls only —
+        what ``--reconcile`` costs — because the detail cursor still skips what
+        is held, and what is not held is what was lost.
+        """
+        run = models.SyncRun
+        rows = self.s.execute(
+            select(run.started_at, run.finished_at, run.notes).where(
+                run.organization_id == self.org,
+                or_(run.connection_id == self.connection_id,
+                    run.connection_id.is_(None)),
+                run.status == "OK",
+                run.since <= start,
+                run.finished_at.is_not(None),
+            ).order_by(run.started_at.desc()).limit(_LISTING_LOOKBACK))
+        for started_at, finished_at, notes in rows:
+            kinds = ((notes or {}).get(LISTED_NOTE) or {}).get(
+                self.connection_id or "")
+            if kinds:
+                return FinishedListing(started_at, finished_at, frozenset(kinds))
+        return None
+
+    def ingested_high_water(self, doc_type: str,
+                            listing: Optional[FinishedListing] = None,
+                            ) -> Optional[str]:
+        """The newest modification stamp this connection has already pulled —
+        and, given the ``listing`` that vouches for it, where the next one may
+        stop.
 
         Valid **only inside a window already covered** — see ``covered_since``.
         The mark is the newest modification stamp held, and documents older than
@@ -675,6 +768,14 @@ class ReadModelRepository:
         the data it claims to describe — a pull that recorded the cursor and then
         died would skip forever the documents it never wrote. This cannot get
         ahead of the rows, because it *is* the rows.
+
+        It can get ahead of the *look*, which is why the rows alone are not a
+        stopping point: holding the newest document says nothing about the ones
+        beneath it, unless something finished listing them. So with a
+        ``listing`` the mark is held to what that run saw. Never past the moment
+        it started, and only over rows the cursor still has from then: a full
+        re-read clears the cursor first, so one that died part-way leaves
+        nothing to stop at, and the next pull reads what it did not get to.
 
         Returns None when nothing has been pulled yet, which correctly means
         "there is no floor; list everything".
@@ -695,7 +796,11 @@ class ReadModelRepository:
             models.IngestedDocument.connection_id == self.connection_id,
             models.IngestedDocument.modified_at.like(_CANONICAL_STAMP_LIKE),
         )
-        return self.s.scalar(stmt) or None
+        if listing is None:
+            return self.s.scalar(stmt) or None
+        newest = self.s.scalar(stmt.where(
+            models.IngestedDocument.fetched_at <= listing.finished_at))
+        return min(newest, listing.vouches_until) if newest else None
 
     def mark_ingested(self, doc_type: str, doc_id: str, modified_at: str) -> None:
         """Record this document as held, at the stamp we will compare next time.

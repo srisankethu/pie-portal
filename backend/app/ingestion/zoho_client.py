@@ -1030,11 +1030,11 @@ class ZohoApiSource(ZohoTransport):
         self._until = until
         # ── incremental listing ─────────────────────────────────────────────
         #
-        # ``{document kind: newest modification stamp already held}``. Set by
-        # ``SyncService`` on a nightly pull, so the listing sorts by
-        # modification time and stops as soon as it reaches something known,
-        # instead of paging through every document in the history window to
-        # discover that almost none of them moved.
+        # ``{document kind: the modification stamp its listing may stop at}``.
+        # Set by ``SyncService`` on a nightly pull, so the listing sorts by
+        # modification time and stops as soon as it reaches what the last
+        # finished listing saw, instead of paging through every document in the
+        # history window to discover that almost none of them moved.
         #
         # Per kind, not one stamp for the pull: invoices and bills move at
         # different rates, and a single mark would either re-list one of them
@@ -1448,7 +1448,7 @@ class ZohoApiSource(ZohoTransport):
         seen: set[str] = self.listed.setdefault(kind, set())
 
         # Incremental listing: ask Zoho for the most recently *modified* first
-        # and stop at the newest stamp already held. The resume predicate below
+        # and stop at the mark this source was given. The resume predicate below
         # already saves the detail call for a document that has not changed —
         # this saves the *list* call as well, which is the rest of the bill. A
         # nightly pull over two years of history was paying one list call per

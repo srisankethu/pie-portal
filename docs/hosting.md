@@ -367,11 +367,11 @@ cron mail you the night Zoho rate-limited the run.
 ### Two cadences, and why it is two
 
 The nightly pull is **incremental**: it asks Zoho for the most recently modified
-documents first and stops as soon as it reaches something it already holds. The
-resume cursor already avoided re-*fetching* an unchanged document; this avoids
-re-*listing* it too, which is the rest of the bill — two years of history is one
-list call per 200 documents, every night, almost all of it spent discovering
-that nothing moved.
+documents first and stops as soon as it reaches something the last finished pull
+had already seen. The resume cursor already avoided re-*fetching* an unchanged
+document; this avoids re-*listing* it too, which is the rest of the bill — two
+years of history is one list call per 200 documents, every night, almost all of
+it spent discovering that nothing moved.
 
 What that buys costs one thing, and it is worth understanding rather than
 discovering: a listing that stopped early has not seen the whole book, so it
@@ -397,6 +397,13 @@ hour — and it is the only mode that notices a deletion.
 | default | changed only | stops at the mark | no | nightly |
 | `--reconcile` | changed only | whole window | **yes** | weekly |
 | `--full` | **every document** | whole window | yes | a read model you no longer trust |
+
+The mark is where the last *finished* pull had read up to. A run that came back
+`PARTIAL` or `FAILED` keeps what it read and does not move it, so the next pull
+goes back to the last run that did finish and reads whatever was missed. Runs
+recorded before each one said what it had listed are not relied on either: the
+first pull after that upgrade lists every window whole, once, at the cost of a
+`--reconcile`, and picks up any document an earlier pull had skipped.
 
 ### The enquiry alert
 

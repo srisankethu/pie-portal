@@ -91,7 +91,7 @@ def reader_identity(provider_name: str, model: str) -> tuple[str, str, str]:
 
 def is_reusable(existing: Optional[models.Decision], context_hash: str,
                 reader: tuple[str, str, str]) -> bool:
-    """Whether an open decision can stand in place of a fresh inference.
+    """Whether a card's own reading can stand in place of a fresh inference.
 
     The cost guard: unchanged context ⇒ no re-inference. **Unchanged reader**
     belongs in it for the same reason unchanged context does, and leaving it out
@@ -105,8 +105,13 @@ def is_reusable(existing: Optional[models.Decision], context_hash: str,
     a provider on re-infers once, and `decisions/preflight.py` prices that run
     before it happens — which is the screen an owner already opens before
     pointing a live model at a real book.
+
+    Nothing about the card's *status* belongs in it. Opening or answering a card
+    changes neither what the model would be told nor who would be told, and
+    asking for an open one bought the same sentence again on every sync for
+    every card anybody had touched.
     """
-    if existing is None or existing.status != DecisionStatus.OPEN.value:
+    if existing is None:
         return False
     ai = existing.ai or {}
     if ai.get("context_hash") != context_hash:
@@ -280,8 +285,8 @@ class DecisionService:
                     and DecisionStatus(existing.status) not in CLOSED_DECISION_STATUSES):
                 existing.assigned_user_id = self._assigned_user(signal, role)
 
-            # cost control: unchanged context *and* unchanged reader on an open
-            # decision ⇒ no re-inference. See is_reusable for why the reader is
+            # cost control: unchanged context *and* unchanged reader ⇒ no
+            # re-inference. See is_reusable for why the reader is
             # half of that test.
             if is_reusable(existing, bundle.context_hash(), self.reader):
                 skipped += 1

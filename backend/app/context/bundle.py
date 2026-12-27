@@ -12,25 +12,47 @@ import hashlib
 import json
 import re
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from typing import Any, Optional
 
 #: The two halves of the grounding contract live together deliberately: what a
 #: bundle *permits* a model to say and how a number is *recognised* in prose have
 #: to agree, and two regexes in two modules would eventually not. ``ai/contract``
 #: imports this rather than owning a second copy.
-_NUMBER_RE = re.compile(r"-?\d[\d,]*(?:\.\d+)?")
+#:
+#: The word after a figure is part of it. Facts are supplied in plain units, so
+#: "65,000 crore" about a fact of 65,000 is a different, invented number.
+_NUMBER_RE = re.compile(
+    r"([-−]?\d[\d,]*(?:\.\d+)?)"
+    r"(?:(?:[\s-]*(crore|cr|lakh|lac|thousand|million|mn|billion|bn)s?|(k))\b)?",
+    re.IGNORECASE)
+_SCALES = {"crore": 1e7, "cr": 1e7, "lakh": 1e5, "lac": 1e5, "thousand": 1e3,
+           "k": 1e3, "million": 1e6, "mn": 1e6, "billion": 1e9, "bn": 1e9}
+
+DATE_RE = re.compile(r"\b\d{4}-\d{2}-\d{2}\b")
+
+
+def number_spans(text: str) -> list[tuple[float, int, int]]:
+    """Every number a reader would see in a piece of text, and where it sits."""
+    out: list[tuple[float, int, int]] = []
+    for m in _NUMBER_RE.finditer(text or ""):
+        value = float(m.group(1).replace(",", "").replace("−", "-"))
+        scale = _SCALES[(m.group(2) or m.group(3)).lower()] if m.group(2) or m.group(3) else 1
+        out.append((value * scale, m.start(), m.end()))
+    return out
 
 
 def numbers_in(text: str) -> list[float]:
-    """Every number a reader would see in a piece of text."""
-    out: list[float] = []
-    for m in _NUMBER_RE.findall(text or ""):
-        try:
-            out.append(float(m.replace(",", "")))
-        except ValueError:
-            continue
-    return out
+    return [value for value, _start, _end in number_spans(text)]
+
+
+def _words(label: str) -> set[str]:
+    return set(re.split(r"[^a-z]+", label.lower()))
+
+
+#: What marks a fact as a movement, whose sign is a direction and whose size
+#: alone is how a person says it: "down 40%", not "up -40%".
+_MOVEMENT = {"change", "delta", "trend", "drop", "gap", "deviation"}
 
 
 @dataclass
@@ -102,7 +124,12 @@ class ContextBundle:
         percent form ONLY for fractional ratios). The ×100 form is deliberately
         withheld for values with magnitude > 1 (money, counts, days): otherwise a
         ₹430 fact would also 'ground' a fabricated ₹43,000, inflating a monetary
-        claim 100×.
+        claim 100×. A ratio is not rounded to a whole number, which would ground
+        "down 0%" on a fall of 35%.
+
+        A value may be quoted without its sign, except a margin that is a level
+        rather than a movement: "3%" said of a margin of -3% turns a loss into
+        a profit.
 
         Two sources, and the split is the whole point:
 
@@ -127,13 +154,40 @@ class ContextBundle:
                 continue
             fv = float(v)
             # include the value and its magnitude (a -0.4 ratio may be shown as "40%")
-            for base in (fv, abs(fv)):
-                out.update({base, round(base, 2), float(round(base))})
+            words = _words(f.label)
+            signed_only = "margin" in words and not words & _MOVEMENT
+            for base in ((fv,) if signed_only else (fv, abs(fv))):
+                out.update({base, round(base, 2)})
                 if abs(base) <= 1:  # a ratio like 0.4 → "40%"
                     out.update({round(base * 100, 2), round(base * 100, 1)})
+                else:
+                    out.add(float(round(base)))
         for policy in self.policies:
             out.update(numbers_in(policy))
         return out
+
+    def moves(self) -> list[tuple[float, int]]:
+        """The size of every supplied movement, as it may be written, and which
+        way it went: 1 for up, -1 for down."""
+        out: list[tuple[float, int]] = []
+        for f in self.facts:
+            words = _words(f.label)
+            if (isinstance(f.value, bool) or not isinstance(f.value, (int, float))
+                    or not f.value or not words & {"change", "delta", "trend", "drop"}):
+                continue
+            way = 1 if f.value > 0 else -1
+            if "drop" in words:       # a drop of 0.13 is a fall
+                way = -way
+            size = abs(float(f.value))
+            out.append((size, way))
+            if size <= 1:
+                out.append((size * 100, way))
+        return out
+
+    def dates(self) -> set[str]:
+        """The dates supplied as facts, which the AI may quote as given."""
+        return {str(f.value)[:10] for f in self.facts
+                if isinstance(f.value, (str, date)) and DATE_RE.match(str(f.value))}
 
     def context_hash(self) -> str:
         """Stable hash for idempotency — same inputs ⇒ skip re-inference.

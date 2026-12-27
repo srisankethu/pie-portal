@@ -34,6 +34,7 @@ import LinearProgress from "@mui/material/LinearProgress";
 import MenuItem from "@mui/material/MenuItem";
 import Paper from "@mui/material/Paper";
 import Stack from "@mui/material/Stack";
+import TextField from "@mui/material/TextField";
 import Typography from "@mui/material/Typography";
 import { Link as RouterLink } from "react-router-dom";
 
@@ -213,7 +214,7 @@ export default function TodayScreen({
     }
   }, [session.token, unanswered, settle, flash]);
 
-  const act = useCallback(async (item: QueueItem, action: QueueAction) => {
+  const act = useCallback(async (item: QueueItem, action: QueueAction, note?: string) => {
     if (busy) return;
     const [, id] = item.id.split(/:(.+)/);
 
@@ -237,14 +238,17 @@ export default function TodayScreen({
     }
 
     if (item.kind === "approval") {
+      if (action.key === "APPROVED" && item.reasonPrompt && !note) {
+        setAsking(item.id);
+        return;
+      }
       setBusy(true);
       try {
-        await papi.decideApproval(session.token, id, action.key);
+        await papi.decideApproval(session.token, id, action.key, note);
         approvals.reload();
         settle(item, action.label.toLowerCase());
       } catch (e) {
-        // The server's own sentence: a below-cost approval refused for want of
-        // a rationale says so, and it names the field.
+        // The server's own sentence. What was typed is still in the box.
         flash((e as Error).message);
       } finally {
         setBusy(false);
@@ -496,6 +500,8 @@ export default function TodayScreen({
                 asking={asking === current.id}
                 onAct={(a) => void act(current, a)}
                 onReason={(code) => void recordOutcome(current, "LOST", code)}
+                onNote={(note) => void act(current, current.actions[0], note)}
+                onCancel={() => setAsking(null)}
                 onSkip={() => move(1)}
               />
             ) : openItems.length ? (
@@ -527,13 +533,15 @@ function doneOutcomes(settled: Record<string, Settled>): number {
 }
 
 function ItemPanel({
-  item, busy, asking, onAct, onReason, onSkip,
+  item, busy, asking, onAct, onReason, onNote, onCancel, onSkip,
 }: {
   item: QueueItem;
   busy: boolean;
   asking: boolean;
   onAct: (a: QueueAction) => void;
   onReason: (code: QuoteLossReason) => void;
+  onNote: (note: string) => void;
+  onCancel: () => void;
   onSkip: () => void;
 }) {
   const withheld = item.rows.some((r) => r.restricted);
@@ -658,7 +666,12 @@ function ItemPanel({
         )}
       </Box>
 
-      {asking && (
+      {asking && item.kind === "approval" && (
+        <ReasonNote prompt={item.reasonPrompt} busy={busy}
+                    onNote={onNote} onCancel={onCancel} />
+      )}
+
+      {asking && item.kind === "outcome" && (
         <Box sx={{ borderTop: "1px solid var(--color-divider)", p: 2,
                    bgcolor: "var(--color-accent-100)" }}>
           <Typography variant="subtitle2" sx={{ mb: 1 }}>{item.reasonPrompt}</Typography>
@@ -680,6 +693,40 @@ function ItemPanel({
         </Box>
       )}
     </Paper>
+  );
+}
+
+/** Why a price below cost is being signed, asked where it was signed.
+ *
+ *  A multi-line field, so `Enter` in it is a new line and never the answer. */
+function ReasonNote({ prompt, busy, onNote, onCancel }: {
+  prompt?: string;
+  busy: boolean;
+  onNote: (note: string) => void;
+  onCancel: () => void;
+}) {
+  const [note, setNote] = useState("");
+  return (
+    <Box sx={{ borderTop: "1px solid var(--color-divider)", p: 2,
+               bgcolor: "var(--color-accent-100)" }}>
+      <Typography variant="subtitle2" sx={{ mb: 1 }}>{prompt}</Typography>
+      <TextField
+        label="Reason, kept on the record"
+        multiline minRows={2} fullWidth autoFocus required
+        value={note}
+        onChange={(e) => setNote(e.target.value)}
+        slotProps={{ htmlInput: { maxLength: 2000 } }}
+      />
+      <Stack direction="row" spacing={1.5} sx={{ mt: 1.5 }}>
+        <Button variant="contained" disabled={busy || !note.trim()}
+                onClick={() => onNote(note.trim())} sx={{ minHeight: TOUCH.minHeight }}>
+          Approve with this reason
+        </Button>
+        <Button color="inherit" onClick={onCancel} sx={{ minHeight: TOUCH.minHeight }}>
+          Cancel
+        </Button>
+      </Stack>
+    </Box>
   );
 }
 

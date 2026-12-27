@@ -674,6 +674,10 @@ RESTRICTED types excluded.
 The same four answers are on every decision in Today's queue, which crosses an
 item off only once the server has recorded one: cancelling the note, or a
 refusal, leaves it where it was.
+Approvals sit above them in that queue. An approver's card carries the rate,
+landed cost, margin and line value, and says "Not known" where the server had
+no figure; approving a price below cost asks for the reason there, because the
+server refuses that signature without one.
 
 **What a sync does to a card.** It refreshes a live one and leaves its status
 alone, so VIEWED stays read and ESCALATED stays with its approver. A situation

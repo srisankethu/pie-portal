@@ -103,8 +103,9 @@ export interface QueueItem {
   /** Set when the item is not this reader's to answer: what is happening
    *  instead, and who it is with. */
   waiting?: string;
-  /** An outcome recorded as lost must say which kind of loss it was. The
-   *  screen asks with these, in place, rather than in a dialog. */
+  /** The question an answer has to come with: which kind of loss a lost quote
+   *  was, or why a price below cost is worth signing. Absent where none is
+   *  needed. The screen asks in place, rather than in a dialog. */
   reasonPrompt?: string;
 }
 
@@ -113,14 +114,20 @@ export interface QueueItem {
 /** What a quote-line approval is about, as the server sends it.
  *
  *  `subject` is `Record<string, unknown>` on the wire and carries cost and
- *  margin — so it is **absent for a salesperson**, not blanked here. Read
- *  defensively: a key that is missing is a key the server withheld or never
- *  had, and both mean the same thing to this file. */
+ *  margin — so it is **absent for a salesperson**, not blanked here. A key that
+ *  is missing is one the server withheld or this kind of request never has, and
+ *  there is no row for it. A key that is null is a figure the server looked for
+ *  and did not find, and an approver is told so: no cost on record is often
+ *  the reason the request exists. */
 function subjectRows(req: ApprovalRequest): QueueRow[] {
   const s = (req.subject ?? {}) as Record<string, unknown>;
   const out: QueueRow[] = [];
   const push = (label: string, v: unknown, as: "money" | "pct" | "plain") => {
-    if (v === null || v === undefined || v === "") return;
+    if (v === undefined) return;
+    if (v === null || v === "") {
+      out.push({ label, value: "Not known" });
+      return;
+    }
     const n = typeof v === "string" ? Number(v) : v;
     if (as === "money" && typeof n === "number" && Number.isFinite(n)) {
       out.push({ label, value: money(n) });
@@ -130,38 +137,25 @@ function subjectRows(req: ApprovalRequest): QueueRow[] {
       out.push({ label, value: String(v) });
     }
   };
-  push("Item", s.product ?? s.product_label, "plain");
+  push("Item", s.product_ref, "plain");
   push("Quantity", s.qty, "plain");
-  push("Rate asked", s.proposed_price, "money");
+  push("Rate asked", s.quoted_unit_price, "money");
   push("Landed cost", s.unit_cost, "money");
-  push("Margin at that rate", s.proposed_margin, "pct");
-  push("Floor", s.margin_floor, "pct");
-  push("Rate that clears the floor", s.floor_price, "money");
+  push("Margin at that rate", s.margin, "pct");
   return out;
-}
-
-/** The value held up by this line, where the server sent enough to say so.
- *
- *  Quantity × price is multiplication of two numbers the server computed, not a
- *  commercial figure this file derives: it is the same arithmetic the quote
- *  itself prints on the line, and it is shown only when both arrive. Where
- *  either is missing the item says so rather than rendering a zero. */
-function lineValue(req: ApprovalRequest): string | null {
-  const s = (req.subject ?? {}) as Record<string, unknown>;
-  const qty = Number(s.qty);
-  const price = Number(s.proposed_price);
-  if (!Number.isFinite(qty) || !Number.isFinite(price)) return null;
-  return money(qty * price);
 }
 
 export function approvalItem(req: ApprovalRequest): QueueItem {
   const mine = req.can_decide;
-  const value = lineValue(req);
+  // An escalated decision comes through the same queue and is about no quote.
+  const escalated = req.kind === "DECISION_ESCALATION";
+  const value = req.subject?.line_revenue;
   return {
     id: `approval:${req.approval_request_id}`,
     kind: "approval",
-    kindLabel: req.required_authority === "OWNER"
-      ? "Approval · blocking a quote" : "Approval",
+    kindLabel: escalated ? "Approval · escalated decision"
+      : req.required_authority === "OWNER"
+        ? "Approval · blocking a quote" : "Approval",
     // One group, whichever authority it needs and whoever can answer it: a
     // reader narrowing to approvals wants every price waiting on a person,
     // and their own request sitting under somebody else is the one they most
@@ -175,16 +169,18 @@ export function approvalItem(req: ApprovalRequest): QueueItem {
       .filter(Boolean).join(" · "),
     title: req.title,
     body: req.summary,
-    cost: value,
-    costLabel: "Line value held up",
-    costNote: "the whole quote waits on this",
+    cost: typeof value === "number" ? money(value) : null,
+    costLabel: escalated ? "If left alone" : "Line value held up",
+    costNote: escalated ? undefined : "the whole quote waits on this",
     rows: subjectRows(req),
     // The reason travels with the request, and it is the half of this a
     // salesperson can see on their own ask.
     interpretation: req.reason ? `Their reason: ${req.reason}` : null,
     limits: [],
     links: [
-      { label: "Open the quote", to: pathFor("quotes", req.subject_id) },
+      escalated
+        ? { label: "Open the decision", to: pathFor("detail", req.subject_id) }
+        : { label: "Open the quote", to: pathFor("quotes", req.subject_id) },
       { label: "Every approval", to: PATH.approvals },
     ],
     actions: mine
@@ -198,6 +194,10 @@ export function approvalItem(req: ApprovalRequest): QueueItem {
       ? undefined
       : req.cannot_decide_reason
         ?? "This one is not yours to answer. It is with whoever can.",
+    // The server refuses the signature without it, for every client.
+    reasonPrompt: mine && req.requires_rationale
+      ? "This price is below what the item cost us. Why is this one worth it?"
+      : undefined,
   };
 }
 

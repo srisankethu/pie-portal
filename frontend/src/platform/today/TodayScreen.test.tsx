@@ -49,7 +49,10 @@ const APPROVAL: ApprovalRequest = {
   requested_at: "2026-09-11T03:04:00Z",
   decided_by: null, decided_at: null, decision_note: null,
   thread: [], can_decide: true, is_open: true,
-  subject: { qty: 400, proposed_price: 298, unit_cost: 306 },
+  // The keys `routers/approvals.py` writes for a quote line.
+  subject: { quote_id: "q1", product_ref: "TNMG160404", qty: 400,
+             quoted_unit_price: 298, unit_cost: 306, margin: -0.027,
+             line_revenue: 119200, gross_profit: -3200, below_cost: true },
 };
 
 const DECISION: DecisionDetail = {
@@ -147,7 +150,7 @@ describe("Today", () => {
 
     fireEvent.click(await screen.findByRole("button", { name: /^Approve/ }));
 
-    await waitFor(() => expect(decide).toHaveBeenCalledWith("t", "ap1", "APPROVED"));
+    await waitFor(() => expect(decide).toHaveBeenCalledWith("t", "ap1", "APPROVED", undefined));
     // Advanced on its own: the decision is now the open item.
     expect(await screen.findByRole("heading", { name: /Quoted below cost/ })).toBeInTheDocument();
   });
@@ -160,6 +163,39 @@ describe("Today", () => {
     const answered = await screen.findByText("TNMG160404 at ₹298");
     expect(answered).toBeInTheDocument();
     expect(screen.getByText("approve")).toBeInTheDocument();
+  });
+
+  it("asks why before signing a price below cost, and sends the answer", async () => {
+    // The server refuses that signature without a reason, so a card with
+    // nowhere to type one could not approve it at all.
+    vi.spyOn(papi, "listApprovals").mockResolvedValue(
+      { requests: [{ ...APPROVAL, requires_rationale: true }], pending_for_me: 1 } as never);
+    const decide = vi.spyOn(papi, "decideApproval").mockResolvedValue({} as never);
+    show();
+    await screen.findByRole("heading", { name: /TNMG160404 at ₹298/ });
+
+    // By the key as by the button, and pressing it again is still no answer.
+    fireEvent.keyDown(document.body, { key: "Enter" });
+    const box = await screen.findByRole("textbox", { name: /Reason/ });
+    fireEvent.keyDown(document.body, { key: "Enter" });
+    fireEvent.keyDown(box, { key: "Enter" });
+    expect(screen.getByRole("button", { name: "Approve with this reason" })).toBeDisabled();
+    expect(decide).not.toHaveBeenCalled();
+
+    fireEvent.change(box, { target: { value: " Opens the account " } });
+    fireEvent.click(screen.getByRole("button", { name: "Approve with this reason" }));
+    await waitFor(() => expect(decide)
+      .toHaveBeenCalledWith("t", "ap1", "APPROVED", "Opens the account"));
+    expect(await screen.findByRole("heading", { name: /Quoted below cost/ })).toBeInTheDocument();
+  });
+
+  it("refuses a price below cost without asking why", async () => {
+    vi.spyOn(papi, "listApprovals").mockResolvedValue(
+      { requests: [{ ...APPROVAL, requires_rationale: true }], pending_for_me: 1 } as never);
+    const decide = vi.spyOn(papi, "decideApproval").mockResolvedValue({} as never);
+    show();
+    fireEvent.click(await screen.findByRole("button", { name: /^Refuse/ }));
+    await waitFor(() => expect(decide.mock.calls.map((c) => c[2])).toEqual(["REJECTED"]));
   });
 
   it("moves with the keyboard without touching anything", async () => {
@@ -200,7 +236,7 @@ describe("Today", () => {
     await screen.findByRole("heading", { name: /TNMG160404 at ₹298/ });
 
     fireEvent.keyDown(document.body, { key: "Enter" });
-    await waitFor(() => expect(decide).toHaveBeenCalledWith("t", "ap1", "APPROVED"));
+    await waitFor(() => expect(decide).toHaveBeenCalledWith("t", "ap1", "APPROVED", undefined));
     await screen.findByRole("heading", { name: /Quoted below cost/ });
     // Still held down: the queue has moved on underneath it.
     fireEvent.keyDown(document.body, { key: "Enter", repeat: true });

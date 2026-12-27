@@ -85,7 +85,7 @@ function payload() {
     sources_differ: false, reasons: [], owners: {}, reason_catalogue: CATALOGUE,
     customers: [], principals: [], product_lines: [], months: [], quotes: [],
     awaiting: [{
-      quote_id: "Q-1", customer_id: "cst_1", customer_label: "Pitti Engineering",
+      quote_id: "Q-1", reference: "QB-0001", customer_id: "cst_1", customer_label: "Pitti Engineering",
       status: "SENT", sent_at: "2026-09-10T08:00:00Z", lines: 2, value: 120000,
       allowed_next: ["WON", "LOST"],
     }],

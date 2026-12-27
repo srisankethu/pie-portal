@@ -462,6 +462,28 @@ def test_a_quote_the_erp_decided_counts_with_its_source_and_no_reason(
     assert reasons["PRICE"]["count"] == 5
 
 
+def test_a_quote_goes_by_the_number_people_know_it_by(client_with_erp_decisions):
+    """Both lists named a quote made here by its internal id, which is in no
+    document anybody holds. The books' number first, then the workspace's."""
+    client = client_with_erp_decisions
+    with client.Maker() as s:
+        for number, quote_id, status in ((1, "q-won", "WON"), (2, "q-open", "SENT")):
+            s.add(models.QuoteDraft(
+                quote_id=quote_id, organization_id=ORG, sequence=number,
+                number=f"QB-000{number}", reference=f"QB-000{number}-x",
+                customer_id="c1", customer_name="Acme Engineering"))
+            _decide(s, quote_id, customer="c1", won=True)
+            s.flush()
+            row = s.query(models.QuoteOutcome).filter_by(quote_id=quote_id).one()
+            row.status = status
+        s.commit()
+    body = client.get("/api/v1/insight/quote-outcomes",
+                      headers=_hdr(client, OWNER)).json()
+    shown = {q["quote_id"]: q["reference"] for q in body["quotes"] + body["awaiting"]}
+    assert (shown["e1"], shown["q-won"], shown["q-open"]) == (
+        "EST-e1", "QB-0001", "QB-0002")
+
+
 def _erp_raised_and_recorded(s, ref: str, *, customer: str, lost_to: str,
                              connection_id: str = "cx1",
                              number: str | None = None) -> None:
@@ -709,9 +731,9 @@ def test_quotes_won_in_the_books_are_in_the_win_rate_beside_the_losses(client):
     assert (body["won"], body["lost"], body["decided"]) == (27, 7, 34)
     assert body["win_rate"] == pytest.approx(27 / 34, abs=1e-4)
     assert body["erp_decided_quotes"] == 22
-    # Priced from the ERP's own lines, before tax.
-    assert next(q for q in body["quotes"]
-                if q["reference"] == "EST-won-0")["value"] == 1000
+    # Priced from the ERP's own lines, before tax, and counting them.
+    won = next(q for q in body["quotes"] if q["reference"] == "EST-won-0")
+    assert (won["value"], won["lines"]) == (1000, 1)
     # The one nobody has answered is said, and is in neither count.
     assert body["unanswered_in_books"] == 1
     ids = [q["row_id"] for q in body["quotes"]]

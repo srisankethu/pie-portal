@@ -84,7 +84,7 @@ type QuoteRow = {
 };
 
 type AwaitingRow = {
-  quote_id: string; customer_id: string | null; customer_label: string;
+  quote_id: string; reference: string; customer_id: string | null; customer_label: string;
   status: QuoteOutcomeStatus; sent_at: string | null;
   lines: number; value: number; allowed_next: QuoteOutcomeStatus[];
 };
@@ -326,7 +326,7 @@ function OutcomePanel({
               height={Math.min(420, 100 + awaiting.length * 44)}
               columns={[
                 text<AwaitingRow>("customer_label", "Customer", { minWidth: 200 }),
-                text<AwaitingRow>("quote_id", "Quote", { flex: 0.6, minWidth: 130 }),
+                text<AwaitingRow>("reference", "Quote", { flex: 0.6, minWidth: 130 }),
                 {
                   field: "status" as never, headerName: "State", width: 110,
                   cellRenderer: (p: { data?: AwaitingRow }) => (p.data ? (

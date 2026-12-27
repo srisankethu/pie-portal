@@ -1410,7 +1410,8 @@ def _decided_quotes(decided: list[quote_service.OutcomeOfRecord],
                     customer_names: dict[str, str],
                     principal_of: dict[str, str],
                     line_of: dict[str, str],
-                    erp_values: Optional[dict[str, Decimal]] = None,
+                    erp_values: Optional[dict[str, tuple[Decimal, int]]] = None,
+                    numbers: Optional[dict[str, str]] = None,
                     ) -> list[outcomes_view.DecidedQuote]:
     """Decided quotes and their priced lines, as the grain the view computes on.
 
@@ -1439,6 +1440,7 @@ def _decided_quotes(decided: list[quote_service.OutcomeOfRecord],
         party = row if row is not None else rec.erp
         quote_id = row.quote_id if row is not None else None
         lines = lines_by_quote.get(quote_id or "") or []
+        line_count = len(lines)
         if lines:
             value = sum((_line_value(ln) for ln in lines), Decimal("0"))
             # Only a fully-costed quote carries a profit. See ``DecidedQuote``.
@@ -1446,15 +1448,17 @@ def _decided_quotes(decided: list[quote_service.OutcomeOfRecord],
             gross_profit = (sum((Decimal(p) for p in profits), Decimal("0"))
                             if all(p is not None for p in profits) else None)
         elif rec.erp is not None and (erp_values or {}).get(rec.erp.quote_document_id) is not None:
-            value, gross_profit = erp_values[rec.erp.quote_document_id], None
+            (value, line_count), gross_profit = erp_values[rec.erp.quote_document_id], None
         else:
             continue
         won = rec.status is QuoteOutcomeStatus.WON
         out.append(outcomes_view.DecidedQuote(
             quote_id=quote_id,
-            # Readable: the ERP's own number for a quote it raised, which is
-            # what a person can search for in their own book.
-            reference=(quote_id
+            # Readable: the number the quote goes by (``_quote_numbers``), or the
+            # ERP's own for a quote it raised, which is what a person can search
+            # for in their own book.
+            reference=((numbers or {}).get(quote_id or "")
+                       or quote_id
                        or (rec.erp.number or rec.erp.external_ref if rec.erp else None)
                        or row.quote_document_ref
                        or row.quote_outcome_id),
@@ -1476,7 +1480,7 @@ def _decided_quotes(decided: list[quote_service.OutcomeOfRecord],
             loss_reason=("" if won
                          else (rec.loss_reason or LOSS_REASON_NOT_RECORDED)),
             decided_on=rec.decided_on,
-            lines=len(lines),
+            lines=line_count,
             value=value,
             gross_profit=gross_profit,
             source=rec.source.value if rec.source else "",
@@ -1573,6 +1577,8 @@ class _QuoteEvidence:
     decided: list[quote_service.OutcomeOfRecord]
     awaiting: list[models.QuoteOutcome]
     lines_by_quote: dict[str, list[models.QuoteDecision]]
+    #: What each quote made here is called. See ``_quote_numbers``.
+    numbers: dict[str, str]
     principal_names: dict[str, str]
     quotes: list[outcomes_view.DecidedQuote]
     #: The accounts the ERP's own quotes were narrowed to, ``None`` for the book.
@@ -1590,9 +1596,33 @@ def _records_of(session: Session, org: str,
     return quote_service.records_for_rows(session, org, rows)
 
 
-def _erp_line_values(session: Session, org: str,
-                     docs: list[models.QuoteDoc]) -> dict[str, Decimal]:
-    """Σ of each ERP document's *priced* line amounts, keyed by its id.
+def _quote_numbers(session: Session, org: str,
+                   rows: list[models.QuoteOutcome],
+                   records: dict[str, quote_service.OutcomeOfRecord],
+                   ) -> dict[str, str]:
+    """What a person calls each quote made here, keyed by its id.
+
+    The number on the document in the books where there is one, since that is
+    what the customer quotes back, else the workspace's own ``QB-0001``. A quote
+    neither knows is left out and goes by its id.
+    """
+    ids = {r.quote_id for r in rows if r.quote_id}
+    if not ids:
+        return {}
+    drafts = {quote_id: number for quote_id, number in session.execute(
+        select(models.QuoteDraft.quote_id, models.QuoteDraft.number)
+        .where(models.QuoteDraft.organization_id == org,
+               models.QuoteDraft.quote_id.in_(ids)))}
+    in_books = {r.quote_id: records[r.quote_outcome_id].erp.number for r in rows
+                if r.quote_id and records[r.quote_outcome_id].erp is not None}
+    return {qid: name for qid in ids
+            if (name := in_books.get(qid) or drafts.get(qid))}
+
+
+def _erp_line_values(session: Session, org: str, docs: list[models.QuoteDoc],
+                     ) -> dict[str, tuple[Decimal, int]]:
+    """Σ of each ERP document's *priced* line amounts and how many there are,
+    keyed by its id.
 
     The value a decided quote counts at when this platform holds no snapshot
     for it. Pre-tax line amounts, summed — the same grain as ``line_revenue``
@@ -1608,17 +1638,17 @@ def _erp_line_values(session: Session, org: str,
     by_key: dict[tuple[str, Optional[str]], list[str]] = defaultdict(list)
     for d in docs:
         by_key[(d.external_ref, d.connection_id)].append(d.quote_document_id)
-    out: dict[str, Decimal] = {}
-    for ref, connection_id, amount in session.execute(
+    out: dict[str, tuple[Decimal, int]] = {}
+    for ref, connection_id, amount, priced in session.execute(
             select(models.ErpQuoteLine.quote_ref, models.ErpQuoteLine.connection_id,
-                   func.sum(models.ErpQuoteLine.amount))
+                   func.sum(models.ErpQuoteLine.amount), func.count())
             .where(models.ErpQuoteLine.organization_id == org,
                    models.ErpQuoteLine.quote_ref.in_(refs),
                    models.ErpQuoteLine.amount.is_not(None))
             .group_by(models.ErpQuoteLine.quote_ref,
                       models.ErpQuoteLine.connection_id)):
         for quote_document_id in by_key.get((ref, connection_id), ()):
-            out[quote_document_id] = Decimal(str(amount))
+            out[quote_document_id] = (Decimal(str(amount)), priced)
     return out
 
 
@@ -1651,12 +1681,13 @@ def _quote_evidence(session: Session, principal: Principal,
     erp_values = _erp_line_values(session, org, [
         rec.erp for rec in decided if rec.erp is not None
         and not (rec.human and lines_by_quote.get(rec.human.quote_id or ""))])
+    numbers = _quote_numbers(session, org, rows, records)
     return _QuoteEvidence(
         org=org, snapshot=snapshot, th=th, as_of=clock.today(th.timezone),
         decided=decided, awaiting=awaiting, lines_by_quote=lines_by_quote,
-        principal_names=principal_names,
+        numbers=numbers, principal_names=principal_names,
         quotes=_decided_quotes(decided, lines_by_quote, snapshot.customer_names,
-                               principal_of, line_of, erp_values),
+                               principal_of, line_of, erp_values, numbers),
         erp_customer_ids=scope)
 
 
@@ -1700,6 +1731,7 @@ def quote_outcomes(months: int = Query(12, ge=1, le=36),
     result["awaiting"] = [
         {
             "quote_id": row.quote_id,
+            "reference": ev.numbers.get(row.quote_id or "") or row.quote_id,
             "customer_id": row.customer_id,
             "customer_label": (snapshot.customer_names.get(row.customer_id or "")
                                or row.customer_ref or "Unattributed"),

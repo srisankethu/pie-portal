@@ -577,18 +577,15 @@ def test_two_workers_rebuilding_one_catalogue_at_start_up_both_finish(
         return catalog._merge_decoded([{"key": "a", "path": str(source)}], out,
                                       tag="source_key", namespace="cx_sls")
 
-    monkeypatch.syspath_prepend(str(catalog.settings.PIE_PARSER_ROOT))
-    from identity import store as records
-    real, others = records.record_namespace, []
+    real, others = catalog.os.replace, []
 
-    def another_worker_finishes_meanwhile(rec):
+    def another_worker_finishes_first(src, dst):
         if not others:
             others.append(None)
             others[0] = merge()
-        return real(rec)
+        return real(src, dst)
 
-    monkeypatch.setattr(records, "record_namespace",
-                        another_worker_finishes_meanwhile)
+    monkeypatch.setattr(catalog.os, "replace", another_worker_finishes_first)
     assert merge()["records"] == 1
     assert others[0]["records"] == 1
     assert len(out.read_text(encoding="utf-8").splitlines()) == 1

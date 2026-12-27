@@ -223,14 +223,6 @@ def test_a_salesperson_cannot_ask_whether_a_line_is_below_the_floor(
     assert "economics" not in sales_view["lines"][0]
 
 
-# ── the second cost basis ───────────────────────────────────────────────────
-#
-# The books answer "what have we paid for this item". On a first-time part they
-# answer nothing, and the assessment said NO_COST_BASIS while the desk sat on a
-# supplier's offer it had no field for. These cover the field, and the gate on
-# reading one back: what a person writes is their own number, so writing is open
-# to every role — but a cost management recorded is management's, and §1 does not
-# stop applying because it was typed into a quote rather than read from a bill.
 @pytest.mark.requires_pie
 def test_a_quantity_can_be_corrected_without_losing_the_line(client, sales_hdr):
     """Read wrongly, or changed by the customer. Removing the line and pasting it
@@ -251,6 +243,7 @@ def test_a_quantity_can_be_corrected_without_losing_the_line(client, sales_hdr):
         before["supplyCode"], 1000, "USER")
 
 
+@pytest.mark.requires_pie
 @pytest.mark.parametrize("quantity", (0, -5, 2.5))
 def test_a_quantity_nobody_can_supply_is_refused_and_changes_nothing(
         client, sales_hdr, quantity):
@@ -266,6 +259,15 @@ def test_a_quantity_nobody_can_supply_is_refused_and_changes_nothing(
     assert after["reqQty"] == 10
 
 
+# ── the second cost basis ───────────────────────────────────────────────────
+#
+# The books answer "what have we paid for this item". On a first-time part they
+# answer nothing, and the assessment said NO_COST_BASIS while the desk sat on a
+# supplier's offer it had no field for. These cover the field, and the gate on
+# reading one back: what a person writes is their own number, so writing is open
+# to every role — but a cost management recorded is management's, and §1 does not
+# stop applying because it was typed into a quote rather than read from a bill.
+@pytest.mark.requires_pie
 def test_a_salesperson_may_record_a_cost_price_and_it_drives_the_margin(
         client, sales_hdr, mgmt_hdr):
     q = client.post("/api/v1/quotes", json={"customer": "Pitti"},

@@ -183,6 +183,24 @@ def test_consistency_counts_only_months_they_could_have_traded_in():
     assert bonds.consistency_of(0, 0) is None
 
 
+@pytest.mark.parametrize("months", [12, 24, 36])
+def test_a_customer_who_never_missed_a_month_is_consistent_in_any_window(months):
+    """Three years without a gap scored a third of a new customer's consistency
+    on the twelve-month setting: the months traded were counted in the window
+    and the months missed since the first document."""
+    every_month = [date(y, m, 5) for y in range(2023, 2027) for m in range(1, 13)
+                   if date(2023, 9, 1) <= date(y, m, 5) <= AS_OF]
+    lines = [bonds.TradeLine("old", d, 5000.0, "i", f"old-{d}", category=CUTTING)
+             for d in every_month]
+    lines += [bonds.TradeLine("new", d, 5000.0, "i", f"new-{d}", category=CUTTING)
+              for d in every_month[-12:]]
+
+    built = _build(lines, months=months)
+    by_id = {b["counterparty_id"]: b for b in built["bonds"]}
+    assert by_id["old"]["facets"]["consistency"] == 1.0
+    assert by_id["old"]["score"] == by_id["new"]["score"]
+
+
 # ── the composite ────────────────────────────────────────────────────────────
 def test_a_missing_facet_is_dropped_and_renormalised_not_scored_as_zero():
     """A customer with no due dates on record has *unknown* payment behaviour.

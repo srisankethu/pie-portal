@@ -534,8 +534,8 @@ def _one(party: str, rows: list[TradeLine], names: dict[str, str], as_of: date, 
         # which reads as a rounding bug and is really a claim about tomorrow.
         when = min(period.end, as_of)
         facets = _facets_at(
-            doc_days, when, first=first, window=window, upto=i,
-            monthly=monthly, trailing=trailing, book_trailing=book_trailing,
+            doc_days, when, first=first, upto=i,
+            trailing=trailing, book_trailing=book_trailing,
             categories_bought=cats_upto[i], categories_sold=sold,
             reliability=reliability,
             thresholds=thresholds, signal_thresholds=signal_thresholds)
@@ -555,8 +555,8 @@ def _one(party: str, rows: list[TradeLine], names: dict[str, str], as_of: date, 
     # Today's bond is the last frame's facets recomputed against ``as_of``
     # rather than against the last month end, so "days since" is today's answer.
     facets = _facets_at(
-        doc_days, as_of, first=first, window=window, upto=len(window) - 1,
-        monthly=monthly, trailing=trailing, book_trailing=book_trailing,
+        doc_days, as_of, first=first, upto=len(window) - 1,
+        trailing=trailing, book_trailing=book_trailing,
         categories_bought=len(seen_cats), categories_sold=sold,
         reliability=reliability,
         thresholds=thresholds, signal_thresholds=signal_thresholds)
@@ -588,8 +588,7 @@ def _one(party: str, rows: list[TradeLine], names: dict[str, str], as_of: date, 
     return bond, points
 
 
-def _facets_at(doc_days: list[date], when: date, *, first: date,
-               window: list[periods.Period], upto: int, monthly: list[float],
+def _facets_at(doc_days: list[date], when: date, *, first: date, upto: int,
                trailing: list[float], book_trailing: list[float],
                categories_bought: int, categories_sold: int,
                reliability: Optional[Reliability],
@@ -604,9 +603,11 @@ def _facets_at(doc_days: list[date], when: date, *, first: date,
         min_orders=signal_thresholds.dormancy_min_orders,
         multiplier=signal_thresholds.dormancy_interval_multiplier)
 
+    # Both halves over the whole relationship. Months traded inside the window
+    # against every month since the first document marks the oldest accounts
+    # down, and further the shorter the window on screen.
     eligible = _months_between(first, when)
-    active = sum(1 for i in range(upto + 1)
-                 if monthly[i] > 0 and window[i].end >= first)
+    active = len({(day.year, day.month) for day in upto_docs})
     share = ((trailing[upto] / book_trailing[upto])
              if book_trailing[upto] > 0 else None)
 

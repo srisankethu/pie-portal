@@ -4823,6 +4823,8 @@ class SimulationRequest(BaseModel):
     price_change_pct: Optional[float] = Field(None, ge=-0.9, le=2.0)
     assumed_volume_change: float = Field(0.0, ge=-1.0, le=2.0)
     floor: Optional[float] = Field(None, ge=0.0, lt=1.0)
+    #: Who to win back. Empty means everybody who has gone quiet: the customers
+    #: the home page counts, whose "Model it" opens this scenario.
     customer_ids: list[str] = Field(default_factory=list)
     recovery_share: float = Field(1.0, ge=0.0, le=1.0)
     # Scope: leaving both unset simulates the whole book.
@@ -4914,6 +4916,14 @@ def _state_scenario(session: Session, org: str, th, body: "SimulationRequest",
         days=body.delay_days, as_of=as_of)
 
 
+def _quiet_customers(session: Session, principal: Principal) -> list[str]:
+    rows, names, as_of, _folded = _flow_rows(session, principal)
+    if as_of is None:
+        return []
+    quiet = cohorts.dormancy(rows, names, as_of, limit=None)
+    return [c["customer_id"] for c in quiet["customers"]]
+
+
 @router.post("/simulate")
 def run_simulation(body: SimulationRequest,
                    principal: Principal = Depends(require_manager_or_owner),
@@ -4946,11 +4956,9 @@ def run_simulation(body: SimulationRequest,
         result = simulate.margin_floor(
             lines, floor=body.floor if body.floor is not None else th.margin_floor)
     elif body.scenario == simulate.CUSTOMER_RECOVERY:
-        if not body.customer_ids:
-            raise HTTPException(status.HTTP_400_BAD_REQUEST,
-                                "customer_ids is required for CUSTOMER_RECOVERY.")
         result = simulate.customer_recovery(
-            lines, customer_ids=body.customer_ids,
+            lines, customer_ids=body.customer_ids or _quiet_customers(
+                session, principal),
             recovery_share=body.recovery_share)
     else:
         raise HTTPException(
@@ -5587,6 +5595,34 @@ def withholding_crossings(principal: Principal = Depends(require_manager_or_owne
                        "No supplier is near the threshold this financial year.")))
 
 
+def _sales_on_file_from(session: Session, org: str) -> dict[str, date]:
+    """The day each company's sales are on file from, by connection.
+
+    The earliest start date a finished sync of it asked for, because a book read
+    from 1 April whose first invoice is dated the 3rd is complete. Its first
+    invoice where that is earlier, or where no such sync is on record.
+    """
+    asked = session.execute(
+        select(models.SyncRun.connection_id, func.min(models.SyncRun.since))
+        .where(models.SyncRun.organization_id == org,
+               models.SyncRun.status == "OK",
+               models.SyncRun.connection_id.is_not(None),
+               models.SyncRun.since.is_not(None))
+        .group_by(models.SyncRun.connection_id)).all()
+    sold = session.execute(
+        select(models.Customer.connection_id, func.min(models.SalesTxn.date))
+        .join(models.SalesTxn,
+              models.SalesTxn.customer_id == models.Customer.customer_id)
+        .where(models.SalesTxn.organization_id == org,
+               models.SalesTxn.line_revenue > 0,
+               models.Customer.connection_id.is_not(None))
+        .group_by(models.Customer.connection_id)).all()
+    out: dict[str, date] = {}
+    for connection_id, day in (*asked, *sold):
+        out[connection_id] = min(day, out.get(connection_id, day))
+    return out
+
+
 @router.get("/self-funding")
 def self_funding(principal: Principal = Depends(require_owner),
                  session: Session = Depends(get_session)) -> dict:
@@ -5630,7 +5666,7 @@ def self_funding(principal: Principal = Depends(require_owner),
                 for c in _companies(session, org) if c["customers"]}
 
     built = selffunding.reading(
-        rows, entities=entities,
+        rows, entities=entities, on_file_from=_sales_on_file_from(session, org),
         # Today rather than the book's own last trading day: which financial
         # years have *closed* is a fact about the calendar, not about when this
         # business last raised an invoice.

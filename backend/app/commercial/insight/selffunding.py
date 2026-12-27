@@ -62,7 +62,7 @@ from __future__ import annotations
 
 from datetime import date
 from decimal import Decimal
-from typing import Iterable, Optional
+from typing import Iterable, Mapping, Optional
 
 from .msme import fy_of
 from .periods import Period, label_for, revenue_in_exact
@@ -130,12 +130,17 @@ def _absent_from(entities: dict[str, str], figures: dict[str, str]) -> list[str]
 
 
 def reading(sales: Iterable[TradeRow], *, entities: dict[str, str],
-            as_of: date, th) -> dict:
+            on_file_from: Mapping[str, date], as_of: date, th) -> dict:
     """Retained profit against revenue growth, for the latest complete year.
 
     ``entities`` maps each trading entity's id to its label — every one of them
     has to have a confirmed figure before anything is asserted, and the labels
     are what makes the refusal readable rather than a list of ids.
+
+    ``on_file_from`` is the day each entity's sales are on file from. An import
+    that began part-way through the earlier year leaves that year short, and the
+    missing months read as growth: a book selling the same every month was told
+    it had tripled.
 
     ``as_of`` bounds which years may be reported: a year that has not finished
     has no retained profit to confirm, and a figure entered against it is an
@@ -203,6 +208,20 @@ def reading(sales: Iterable[TradeRow], *, entities: dict[str, str],
             f"No revenue is on record for {prior.label}, so there is no growth "
             f"to measure {chosen} against. Growth needs a comparable prior "
             f"year; a percentage off a zero base is not one.",
+            financial_year=chosen, confirmed_years=confirmed_years)
+
+    short = [(label, on_file_from.get(eid))
+             for eid, label in sorted(entities.items(), key=lambda e: e[1])
+             if eid not in on_file_from or on_file_from[eid] > prior.start]
+    if short:
+        whose = "; ".join(
+            f"{label}'s from {start.isoformat()}" if start
+            else f"{label} has none" for label, start in short)
+        return _blocked(
+            f"The sales on file do not cover all of {prior_fy}, which began on "
+            f"{prior.start.isoformat()}: {whose}. Compared with {chosen}, the "
+            f"missing months would read as growth. Sync from "
+            f"{prior.start.isoformat()} or earlier and this can be read.",
             financial_year=chosen, confirmed_years=confirmed_years)
 
     growth = revenue_now - revenue_before

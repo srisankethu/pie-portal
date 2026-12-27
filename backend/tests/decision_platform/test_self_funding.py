@@ -21,6 +21,8 @@ from app.commercial.policy import PolicyError, _coerce, validate
 ENTITIES = {"cx_sls": "SLS Engineers", "cx_4u": "4U Precision"}
 #: After FY2025-26 has closed, so that year is a candidate and FY2026-27 is not.
 AFTER = date(2026, 8, 1)
+#: Both companies' books read from before any year these tests compare.
+ON_FILE = {"cx_sls": date(2023, 4, 1), "cx_4u": date(2023, 4, 1)}
 
 
 @dataclass(frozen=True)
@@ -49,7 +51,7 @@ def _th(**rows: str) -> CommercialThresholds:
 # ── the refusals ────────────────────────────────────────────────────────────
 def test_nothing_is_asserted_before_any_figure_is_confirmed():
     built = selffunding.reading(_book("10000000", "14000000"),
-                                entities=ENTITIES, as_of=AFTER,
+                                entities=ENTITIES, on_file_from=ON_FILE, as_of=AFTER,
                                 th=CommercialThresholds())
 
     assert built["verdict"] == selffunding.UNKNOWN
@@ -61,7 +63,7 @@ def test_the_refusal_never_reports_a_zero_or_a_gross_profit_stand_in():
     """The failure mode this module exists to avoid: an unconfirmed book must
     not carry a retained figure at all, however benign."""
     built = selffunding.reading(_book("10000000", "14000000"),
-                                entities=ENTITIES, as_of=AFTER,
+                                entities=ENTITIES, on_file_from=ON_FILE, as_of=AFTER,
                                 th=CommercialThresholds())
 
     assert "retained_pat" not in built
@@ -73,7 +75,7 @@ def test_a_partly_confirmed_year_is_refused_and_names_who_is_missing():
     """Two entities' profit against three entities' revenue understates what was
     kept, which manufactures a shortfall rather than reporting one."""
     built = selffunding.reading(_book("10000000", "14000000"),
-                                entities=ENTITIES, as_of=AFTER,
+                                entities=ENTITIES, on_file_from=ON_FILE, as_of=AFTER,
                                 th=_th(cx_sls="900000"))
 
     assert built["verdict"] == selffunding.UNKNOWN
@@ -88,7 +90,7 @@ def test_a_year_that_has_not_closed_is_not_read():
         ("cx_sls", "FY2026-27", "900000"), ("cx_4u", "FY2026-27", "500000")))
 
     built = selffunding.reading(_book("10000000", "14000000"),
-                                entities=ENTITIES, as_of=AFTER, th=th)
+                                entities=ENTITIES, on_file_from=ON_FILE, as_of=AFTER, th=th)
 
     assert built["verdict"] == selffunding.UNKNOWN
     assert "has not finished" in built["blocked_by"]
@@ -97,17 +99,44 @@ def test_a_year_that_has_not_closed_is_not_read():
 def test_no_prior_year_revenue_is_a_refusal_not_infinite_growth():
     rows = [Row("c1", date(2025, 9, 1), Decimal("14000000"))]
 
-    built = selffunding.reading(rows, entities=ENTITIES, as_of=AFTER,
+    built = selffunding.reading(rows, entities=ENTITIES, on_file_from=ON_FILE, as_of=AFTER,
                                 th=_th(cx_sls="900000", cx_4u="500000"))
 
     assert built["verdict"] == selffunding.UNKNOWN
     assert "comparable prior year" in built["blocked_by"]
 
 
+@pytest.mark.parametrize("on_file, named", [
+    ({"cx_sls": date(2023, 4, 1), "cx_4u": date(2024, 12, 27)}, "4U Precision's from 2024-12-27"),
+    ({"cx_sls": date(2023, 4, 1)}, "4U Precision has none"),
+])
+def test_an_earlier_year_only_partly_on_file_is_a_refusal_not_growth(on_file, named):
+    """A book selling the same every month, imported from December 2024, was
+    reported as tripling. One company short is enough: the growth is the whole
+    book's."""
+    built = selffunding.reading(_book("4000000", "12000000"),
+                                entities=ENTITIES, on_file_from=on_file,
+                                as_of=AFTER, th=_th(cx_sls="900000", cx_4u="500000"))
+
+    assert built["verdict"] == selffunding.UNKNOWN
+    assert named in built["blocked_by"]
+    assert "2024-04-01" in built["blocked_by"]
+    assert "SLS Engineers" not in built["blocked_by"]
+    assert "revenue_growth" not in built
+
+
+def test_a_book_on_file_from_the_first_day_of_the_earlier_year_is_read():
+    first = {eid: date(2024, 4, 1) for eid in ENTITIES}
+    built = selffunding.reading(_book("10000000", "14000000"),
+                                entities=ENTITIES, on_file_from=first,
+                                as_of=AFTER, th=_th(cx_sls="900000", cx_4u="500000"))
+    assert built["confirmed"] is True
+
+
 def test_a_book_with_no_trading_entity_refuses_rather_than_summing_nothing():
     """Empty entities would make "everybody has confirmed" vacuously true."""
     built = selffunding.reading(_book("10000000", "14000000"), entities={},
-                                as_of=AFTER, th=_th(cx_sls="900000"))
+                                on_file_from=ON_FILE, as_of=AFTER, th=_th(cx_sls="900000"))
 
     assert built["verdict"] == selffunding.UNKNOWN
     assert "No connected company has traded" in built["blocked_by"]
@@ -118,7 +147,7 @@ def test_retained_profit_below_the_whole_increase_is_undetermined_not_a_shortfal
     """Growth consumes working capital, a fraction of the increase, and that
     fraction is not measured here — so below the line is "cannot tell"."""
     built = selffunding.reading(_book("10000000", "14000000"),
-                                entities=ENTITIES, as_of=AFTER,
+                                entities=ENTITIES, on_file_from=ON_FILE, as_of=AFTER,
                                 th=_th(cx_sls="900000", cx_4u="500000"))
 
     assert built["confirmed"] is True
@@ -130,7 +159,7 @@ def test_retained_profit_below_the_whole_increase_is_undetermined_not_a_shortfal
 
 def test_retained_profit_above_the_whole_increase_is_covered():
     built = selffunding.reading(_book("10000000", "11000000"),
-                                entities=ENTITIES, as_of=AFTER,
+                                entities=ENTITIES, on_file_from=ON_FILE, as_of=AFTER,
                                 th=_th(cx_sls="900000", cx_4u="500000"))
 
     assert built["verdict"] == selffunding.COVERED
@@ -138,7 +167,7 @@ def test_retained_profit_above_the_whole_increase_is_covered():
 
 def test_a_book_that_did_not_grow_has_nothing_to_fund():
     built = selffunding.reading(_book("14000000", "13000000"),
-                                entities=ENTITIES, as_of=AFTER,
+                                entities=ENTITIES, on_file_from=ON_FILE, as_of=AFTER,
                                 th=_th(cx_sls="900000", cx_4u="500000"))
 
     assert built["verdict"] == selffunding.NOT_GROWING
@@ -149,7 +178,7 @@ def test_a_book_that_did_not_grow_has_nothing_to_fund():
 
 def test_a_loss_year_is_representable_and_is_the_reading_that_matters():
     built = selffunding.reading(_book("10000000", "14000000"),
-                                entities=ENTITIES, as_of=AFTER,
+                                entities=ENTITIES, on_file_from=ON_FILE, as_of=AFTER,
                                 th=_th(cx_sls="-400000", cx_4u="-100000"))
 
     assert built["retained_pat"] == -500_000.0
@@ -161,7 +190,7 @@ def test_the_two_rates_share_a_base_so_the_gap_is_percentage_points():
     """Growth and retention are both over the *previous* year's revenue, which
     is the only thing that makes their difference meaningful."""
     built = selffunding.reading(_book("10000000", "14000000"),
-                                entities=ENTITIES, as_of=AFTER,
+                                entities=ENTITIES, on_file_from=ON_FILE, as_of=AFTER,
                                 th=_th(cx_sls="900000", cx_4u="500000"))
 
     assert built["growth_ratio"] == pytest.approx(0.4)
@@ -175,7 +204,7 @@ def test_money_survives_as_decimal_rather_than_through_a_float():
     built = selffunding.reading(
         [Row("c1", date(2024, 9, 1), Decimal("10000000.00")),
          Row("c1", date(2025, 9, 1), Decimal("10000000.10"))],
-        entities=ENTITIES, as_of=AFTER,
+        entities=ENTITIES, on_file_from=ON_FILE, as_of=AFTER,
         th=_th(cx_sls="0.07", cx_4u="0.03"))
 
     assert built["retained_pat"] == 0.10
@@ -192,7 +221,7 @@ def test_the_year_read_is_the_newest_one_every_entity_has_answered_for():
     rows = _book("10000000", "14000000") + [
         Row("c1", date(2023, 9, 1), Decimal("8000000"))]
 
-    built = selffunding.reading(rows, entities=ENTITIES, as_of=AFTER, th=th)
+    built = selffunding.reading(rows, entities=ENTITIES, on_file_from=ON_FILE, as_of=AFTER, th=th)
 
     assert built["confirmed"] is True
     assert built["financial_year"] == "FY2024-25"

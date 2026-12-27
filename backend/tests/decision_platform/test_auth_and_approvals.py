@@ -10,7 +10,7 @@ The tests that matter here are the ones that fail if any of that comes back.
 """
 from __future__ import annotations
 
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 
 import pytest
@@ -161,6 +161,30 @@ def test_repeated_bad_logins_are_throttled(client):
         assert s.get(models.User, "usr_owner").login_failures_count >= LOGIN_THROTTLE_THRESHOLD
     finally:
         s.close()
+
+
+def test_a_password_reset_lets_a_locked_out_person_back_in(client):
+    """An owner's only remedy. The right new password answered 429."""
+    from app.authz import LOGIN_THROTTLE_THRESHOLD
+
+    for _ in range(LOGIN_THROTTLE_THRESHOLD):
+        _login(client, SALES, "wrong")
+    assert _login(client, SALES).status_code == 429
+
+    issued = client.post("/api/v1/admin/users/usr_sales/reset-password",
+                         headers=_hdr(client, OWNER)).json()["temporary_password"]
+    assert _login(client, SALES, issued).status_code == 200
+
+
+@pytest.mark.parametrize("failures", [12, 60])
+def test_the_wait_after_failed_sign_ins_stops_growing(failures):
+    """Whoever knows an address can fail against it, so an uncapped wait is a
+    way to keep its owner out. Sixty used to overflow the date instead."""
+    from app import authz
+
+    user = models.User(login_failures_count=failures,
+                       login_failures_last_at=datetime.now(timezone.utc))
+    assert 0 < authz.is_login_throttled(user) <= 15 * 60 + 1
 
 
 def test_login_hashes_even_for_an_unknown_account(client, monkeypatch):

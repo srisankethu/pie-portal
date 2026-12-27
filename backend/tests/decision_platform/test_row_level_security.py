@@ -767,6 +767,40 @@ def test_signup_can_still_tell_a_taken_address_from_a_free_one(migrated):
         engine.dispose()
 
 
+def test_adding_a_colleague_whose_address_another_tenant_holds_is_refused(migrated):
+    """The policy hides the other tenant's user, so the check passed and the
+    insert died on the unique index: a 500 where one database gives a 409."""
+    from fastapi import HTTPException
+
+    from app.authz import Principal
+    from app.domain.enums import Role
+    from app.routers import admin
+
+    _seed_two_tenants(migrated)
+    with sessionmaker(bind=migrated, future=True)() as session:
+        if session.get(models.User, "rls-taken") is None:
+            session.add(models.User(user_id="rls-taken", organization_id=ORG_A,
+                                    email="colleague@example.test", name="A",
+                                    role="SALESPERSON", active=True))
+            session.commit()
+
+    engine = create_engine(RLS_URL, future=True)
+    try:
+        with sessionmaker(bind=engine, future=True)() as session:
+            tenancy.set_tenant(session, ORG_B)
+            with pytest.raises(HTTPException) as refused:
+                admin.create_user(
+                    admin.CreateUser(email="Colleague@example.test", name="B",
+                                     role=Role.SALESPERSON),
+                    Principal(user_id="rls-owner", organization_id=ORG_B,
+                              role=Role.OWNER, name="B", email=None), session)
+            session.rollback()
+        assert refused.value.status_code == 409
+        assert refused.value.detail == "An account already exists with that email"
+    finally:
+        engine.dispose()
+
+
 def test_a_deactivated_account_still_holds_its_address(migrated):
     """`app_email_registered` deliberately does not filter on `active`, unlike
     `app_login_lookup`. The row seeded above is inactive; sign-up must still

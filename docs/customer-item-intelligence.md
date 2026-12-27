@@ -185,7 +185,10 @@ See that file for the current defaults and their env variable names.
 
 Metrics are **derived and disposable**. They are recomputed:
 
-- automatically after each Zoho sync, scoped to the customers the sync touched;
+- automatically after each Zoho sync, for the whole book. Every window ends on
+  the organization's latest sale that is not dated in the future, so one new
+  sale moves every row, including those of customers who have stopped buying.
+  Only the customers the sync touched raise findings in the decision queue;
 - on demand for one customer or the whole organization;
 - from already-synced local data — **a Zoho re-sync is never required** just
   because the metric logic changed.

@@ -172,8 +172,14 @@ def evaluate(
     benchmark: Optional[ItemBenchmark],
     th: CommercialThresholds,
     review_needs_approval: bool = False,
+    cost_since_last_sale_pct: Optional[float] = None,
 ) -> list[QuoteException]:
     """Run every rule, then rank. Pure; identical inputs give an identical list.
+
+    ``cost_since_last_sale_pct`` is how far the item's cost on record has moved
+    since this customer last bought it. From the books alone, never from a cost
+    typed onto the line: a caller who could vary it would find the old cost at
+    the value where the rule reading it starts to fire.
 
     ``review_needs_approval`` is ``OrgPolicy.require_approval_below_review_floor``
     — whether a line under the *review* floor needs a signature or only a
@@ -392,21 +398,34 @@ def evaluate(
 
     # ── trend rules ─────────────────────────────────────────────────────────
     if trends_usable and metrics is not None:
-        cost_up = (metrics.cost_change_pct is not None
-                   and metrics.cost_change_pct >= th.meaningful_cost_increase_pct)
-        if cost_up and last is not None and price <= last.value * (Decimal("1") + tol):
+        # The last price is behind the cost in one of two ways: the cost has
+        # risen since they paid it, or it rose earlier and their price never
+        # followed (and the cost has not since come back down). A last price
+        # that already absorbed the rise is not behind, and repeating it is a
+        # correct quote.
+        moved = cost_since_last_sale_pct
+        material = th.meaningful_cost_increase_pct
+        rose_since = moved is not None and moved >= material
+        never_followed = (metrics.erosion_kind in (COST_DRIVEN, MIXED)
+                          and moved is not None and moved > -material)
+        if ((rose_since or never_followed) and last is not None
+                and price <= last.value * (Decimal("1") + tol)):
             found.append(QuoteException(
                 code=COST_INCREASE_NOT_PASSED, severity=WARNING,
-                title="What we pay for this has gone up — this price has not",
-                detail=("Our buying price for this item has risen since these "
-                        "orders were placed, and this quote holds the old level. "
-                        "If that is intentional, say so; if not, this is where "
-                        "margin leaves quietly."),
-                manager_detail=(f"Effective unit cost up "
-                                f"{_pct(metrics.cost_change_pct)} while the "
-                                f"selling price moved "
-                                f"{_pct(metrics.price_change_pct)} "
-                                f"({metrics.erosion_kind})."),
+                title="What we pay for this has gone up — this price has not kept up",
+                detail=("Our buying price for this item has risen by more than "
+                        "the price this customer pays, and this quote holds that "
+                        "price. If that is intentional, say so; if not, this is "
+                        "where margin leaves quietly."),
+                manager_detail=(
+                    f"Unit cost up {_pct(moved)} since their last order, and "
+                    f"this quote is at or below what they paid then."
+                    if rose_since else
+                    f"Effective unit cost up "
+                    f"{_pct(metrics.cost_change_pct)} while the "
+                    f"selling price moved "
+                    f"{_pct(metrics.price_change_pct)} "
+                    f"({metrics.erosion_kind})."),
                 reference_code=LAST_PRICE_PAID,
                 # ``LAST_PRICE_PAID`` and deliberately not ``COST_BASIS``. The
                 # cost movement decides whether this rule is armed; it does not
@@ -416,7 +435,8 @@ def evaluate(
                 # tells a salesperson our buying price moved and theirs did not
                 # — blunting the desk to protect nothing.
                 boundary_refs=frozenset({LAST_PRICE_PAID}),
-                inputs={"cost_change_pct": metrics.cost_change_pct,
+                inputs={"cost_since_last_sale_pct": moved,
+                        "cost_change_pct": metrics.cost_change_pct,
                         "price_change_pct": metrics.price_change_pct}))
 
         if (metrics.margin_change_pp is not None

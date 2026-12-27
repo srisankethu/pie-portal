@@ -18,13 +18,14 @@ from app.commercial.portfolio import aggregate_margin
 from app.domain import models
 
 
-def _row(revenue, gross_profit=None) -> models.CustomerItemMetric:
+def _row(revenue, gross_profit=None, margin=None) -> models.CustomerItemMetric:
     """A metric row carrying only what the aggregate reads."""
     return models.CustomerItemMetric(
         organization_id="org", customer_id="c1", product_id="p1",
         revenue_12m=Decimal(str(revenue)),
         gross_profit_12m=(Decimal(str(gross_profit))
-                          if gross_profit is not None else None))
+                          if gross_profit is not None else None),
+        margin_12m=margin)
 
 
 def test_uncosted_revenue_is_excluded_from_the_denominator():
@@ -40,6 +41,29 @@ def test_uncosted_revenue_is_excluded_from_the_denominator():
     # The number the old route produced, so a regression is recognisable.
     assert abs(25650 / 329831 - 0.0778) < 1e-4
     assert agg.margin > 0.15, "above the review floor — the band flips on this"
+
+
+def test_a_row_costed_for_part_of_the_year_counts_only_that_part():
+    """Six orders of 10,000 at 25%, the first three before any purchase bill.
+    The row earned 7,500 on 30,000, not on 60,000."""
+    agg = aggregate_margin([_row(60000, 7500, margin=0.25)])
+    assert agg.revenue == Decimal("60000")
+    assert agg.costed_revenue == Decimal("30000")
+    assert agg.margin == 0.25
+    assert agg.revenue_coverage == 0.5
+
+    # Beside a row costed throughout, and one sold at a loss.
+    agg = aggregate_margin([_row(60000, 7500, margin=0.25),
+                            _row(10000, 1000, margin=0.1),
+                            _row(9000, -600, margin=-0.2)])
+    assert agg.costed_revenue == Decimal("43000")
+    assert abs(agg.margin - 7900 / 43000) < 1e-9
+
+
+def test_a_repeating_margin_does_not_lose_revenue_to_rounding():
+    """One third, held as a float, is the row where dividing back could drift."""
+    agg = aggregate_margin([_row(100000, 10000, margin=float(Decimal(1) / 3))])
+    assert agg.costed_revenue == Decimal("30000")
 
 
 def test_coverage_says_how_much_of_the_book_the_margin_speaks_for():

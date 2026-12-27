@@ -139,10 +139,10 @@ REASONS: dict[str, dict[str, str]] = {
     LOSS_REASON_NOT_RECORDED: {
         "label": "Not recorded",
         "owner": "UNKNOWN",
-        "meaning": "Lost before a reason was asked for. Shown rather than "
-                   "hidden, because these quotes are in the win rate and their "
-                   "silence should be visible beside it. The API refuses new "
-                   "losses without a reason, so this bucket cannot grow.",
+        "meaning": "Declined in the books, which hold no reason, or lost before "
+                   "one was asked for here. Shown rather than hidden, because "
+                   "these quotes are in the win rate and their silence should "
+                   "be visible beside it.",
     },
 }
 

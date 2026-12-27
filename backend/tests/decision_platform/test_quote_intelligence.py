@@ -348,6 +348,48 @@ def test_a_cost_rise_that_was_not_passed_on_is_named():
     assert COST_INCREASE_NOT_PASSED in _codes(intel)
 
 
+def test_a_cost_rise_the_price_already_carries_is_not_called_unpassed():
+    """Cost 100 to 110, price 150 to 170 with it, and 170 quoted again. The
+    warning told the desk this price had not gone up."""
+    history = [_line(d, 100, 150, cost=100) for d in (700, 600, 500, 400)]
+    history += [_line(d, 100, 170, cost=110) for d in (80, 50, 20)]
+    intel = _assess(qty=100, price=170, lines=history, costs=[_cost(90, 110)])
+    assert COST_INCREASE_NOT_PASSED not in _codes(intel)
+
+
+def test_a_supplier_increase_since_the_last_order_is_named():
+    """Yesterday's bill is up 20% and the old price is quoted. Nothing they
+    have bought was costed at the new figure, so no trend can show it."""
+    history = [_line(d, 100, 150, cost=100) for d in (400, 300, 200, 80, 50, 20)]
+    costs = [_cost(500, 100), _cost(1, 120)]
+    held = _assess(qty=100, price=150, lines=history, costs=costs)
+    [fired] = [e for e in held.exceptions if e.code == COST_INCREASE_NOT_PASSED]
+    assert "20.0%" in fired.manager_detail
+    # Where it fires is this customer's own last price, which every role sees.
+    assert fired.boundary_refs == frozenset({LAST_PRICE_PAID})
+    raised = _assess(qty=100, price=165, lines=history, costs=costs)
+    assert COST_INCREASE_NOT_PASSED not in _codes(raised)
+
+
+def test_a_cost_that_came_back_down_is_not_called_an_increase():
+    history = [_line(d, 100, 200, cost=140) for d in (700, 600, 500, 400)]
+    history += [_line(d, 100, 200, cost=175) for d in (80, 50, 20)]
+    intel = _assess(qty=100, price=200, lines=history,
+                    costs=[_cost(90, 175), _cost(1, 140)])
+    assert COST_INCREASE_NOT_PASSED not in _codes(intel)
+
+
+def test_a_typed_cost_cannot_be_walked_to_find_the_old_one():
+    """The rule compares two costs from the books. If the line's own typed cost
+    took part, raising it until the warning appeared would give away what the
+    last order cost us."""
+    history = [_line(d, 100, 200, cost=100) for d in (400, 300, 200, 80, 50, 20)]
+    for typed in (100, 105, 110, 150):
+        intel = _assess(qty=100, price=200, lines=history, costs=[_cost(500, 100)],
+                        custom_cost=typed)
+        assert COST_INCREASE_NOT_PASSED not in _codes(intel)
+
+
 def test_a_trend_claim_is_withheld_when_the_history_is_too_thin():
     """One order cannot support "cost has been rising". The single observed
     price it does support is still offered."""

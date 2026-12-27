@@ -159,6 +159,9 @@ function OutcomePanel({
   // Decided in the books rather than here: counted in the rate, and named
   // because a loss with no reason is one the loss mix cannot learn from.
   const erpDecided = num(data?.erp_decided_quotes);
+  // The books record a win far more readily than a loss, so the rate says how
+  // many of their quotes it could not count either way.
+  const unanswered = num(data?.unanswered_in_books);
 
   const sliceRows = useMemo(
     () => (data ? typed<SliceRow>(data[slice]) : null), [data, slice]);
@@ -240,7 +243,8 @@ function OutcomePanel({
               : <PercentageValue value={winRate} digits={0} />}
             sub={winRate == null
               ? `${decided} decided — a rate is not computed until ${floor}`
-              : `${num(data?.won)} won of ${decided} decided`}
+              : `${num(data?.won)} won of ${decided} decided`
+                + (unanswered ? ` · ${unanswered} in the books with no answer, not counted` : "")}
             tip={"Counted per quote, not per line: a customer accepts or declines "
                  + "a whole quote."}
           />

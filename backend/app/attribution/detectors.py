@@ -10,7 +10,7 @@ nobody can size; a rollup built on it reports the absence of evidence as good
 news, which is the single mistake CLAUDE.md §1 records three separate instances
 of.
 
-**Loaded once, detected many.** ``load_evidence`` does two queries and hands
+**Loaded once, detected many.** ``load_evidence`` reads the rows and hands
 every detector the same in-memory structure, so adding a fourth detector adds no
 database work — the same reason ``commercial/quote_service`` loads a quote's
 history once and then assesses N lines in memory.
@@ -29,7 +29,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, time, timezone
 from decimal import Decimal, InvalidOperation
 from typing import Any, ClassVar, Iterable, Optional
 
@@ -37,6 +37,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from .. import clock
+from ..commercial import quote_service
 from ..commercial.config import CommercialThresholds
 from ..commercial.policy import load_for_org
 from ..commercial.quote_exceptions import (
@@ -46,7 +47,12 @@ from ..commercial.quote_exceptions import (
 )
 from ..commercial.references import MARGIN_FLOOR_PRICE, MIN_MARGIN_PRICE
 from ..domain import models
-from ..domain.enums import QuoteOutcomeStatus, ValueClass, ValueEventType
+from ..domain.enums import (
+    QuoteOutcomeSource,
+    QuoteOutcomeStatus,
+    ValueClass,
+    ValueEventType,
+)
 from .calculator import discount_leakage_prevented, equivalent_saving, margin_protected
 from .ledger import FACT_OF, ValueEventDraft, event_key
 
@@ -149,16 +155,18 @@ class QuoteEvidence:
     """
 
     lines: "OrderedDict[tuple[str, str], list[models.QuoteDecision]]"
-    outcomes: dict[str, models.QuoteOutcome]
+    #: The outcome of record per quote, never the person's row alone: a quote
+    #: the customer accepted in the ERP is won though nobody here said so.
+    outcomes: dict[str, quote_service.OutcomeOfRecord]
 
-    def outcome_for(self, quote_id: str) -> Optional[models.QuoteOutcome]:
+    def outcome_for(self, quote_id: str) -> Optional[quote_service.OutcomeOfRecord]:
         return self.outcomes.get(quote_id)
 
 
 def load_evidence(session: Session, org: str, *,
                   since: Optional[datetime] = None,
                   until: Optional[datetime] = None) -> QuoteEvidence:
-    """Two queries: the priced lines in the window, and their quotes' outcomes.
+    """The priced lines in the window, and their quotes' outcomes of record.
 
     The window filters on ``QuoteDecision.created_at`` — when the line was
     priced — because that is when the intervention happened. The *outcome* may
@@ -183,14 +191,11 @@ def load_evidence(session: Session, org: str, *,
     for row in rows:
         lines.setdefault((row.quote_id, row.quote_line_id), []).append(row)
 
-    outcomes: dict[str, models.QuoteOutcome] = {}
     quote_ids = {row.quote_id for row in rows}
-    if quote_ids:
-        for outcome in session.scalars(
-                select(models.QuoteOutcome).where(
-                    models.QuoteOutcome.organization_id == org,
-                    models.QuoteOutcome.quote_id.in_(quote_ids))):
-            outcomes[outcome.quote_id] = outcome
+    outcomes = quote_service.outcomes_of_record(session, org, session.scalars(
+        select(models.QuoteOutcome).where(
+            models.QuoteOutcome.organization_id == org,
+            models.QuoteOutcome.quote_id.in_(quote_ids)))) if quote_ids else {}
 
     return QuoteEvidence(lines=lines, outcomes=outcomes)
 
@@ -267,11 +272,35 @@ def _line_ref(row: models.QuoteDecision) -> dict[str, Any]:
             "quote_line_id": row.quote_line_id}
 
 
-def _outcome_ref(outcome: models.QuoteOutcome) -> dict[str, Any]:
+def _outcome_ref(rec: quote_service.OutcomeOfRecord) -> dict[str, Any]:
+    """The pointer at whatever decided the quote: the person's row, or the
+    ERP's own document where the ERP's word is the one that stands."""
+    if rec.source is QuoteOutcomeSource.ERP:
+        return {"record_type": "erp_quote",
+                "record_id": rec.erp.external_ref,
+                "connection_id": rec.erp.connection_id,
+                "quote_id": rec.human.quote_id,
+                "status": rec.status.value}
     return {"record_type": "quote_outcome",
-            "record_id": outcome.quote_outcome_id,
-            "quote_id": outcome.quote_id,
-            "status": outcome.status}
+            "record_id": rec.human.quote_outcome_id,
+            "quote_id": rec.human.quote_id,
+            "status": rec.status.value}
+
+
+def _decided_at(rec: quote_service.OutcomeOfRecord,
+                tz: Optional[str]) -> Optional[datetime]:
+    """The instant a decision is taken to have happened, or ``None``.
+
+    A person's row carries one. The ERP records a day, so its decision is dated
+    to that day's *start* in the business's own timezone — the reading under
+    which "the flag came first" is only ever true when the flag was raised on an
+    earlier day. A flag and an acceptance on one day cannot be ordered, and the
+    rule in ``_classify`` is that an order nobody can show is not claimed.
+    """
+    if rec.source is QuoteOutcomeSource.ERP:
+        return datetime.combine(rec.decided_on, time.min,
+                                tzinfo=clock.zone(tz)).astimezone(timezone.utc)
+    return clock.aware(rec.human.decided_at)
 
 
 @dataclass(frozen=True)
@@ -283,8 +312,9 @@ class _Classification:
     evidence_ref: Optional[dict[str, Any]]
 
 
-def _classify(outcome: Optional[models.QuoteOutcome],
-              intervened_at: Optional[datetime]) -> Optional[_Classification]:
+def _classify(outcome: Optional[quote_service.OutcomeOfRecord],
+              intervened_at: Optional[datetime],
+              tz: Optional[str]) -> Optional[_Classification]:
     """POTENTIAL, REALIZED, ATTRIBUTED, or ``None`` for "do not record at all".
 
     One implementation shared by every detector, because the mapping from an
@@ -318,9 +348,8 @@ def _classify(outcome: Optional[models.QuoteOutcome],
     """
     if outcome is None:
         return _Classification(ValueClass.POTENTIAL, None, None)
-    status = (outcome.status or "").upper()
-    if status == QuoteOutcomeStatus.WON.value:
-        decided_at = clock.aware(outcome.decided_at)
+    if outcome.status is QuoteOutcomeStatus.WON:
+        decided_at = _decided_at(outcome, tz)
         preceded = (intervened_at is not None
                     and decided_at is not None
                     and intervened_at < decided_at)
@@ -338,7 +367,7 @@ def _classify(outcome: Optional[models.QuoteOutcome],
             ValueClass.ATTRIBUTED if preceded else ValueClass.REALIZED,
             occurred_at,
             _outcome_ref(outcome))
-    if status == QuoteOutcomeStatus.LOST.value:
+    if outcome.status is QuoteOutcomeStatus.LOST:
         return None
     return _Classification(ValueClass.POTENTIAL, None, _outcome_ref(outcome))
 
@@ -501,7 +530,8 @@ class MarginProtectedDetector(Detector):
             amount = min(movement, floor_gap)
 
             outcome = evidence.outcome_for(quote_id)
-            classification = _classify(outcome, clock.aware(flagged.created_at))
+            classification = _classify(outcome, clock.aware(flagged.created_at),
+                                       th.timezone)
             if classification is None:
                 skipped.append(SkippedRow(QUOTE_LOST, ref,
                                           "the quote was lost; the money did not move"))
@@ -537,7 +567,7 @@ class MarginProtectedDetector(Detector):
                 occurred_at=(classification.occurred_at
                              or clock.aware(flagged.created_at) or clock.now()),
                 thresholds_version=flagged.thresholds_version or th.version,
-                notes={"quote_outcome_status": outcome.status if outcome else None},
+                notes={"quote_outcome_status": outcome.status.value if outcome else None},
             ))
 
         return DetectionResult(self.event_type, events, skipped, considered)
@@ -652,7 +682,8 @@ class DiscountLeakagePreventedDetector(Detector):
                 continue
 
             outcome = evidence.outcome_for(quote_id)
-            classification = _classify(outcome, clock.aware(opening.created_at))
+            classification = _classify(outcome, clock.aware(opening.created_at),
+                                       th.timezone)
             if classification is None:
                 skipped.append(SkippedRow(QUOTE_LOST, ref,
                                           "the quote was lost; the money did not move"))
@@ -683,7 +714,7 @@ class DiscountLeakagePreventedDetector(Detector):
                 occurred_at=(classification.occurred_at
                              or clock.aware(final.created_at) or clock.now()),
                 thresholds_version=final.thresholds_version or th.version,
-                notes={"quote_outcome_status": outcome.status if outcome else None,
+                notes={"quote_outcome_status": outcome.status.value if outcome else None,
                        "snapshot_count": len(snapshots)},
             ))
 
@@ -755,7 +786,8 @@ class EquivalentSavingDetector(Detector):
             # with an alternative on record would have stopped attribution for a
             # whole organization on every sync, silently, with the screen
             # reporting that no detection run was on record.
-            classification = _classify(outcome, clock.aware(final.created_at))
+            classification = _classify(outcome, clock.aware(final.created_at),
+                                       th.timezone)
             if classification is None:
                 skipped.append(SkippedRow(QUOTE_LOST, ref,
                                           "the quote was lost; the money did not move"))
@@ -783,7 +815,7 @@ class EquivalentSavingDetector(Detector):
                 occurred_at=(classification.occurred_at
                              or clock.aware(final.created_at) or clock.now()),
                 thresholds_version=final.thresholds_version or th.version,
-                notes={"quote_outcome_status": outcome.status if outcome else None},
+                notes={"quote_outcome_status": outcome.status.value if outcome else None},
             ))
 
         return DetectionResult(self.event_type, events, skipped, considered)
@@ -927,6 +959,23 @@ def _reconcile(results: dict[ValueEventType, DetectionResult],
         out[event_type] = DetectionResult(event_type, events, skipped,
                                           result.considered)
     return out
+
+
+def facts_read(results: dict[ValueEventType, DetectionResult],
+               ) -> set[tuple[str, str, str]]:
+    """Every (fact, quote, line) this run read an answer for: the ones it made an
+    event of, and the ones it found lost.
+
+    What ``ledger.supersede_closed_opportunities`` needs to tell "this run reads
+    the line differently now" from "this run could not read the line".
+    """
+    refs = [(event_type, draft.evidence_refs[0])
+            for event_type, result in results.items() for draft in result.events]
+    refs += [(event_type, row.evidence_ref)
+             for event_type, result in results.items() for row in result.skipped
+             if row.reason == QUOTE_LOST]
+    return {(FACT_OF[event_type].value, ref["quote_id"], ref["quote_line_id"])
+            for event_type, ref in refs}
 
 
 def skip_summary(results: dict[ValueEventType, DetectionResult]) -> list[dict[str, Any]]:

@@ -152,8 +152,8 @@ def test_the_quote_bound_actually_excludes_the_rest_of_the_book(book):
 
 
 def test_the_customer_timeline_bound_gives_the_same_rows(book):
-    """The timeline reads one customer's lines and nothing else from the
-    snapshot; its costs come from ``CustomerItemMetric``."""
+    """The timeline reads one customer's lines, and costs only for the items on
+    them."""
     whole = agg.load_snapshot(book, ORG).sales_for_customer("c2")
     bounded = agg.load_snapshot(
         book, ORG, sales_for_customers=["c2"],
@@ -162,9 +162,8 @@ def test_the_customer_timeline_bound_gives_the_same_rows(book):
 
 
 def test_a_caller_that_reads_no_costs_can_say_so(book):
-    """The customer timeline's margin series comes from ``CustomerItemMetric``,
-    so every cost record it loaded was pure waste. An empty list is a real
-    bound, not a mistake."""
+    """A salesperson's timeline has no margin series, so every cost record it
+    loaded was pure waste. An empty list is a real bound, not a mistake."""
     bounded = agg.load_snapshot(book, ORG, sales_for_customers=["c2"],
                                 costs_for_products=[])
     assert bounded.costs == []

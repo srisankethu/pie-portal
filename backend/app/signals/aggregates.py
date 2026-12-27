@@ -56,17 +56,19 @@ _COST_COLUMNS = (
 )
 
 
-def last_sale_date(session: Session, organization_id: str) -> Optional[date]:
-    """The newest sale dated on or before the business's own today.
+def last_sale_date(session: Session, organization_id: str, *,
+                   until: Optional[date] = None) -> Optional[date]:
+    """The newest sale dated on or before ``until``, or the business's own today.
 
-    Bounded by today, because every window on every screen hangs off this date:
-    one invoice typed a year ahead would otherwise put the whole book a year
-    past its last order. From an index rather than a scan.
+    Bounded, because every window on every screen hangs off this date: one
+    invoice typed a year ahead would otherwise put the whole book a year past
+    its last order. From an index rather than a scan.
     """
     return session.scalar(
         select(func.max(models.SalesTxn.date))
         .where(models.SalesTxn.organization_id == organization_id,
-               models.SalesTxn.date <= business_day(session, organization_id)))
+               models.SalesTxn.date <= (
+                   until or business_day(session, organization_id))))
 
 
 def business_day(session: Session, organization_id: str) -> date:

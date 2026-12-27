@@ -15,6 +15,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy.orm import sessionmaker
 
 import dbsupport
+from app import clock
 from app.commercial.compute import recompute
 from app.db import get_session
 from app.domain import models
@@ -174,6 +175,158 @@ def test_targeted_recompute_only_touches_the_named_customer(client):
     for r in s.query(models.CustomerItemMetric).all():
         if r.customer_id != "c1":
             assert r.computed_at == others[r.customer_id], "untouched"
+    s.close()
+
+
+# ── one window for the whole book ───────────────────────────────────────────
+def _sell(s, customer: str, days_ago: int, *, ref: str, qty=10, price=100,
+          product="p1") -> None:
+    s.add(models.SalesTxn(
+        organization_id=ORG, external_ref=f"{ref}:1", customer_id=customer,
+        product_id=product, date=_d(days_ago), qty=Decimal(qty),
+        unit_price=Decimal(price), line_revenue=Decimal(qty * price),
+        source_ref={"record_type": "invoice", "record_id": ref}))
+
+
+def _quiet_and_busy(s) -> None:
+    """c5 bought p2 monthly until seven months ago. The book still trades."""
+    s.add(models.Customer(customer_id="c5", organization_id=ORG, external_id="c5",
+                          name="Quiet Gears"))
+    s.add(models.Product(product_id="p2", organization_id=ORG, external_id="ITEM-2",
+                         name="Drill 8.5", uom="pcs"))
+    s.add(models.CostRecord(
+        organization_id=ORG, external_ref="B9:1", product_id="p2", date=_d(900),
+        qty=Decimal("1"), unit_cost=Decimal("75"), source_ref={}))
+    for i, days in enumerate(range(690, 200, -30)):
+        _sell(s, "c5", days, ref=f"INV-Q{i}", product="p2")
+    s.flush()
+
+
+def test_the_list_the_item_page_and_the_quote_use_one_window(client):
+    """Each ended its twelve months at the newest sale it had loaded, so one
+    quiet customer had three revenues and three "current" margins."""
+    from app.commercial.quote_service import QuoteLineInput, assess_quote
+
+    s = client.Maker()
+    _quiet_and_busy(s)
+    recompute(s, ORG)
+    s.commit()
+    owner = _hdr(client, "m.rao@pie.example")
+
+    def listed():
+        body = client.get("/api/v1/commercial/customers/c5/portfolio",
+                          headers=owner).json()
+        return body["all_items"][0]["revenue_12m"]
+
+    page = client.get("/api/v1/commercial/customers/c5/items/p2",
+                      headers=owner).json()
+    assert page["as_of"] == _d(20).isoformat(), "the book's last sale, not theirs"
+    assert listed() == page["headline"]["revenue_12m"]
+    assert page["headline"]["current_margin"] is None, "nothing sold in the window"
+
+    quoted = assess_quote(s, ORG, customer_ref="Quiet Gears", lines=[
+        QuoteLineInput(line_id="1", product_ref="Drill 8.5", qty=Decimal(1),
+                       proposed_price=Decimal(100))])
+    assert quoted.lines[0].metrics.current_margin is None
+    assert quoted.lines[0].as_of == date.today(), "cost is still the quote day's"
+
+    before = listed()
+    recompute(s, ORG, customer_ids={"c5"})
+    s.commit()
+    assert listed() == before, "recomputing one customer changes no window"
+    s.close()
+
+
+def test_an_invoice_dated_next_year_moves_nobody_s_window(client):
+    s = client.Maker()
+    recompute(s, ORG)
+    s.commit()
+    before = {r.customer_id: r.revenue_12m for r in s.query(models.CustomerItemMetric)}
+    _sell(s, "c4", -365, ref="INV-FUTURE", qty=1, price=1)
+    s.flush()
+    recompute(s, ORG)
+    s.commit()
+    after = {r.customer_id: r.revenue_12m for r in s.query(models.CustomerItemMetric)}
+    assert after == before
+    timeline = client.get("/api/v1/insight/customers/c1/timeline",
+                          headers=_hdr(client, "m.rao@pie.example")).json()
+    assert timeline["as_of"] == _d(20).isoformat()
+    s.close()
+
+
+def test_a_sync_moves_the_window_of_a_customer_it_did_not_touch(client):
+    """A customer who stops buying is never touched again, and their last good
+    year stayed in the book's twelve-month margin for good."""
+    from app.commercial.subject import decode
+    from app.ingestion.jobs import execute_analysis
+
+    s = client.Maker()
+    s.add(models.Customer(customer_id="c6", organization_id=ORG, external_id="c6",
+                          name="Gone Gears"))
+    for i, days in enumerate((500, 450, 400)):
+        _sell(s, "c6", days, ref=f"INV-G{i}", price=125)
+    s.flush()
+    recompute(s, ORG, as_of=_d(400))
+    s.commit()
+
+    def gone():
+        return (s.query(models.CustomerItemMetric)
+                .filter_by(customer_id="c6").one())
+
+    assert gone().revenue_12m == Decimal("3750")
+    already = {x.signal_id for x in s.query(models.Signal)}
+
+    run = models.SyncRun(organization_id=ORG, status="RUNNING", source="fixture")
+    s.add(run)
+    s.commit()
+    notes = execute_analysis(s, run, ORG, customer_ids=["c2"])
+    s.commit()
+    assert "analysis_failures" not in notes
+    assert gone().revenue_12m == 0
+
+    # Rebuilding everybody's row does not put everybody in the decision queue:
+    # c1 is flagged, was not touched, and keeps the flag without a new finding.
+    raised = {decode(x.subject_entity_id)[0] for x in s.query(models.Signal)
+              if x.signal_id not in already and x.signal_type.startswith("CI_")}
+    assert raised <= {"c2"}
+    assert s.query(models.CustomerItemMetric).filter_by(customer_id="c1").one().signals
+    s.close()
+
+
+def test_a_relationship_whose_invoices_were_voided_leaves_the_book(client):
+    s = client.Maker()
+    s.query(models.SalesTxn).filter_by(customer_id="c2").delete()
+    recompute(s, ORG)
+    s.commit()
+    left = {r.customer_id for r in s.query(models.CustomerItemMetric)}
+    assert left == {"c1", "c3", "c4"}
+    s.close()
+
+
+def test_an_item_sold_before_its_first_bill_has_one_margin_everywhere(client):
+    """Half the year's sales predate the first purchase bill. The item page said
+    25% while the customer, the book and the product all said half of it."""
+    s = client.Maker()
+    s.query(models.SalesTxn).delete()
+    s.query(models.CostRecord).delete()
+    for i, days in enumerate((300, 250, 200, 150, 90, 20)):
+        _sell(s, "c1", days, ref=f"INV-P{i}", qty=10, price=1000)
+    s.add(models.CostRecord(
+        organization_id=ORG, external_ref="B8:1", product_id="p1", date=_d(180),
+        qty=Decimal("1"), unit_cost=Decimal("750"), source_ref={}))
+    s.flush()
+    recompute(s, ORG)
+    s.commit()
+    owner = _hdr(client, "m.rao@pie.example")
+
+    portfolio = client.get("/api/v1/commercial/customers/c1/portfolio",
+                           headers=owner).json()
+    assert portfolio["summary"]["gross_margin_12m"] == 0.25
+    fronts = client.get("/api/v1/insight/weather", headers=owner).json()["fronts"]
+    assert next(f for f in fronts if f["key"] == "margin")["value"] == 0.25
+    [point] = client.get("/api/v1/insight/landscape?subject=product",
+                         headers=owner).json()["points"]
+    assert point["y"] == 0.25
     s.close()
 
 
@@ -518,6 +671,32 @@ def test_the_directory_carries_trade_so_it_can_be_chosen_from(client):
     assert c1["last_order"], "c1 has invoices in the fixture"
     assert c1["orders_12m"] >= 1
     assert c1["revenue_12m"] > 0
+
+
+def test_orders_are_invoices_and_a_post_dated_one_is_not_in_the_last_year(client):
+    """Three invoices of eight lines are three orders. A fourth dated two years
+    out is neither one of them nor the last time this account ordered."""
+    s = client.Maker()
+    s.add(models.Customer(customer_id="c-lines", organization_id=ORG,
+                          external_id="c-lines", name="Eight lines each"))
+    today = clock.today()
+    for n, day in enumerate([today - timedelta(days=60), today - timedelta(days=30),
+                             today, today + timedelta(days=730)]):
+        for line in range(8):
+            s.add(models.SalesTxn(
+                organization_id=ORG, customer_id="c-lines", product_id="p1",
+                external_ref=f"zoho-inv{n}:{line}", date=day, qty=Decimal(1),
+                unit_price=Decimal(100), line_revenue=Decimal(100),
+                source_ref={"system": "zoho", "record_type": "invoice",
+                            "record_id": f"zoho-inv{n}", "line_id": str(line)}))
+    s.commit()
+    s.close()
+
+    body = client.get("/api/v1/accounts", headers=_hdr(client, "m.rao@pie.example")).json()
+    row = next(a for a in body if a["customer_id"] == "c-lines")
+    assert row["orders_12m"] == 3
+    assert row["revenue_12m"] == 2400
+    assert row["last_order"] == today.isoformat()
 
 
 def test_an_account_that_has_never_ordered_says_so_rather_than_showing_zero(client):

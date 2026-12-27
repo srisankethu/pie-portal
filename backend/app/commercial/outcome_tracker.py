@@ -518,7 +518,7 @@ def evaluate(session: Session, snapshot: models.OutcomeSnapshot, *,
                   f"{end.isoformat()}; {(end - ref).days} day(s) remain. "
                   "Nothing is asserted yet."))
 
-    last_sale = agg.last_sale_date(session, snapshot.organization_id)
+    last_sale = agg.last_sale_date(session, snapshot.organization_id, until=ref)
     if last_sale is None or last_sale < end:
         observed = last_sale.isoformat() if last_sale else "no sale on record"
         return _unknown(

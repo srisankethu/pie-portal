@@ -29,7 +29,7 @@ from ..signals.base import CostRow
 from .approval_rule import judged_cost
 from .benchmark import ItemBenchmark
 from .config import CommercialThresholds
-from .economics import LineEconomics
+from .economics import LineEconomics, cost_basis_asof
 from .metrics import RelationshipMetrics
 from .quantity import QuantityBand, band_for
 from .quote_exceptions import BELOW_COST_CODES, CRITICAL, QuoteException, evaluate
@@ -160,7 +160,8 @@ def assess_line(
     exceptions = evaluate(
         proposed_price=proposed_price, qty=qty, unit_cost=unit_cost,
         references=references, metrics=metrics, benchmark=benchmark, th=th,
-        review_needs_approval=review_needs_approval)
+        review_needs_approval=review_needs_approval,
+        cost_since_last_sale_pct=_cost_since_last_sale(lines, costs, as_of))
 
     sufficiency = (metrics.data_sufficiency if metrics
                    else EvidenceSufficiency.INSUFFICIENT)
@@ -174,6 +175,20 @@ def assess_line(
         data_sufficiency=sufficiency, sufficiency_reasons=reasons,
         transaction_count=(metrics.transaction_count if metrics else 0),
         thresholds_version=th.version, cost_set_aside=cost.set_aside)
+
+
+def _cost_since_last_sale(lines: list[LineEconomics], costs: list[CostRow],
+                          as_of: date) -> Optional[float]:
+    """How far the cost on record has moved since this customer last bought.
+
+    ``None`` where either end is unknown: a cost nobody recorded has not moved.
+    """
+    last = max(lines, key=lambda ln: ln.date, default=None)
+    today = cost_basis_asof(costs, as_of)
+    if last is None or not last.effective_unit_cost or today is None:
+        return None
+    return float((today.unit_cost - last.effective_unit_cost)
+                 / last.effective_unit_cost)
 
 
 def _economics(unit_cost: Optional[Decimal], price: Optional[Decimal],

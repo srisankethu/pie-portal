@@ -58,7 +58,7 @@ class MonthRow:
     """One customer's trade in one month, read from ``CUSTOMER_MONTH``.
 
     ``date`` is the month's *last* trading day rather than its first or its
-    midpoint. Every period boundary is a month boundary, so any day inside the
+    midpoint. Where a period boundary is a month boundary any day inside the
     month places the row in the same window — but the last trading day is also
     the true answer to "when did they last buy", so nothing downstream has to
     special-case a synthetic date.
@@ -101,6 +101,17 @@ def month_rows(state: dict[str, dict[str, Any]]) -> list[MonthRow]:
         ))
     rows.sort(key=lambda r: (r.date, r.customer_id))
     return rows
+
+
+def with_month_in_lines(rows: Iterable[TradeRow], start: date, end: date,
+                        lines: Iterable[TradeRow]) -> list[TradeRow]:
+    """``rows`` with the month ``start``–``end`` read from its lines instead.
+
+    A comparison made part-way through a month cuts the earlier period part-way
+    through one too, and a month's total cannot say how much of it fell before
+    that day.
+    """
+    return [r for r in rows if not start <= r.date <= end] + list(lines)
 
 
 def last_traded_on(rows: Iterable[TradeRow]) -> date | None:

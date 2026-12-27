@@ -905,13 +905,19 @@ list · removed.
 2. `POST /api/v1/quotes/{id}/intake`: the org's AI provider reads the text
    into rows; **any** failure falls through to the regex splitter, so the
    worst case is the pre-AI behaviour. If a model was called at all, an
-   `AI_CALL` audit row is appended either way. The splitter tries quantity
-   patterns strongest-first and caps a bare trailing number at 4 digits so
-   "DNMG 150608" is not read as qty 150608; a line whose quantity could not be
-   read is flagged **proposed** ("assumed 1") rather than silently defaulted.
+   `AI_CALL` audit row is appended either way. The splitter reads a pasted
+   table by its columns (and its heading row, if it has one), takes a number
+   against a unit word over any other on the line, and caps a bare trailing
+   number at 4 digits so "DNMG 150608" is not read as qty 150608; a line whose
+   quantity could not be read, or where another number could be it, is flagged
+   **proposed** ("assumed 1") rather than silently defaulted.
 3. Each line resolves through pie-parser with the org's equivalence bands,
    confirmed code mappings, and the customer's cross-connector identity scope:
-   AUTHORITATIVE → EXACT auto-selected · the engine's own single-candidate
+   AUTHORITATIVE → EXACT auto-selected · an exact item number with more on the
+   line → that item where the rest is its own description, grade or brand,
+   otherwise abstain with it as the first choice (a different item is selected
+   only for "same as X but Y", and only where it is X with Y) · the engine's own
+   single-candidate
    NEEDS_REVIEW → AMBIGUOUS with a confirmable `identityCandidate` ·
    AMBIGUOUS/CONFLICT → abstain with options · ranked suggestions → top becomes
    the supply with rel from the org's score bands (TECH/COMPAT/POSSIBLE) ·

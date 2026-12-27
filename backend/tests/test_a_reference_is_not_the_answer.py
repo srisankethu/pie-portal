@@ -322,3 +322,112 @@ def test_a_bare_code_is_still_offered_for_confirmation():
                                             connection_id=COMPANY)) == "2001174"
     assert _identity_candidate(
         pie_service.resolve("2001174 x 10 nos", "cust-42", connection_id=COMPANY)) == "2001174"
+
+
+# --- and neither is its neighbour --------------------------------------------
+#
+# Barring the reference from selection left the ranking beneath it to answer, and
+# the engine calls an item a reference whenever the line holds any other word. So
+# `4150262 urgent` — one drill, named by its number — came back as 4149677, a
+# different drill, TECH and ready to send: for half of a sample of 60 item
+# numbers, whatever the word was. The four pairs below went out on one estimate.
+
+_REPLACED = [
+    ("2557266", "SPKN 1504 EDR - THM"),           # by the left-hand insert
+    ("4150262", "SC DRILL 8.7mm/.3425/ 3xD"),     # by the 8xD with coolant
+    ("2545565", "ENDMILL 4778 6X6X13X57R0.2"),    # by the 4777
+    ("2562251", "WCMT 050308 - PA120"),           # by the PA235
+]
+
+
+@pytest.mark.parametrize("text", [
+    *(f"{code} urgent" for code, _ in _REPLACED),
+    "urgent 4150262", "4150262 or equivalent", "Sandvik 4150262", "4150262 for Unit 2",
+    "same as 4150262 but urgent", "same as 4150262 but 5 nos", "similar to 4150262 only",
+    "equivalent to 4150262 for stainless", "same as 2562251 but send today",
+])
+def test_an_item_number_with_other_words_is_never_answered_with_another_item(text):
+    code = next(code for code, _ in _REPLACED if code in text)
+    res = pie_service.resolve(text, connection_id=COMPANY)
+    assert (res.supplyCode, res.rel) == (None, "AMBIGUOUS")
+    assert res.candidates[0].code == code, "the item the line names is not the first choice"
+    assert sum(c.code == code for c in res.candidates) == 1
+    assert res.identity_candidate is None
+
+
+@pytest.mark.parametrize("code,text", [
+    *((code, f"{code} {desc}") for code, desc in _REPLACED),
+    ("2557266", "SPKN 1504 EDR - THM 2557266"), ("2557266", "2557266 - SPKN 1504 EDR - THM"),
+    ("2557266", "2557266, SPKN 1504 EDR - THM"),
+])
+def test_an_item_number_beside_its_own_description_is_that_item(code, text):
+    """The two columns every purchase order carries, copied together."""
+    res = pie_service.resolve(text, connection_id=COMPANY)
+    assert (res.supplyCode, res.rel) == (code, "EXACT")
+    assert not any("REFERENCE" in n for n in res.notes), (
+        "the line is ready and a note still says it must not be quoted")
+
+
+@pytest.mark.parametrize("text", [
+    "WIDIA 2001174", "2001174 CNMG 120408-49", "2001174 CNMG120408-49 TN2000",
+    "2001174 cnmg 120408-49 - tn2000",
+])
+def test_the_items_own_words_may_be_partial_or_closed_up(text):
+    res = pie_service.resolve(text, connection_id=COMPANY)
+    assert (res.supplyCode, res.rel) == ("2001174", "EXACT")
+
+
+@pytest.mark.parametrize("text", [
+    "2557266 SPKN 1504 EDL - THM",                # the other hand
+    "2001174 CNMG 120404-49 - TN2000",            # the other radius
+    "2545565 ENDMILL 4777 6X6X13X57R0.2",         # the neighbour in the series
+    "2001174 CNMG 120408 - TN2000",               # a designation short of one figure
+    "Kennametal 2001174",                         # a WIDIA item
+])
+def test_one_word_that_is_not_the_items_own_is_a_question(text):
+    """The number says one product and the words another. Which is meant is not
+    for either half of the line to decide."""
+    res = pie_service.resolve(text, connection_id=COMPANY)
+    assert (res.supplyCode, res.rel) == (None, "AMBIGUOUS")
+    assert res.candidates[0].code in text
+
+
+def test_the_note_does_not_say_a_change_was_asked_for_when_none_was():
+    res = pie_service.resolve("4150262 urgent", connection_id=COMPANY)
+    assert not any("REFERENCE" in n or "asked for" in n for n in res.notes), res.notes
+    assert any("4150262" in n and "Nothing was selected" in n for n in res.notes)
+    assert "change" not in res.candidates[0].reason
+
+
+# "Same as X but Y" is answered by X with Y — and by nothing that is only near it.
+
+@pytest.mark.parametrize("text,variant", [
+    ("same as 2559904 but TN4000 grade", "2559884"),        # SNMM 250724, TTR -> TN4000
+    ("same as 2563468 but 0.4 corner radius", "2563568"),   # DCMT 11T308 -> 11T304, TN4000
+])
+def test_the_named_item_with_the_change_made_is_still_selected(text, variant):
+    assert pie_service.resolve(text, connection_id=COMPANY).supplyCode == variant
+
+
+@pytest.mark.parametrize("text", [
+    "same as 2559959 but TN4000 grade",           # was SNMA 250724 in THM
+    "same as 2039512 but 0.4 corner radius",      # was TPUN 110304, but THM not TN2000
+    "same as 2556944 but 0.4 corner radius",      # was the left hand, still 0.5
+])
+def test_a_neighbour_without_the_change_is_not(text):
+    res = pie_service.resolve(text, connection_id=COMPANY)
+    assert (res.supplyCode, res.rel) == (None, "AMBIGUOUS")
+    assert res.candidates[0].code in text
+
+
+# A linked customer's exact hit is a CANDIDATE, and the gate is unmoved by any of this.
+
+@pytest.mark.parametrize("text", ["2001174 urgent", "WIDIA 2001174", "same as 2001174 but urgent",
+                                  "2001174 CNMG 120408-49 - TN2000"])
+def test_a_linked_customers_line_offers_the_named_item_and_asserts_nothing(text):
+    from app.store import _identity_candidate
+
+    res = pie_service.resolve(text, "cust-42", connection_id=COMPANY)
+    assert (res.supplyCode, res.rel) == (None, "AMBIGUOUS")
+    assert res.candidates[0].code == "2001174"
+    assert _identity_candidate(res) is None, "words beside a code became a confirmable one"

@@ -343,7 +343,7 @@ def build(*, invoices: Iterable[Document], receipts: Iterable[Applied],
         connection_id: _render(one) for connection_id, one in _replay(
             invoices=invoice_rows, receipts=receipts, credits=credits,
             bills=bill_rows, bill_payments=bill_payments, sold=sold_rows,
-            held=held_rows, books=books, span=span, points=points,
+            held=held_rows, books=books, span=span, points=points, as_of=as_of,
             window_months=window_months, thresholds=thresholds).items()
     }
 
@@ -430,8 +430,8 @@ def replay(*, invoices: Iterable[Document], receipts: Iterable[Applied],
     return _replay(invoices=list(invoices), receipts=receipts, credits=credits,
                    bills=list(bills), bill_payments=bill_payments,
                    sold=list(sold), held=list(held), books=books, span=span,
-                   points=span[window_months - 1:], window_months=window_months,
-                   thresholds=thresholds)
+                   points=span[window_months - 1:], as_of=as_of,
+                   window_months=window_months, thresholds=thresholds)
 
 
 def _replay(*, invoices: list[Document], receipts: Iterable[Applied],
@@ -439,7 +439,7 @@ def _replay(*, invoices: list[Document], receipts: Iterable[Applied],
             bill_payments: Iterable[Applied], sold: list[Sold],
             held: list[Held], books: dict[str, str],
             span: list[periods.Period], points: list[periods.Period],
-            window_months: int,
+            as_of: date, window_months: int,
             thresholds: CommercialThresholds) -> dict[str, Replay]:
     """Bucket every input by the book it belongs to, then replay each book."""
     known_invoices = {d.ref for d in invoices}
@@ -465,7 +465,7 @@ def _replay(*, invoices: list[Document], receipts: Iterable[Applied],
                                if a.book == connection_id],
             sold=[s for s in sold if s.book == connection_id],
             held=[h for h in held if h.book == connection_id],
-            span=span, points=points, window_months=window_months,
+            span=span, points=points, as_of=as_of, window_months=window_months,
             thresholds=thresholds)
         for connection_id, label in books.items()
     }
@@ -476,7 +476,7 @@ def _one(*, connection_id: str, label: str, invoices: list[Document],
          bills: list[Document], payable_applied: list[Applied],
          payable_unmatched: list[Applied], sold: list[Sold], held: list[Held],
          span: list[periods.Period], points: list[periods.Period],
-         window_months: int, thresholds: CommercialThresholds) -> Replay:
+         as_of: date, window_months: int, thresholds: CommercialThresholds) -> Replay:
     """One company's series, and the boundary it is believable from."""
     receivable_from = _reliable_from(invoices, receivable_unmatched)
     payable_from = _reliable_from(bills, payable_unmatched)
@@ -484,15 +484,21 @@ def _one(*, connection_id: str, label: str, invoices: list[Document],
 
     rows: list[Month] = []
     for i, period in enumerate(points):
-        window_periods = span[i: i + window_months]
-        window = periods.Period(
-            start=window_periods[0].start, end=period.end,
-            label=periods.label_for(window_periods[0].start, period.end))
+        # Billing and cost of sales are known up to the last trading day and no
+        # further, so the window ends there and still covers ``window_months``.
+        # Counting the rest of the month as days nothing was sold in stretched
+        # every leg by half at the start of each month; a window merely cut
+        # short would earn two thirds of a quarter's return on capital.
+        end = min(period.end, as_of)
+        start = periods.same_day_in(
+            periods.add_months(span[i].start, -1), end) + _ONE_DAY
+        window = periods.Period(start=start, end=end,
+                                label=periods.label_for(span[i].start, end))
         row = Month(period=period, window=window,
                     window_days=(window.end - window.start).days + 1)
 
-        row.receivables = _position(invoices, receivable_applied, period.end)
-        row.payables = _position(bills, payable_applied, period.end)
+        row.receivables = _position(invoices, receivable_applied, end)
+        row.payables = _position(bills, payable_applied, end)
         row.billed = sum((d.total for d in invoices
                           if window.start <= d.date <= window.end), _ZERO)
         _cogs(row, sold, window, thresholds)

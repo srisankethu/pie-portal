@@ -197,10 +197,11 @@ def _flow_from_lines(session: Session, principal: Principal):
 def _flow_rows(session: Session, principal: Principal):
     """Rows for the period-comparison screens, and which path produced them.
 
-    These screens decompose one period against the one before it, and every
-    period here is a whole calendar month — so a month's total answers the same
-    question the month's lines do, and reading the fold removes an unbounded
-    scan of the organization's entire sales history. ``test_series_equality``
+    These screens decompose one period against the one before it, and a period
+    here is whole calendar months — so a month's total answers the same question
+    the month's lines do, and reading the fold removes an unbounded scan of the
+    organization's entire sales history. (A caller comparing part of a month
+    reads that month's lines, as ``revenue_flow`` does.) ``test_series_equality``
     runs both paths against one fixture and compares the whole decomposition,
     not just the totals.
 
@@ -391,9 +392,10 @@ def revenue_flow(months: int = Query(3, ge=MIN_MONTHS, le=MAX_MONTHS),
 
     Reads the monthly fold rather than the sale lines. This screen wants
     nothing from a line — not a product, not a quantity, not an invoice
-    reference — only revenue per customer per period, and every period here is
-    a whole calendar month. It was loading the organization's entire trading
-    history to add up twelve numbers.
+    reference — only revenue per customer per period, and the periods are
+    calendar months. It was loading the organization's entire trading history
+    to add up twelve numbers. The exception is the one month the earlier period
+    is cut inside while the current month is running: that month's lines.
     """
     th = policy.load_for_org(session, principal.organization_id)
     rows, names, as_of, folded = _flow_rows(session, principal)
@@ -401,6 +403,14 @@ def revenue_flow(months: int = Query(3, ge=MIN_MONTHS, le=MAX_MONTHS),
         return _no_data(th, "the revenue waterfall")
 
     comparison = periods.comparison(as_of, months=months)
+    cut = periods.month_end(comparison.previous.end)
+    if folded and comparison.previous.end != cut:
+        first = periods.month_start(cut)
+        rows = series.with_month_in_lines(rows, first, cut, session.execute(
+            select(models.SalesTxn.customer_id, models.SalesTxn.date,
+                   models.SalesTxn.line_revenue)
+            .where(models.SalesTxn.organization_id == principal.organization_id,
+                   models.SalesTxn.date.between(first, cut))).all())
     movement = flow.compute(rows, names, comparison)
     result = movement.to_dict()
     # Which path answered. Not decoration: if this ever reads "lines" on a

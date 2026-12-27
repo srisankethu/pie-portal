@@ -44,7 +44,7 @@ def test_month_end_handles_leap_years():
 
 
 def test_the_comparison_windows_are_equal_length_and_adjacent():
-    c = periods.comparison(date(2026, 8, 4), months=3)
+    c = periods.comparison(date(2026, 8, 31), months=3)
     assert c.current.start == date(2026, 6, 1)
     assert c.current.end == date(2026, 8, 31)
     assert c.previous.start == date(2026, 3, 1)
@@ -52,6 +52,52 @@ def test_the_comparison_windows_are_equal_length_and_adjacent():
     # Adjacent with no gap and no overlap — otherwise a month is double-counted
     # or silently dropped from the comparison.
     assert (c.current.start.toordinal() - c.previous.end.toordinal()) == 1
+
+
+def test_a_month_still_running_is_held_against_the_same_days_of_the_one_before():
+    """Two days of December against all of November is a collapse that happens
+    at the start of every month."""
+    c = periods.comparison(date(2026, 12, 2), months=1)
+    assert (c.previous.start, c.previous.end) == (date(2026, 11, 1), date(2026, 11, 2))
+    assert (c.current.label, c.previous.label) == ("1–2 Dec 2026", "1–2 Nov 2026")
+
+    c = periods.comparison(date(2026, 12, 2), months=3)
+    assert (c.previous.start, c.previous.end) == (date(2026, 7, 1), date(2026, 9, 2))
+    assert (c.current.label, c.previous.label) == ("Oct–2 Dec 2026", "Jul–2 Sep 2026")
+
+    # A shorter month is taken whole rather than running into the next one.
+    assert periods.comparison(date(2026, 3, 30), months=1).previous.end == date(2026, 2, 28)
+
+
+def test_a_steady_book_has_not_lost_anybody_at_the_start_of_a_month():
+    """Twenty customers who order on the 10th of every month and one who orders
+    on the 1st, read on 1 December."""
+    today = date(2026, 12, 1)
+    sales = [_sale(f"c{i}", date(2026, m, 10), 1000)
+             for i in range(20) for m in range(3, 12)]
+    sales += [_sale("early", date(2026, m, 1), 500) for m in range(3, 13)]
+    c = periods.comparison(today, months=1)
+
+    result = flow.compute(sales, {}, c)
+    assert result.delta == 0
+    assert {m.kind for m in result.moves} == {flow.STABLE}
+    assert cohorts.lost_revenue(sales, {}, c, {})["total_lost"] == 0
+    assert cohorts.journey(sales, today, 6)[-1].counts == {flow.STABLE: 1}
+
+
+def test_an_order_between_the_two_periods_is_neither_an_arrival_nor_a_loss():
+    """The days a part-month comparison leaves out still happened. A customer who
+    bought in them is not new three weeks later, and is not lost."""
+    c = periods.comparison(date(2026, 12, 2), months=1)
+    sales = [
+        _sale("since", date(2026, 11, 20), 500), _sale("since", date(2026, 12, 1), 500),
+        _sale("later", date(2026, 11, 1), 500), _sale("later", date(2026, 11, 20), 500),
+        _sale("gone", date(2026, 11, 1), 500),
+        _sale("fresh", date(2026, 12, 1), 500),
+    ]
+    kinds = {m.customer_id: m.kind for m in flow.compute(sales, {}, c).moves}
+    assert kinds == {"since": flow.GROWN, "later": flow.SHRUNK,
+                     "gone": flow.LOST, "fresh": flow.NEW}
 
 
 def test_the_current_month_is_included():

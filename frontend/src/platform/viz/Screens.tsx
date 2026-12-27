@@ -366,7 +366,7 @@ export function JourneyScreen({
     >
       <div ref={ref}>
         <Figure
-          caption="Each column is a month; each band is how many customers were in that state versus the month before."
+          caption="Each column is a month; each band is how many customers were in that state versus the month before. A month still running is held against the same days of the one before."
           summary={series.map((p) =>
             `${p.label}: ` + ORDER
               .filter((k) => (p.counts as Record<string, number>)[k])

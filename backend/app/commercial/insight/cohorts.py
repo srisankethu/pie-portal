@@ -27,8 +27,8 @@ from ...signals import aggregates as agg
 from ...signals.base import CostRow, SaleRow
 from ..economics import aggregate, line_economics
 from . import absence
-from .flow import LOST, classify
-from .periods import Comparison, Period, months_back, revenue_in
+from .flow import LOST, kind_of
+from .periods import Comparison, Period, comparison, months_back, revenue_in
 
 #: A customer with no order for this long is dormant rather than merely quiet.
 #: Expressed in months and deliberately generous: a distributor's customer who
@@ -70,8 +70,9 @@ def journey(sales: Iterable[SaleRow], as_of: date, months: int = 12, *,
     """Per month, how many customers were in each state — and which ones.
 
     Each month is classified against the month before it, using the same
-    ``classify`` the revenue waterfall uses — so the two views cannot disagree
-    about whether a customer grew.
+    ``kind_of`` the revenue waterfall uses — so the two views cannot disagree
+    about whether a customer grew. The month still running is held against the
+    same days of the one before, by the waterfall's own ``comparison``.
 
     The members travel with the counts because a band on this chart is a
     question ("who are the 21 that shrank?") that a count alone cannot answer,
@@ -88,7 +89,8 @@ def journey(sales: Iterable[SaleRow], as_of: date, months: int = 12, *,
     for i, period in enumerate(periods):
         if i == 0:
             continue                     # no prior month inside the window
-        prior = periods[i - 1]
+        pair = comparison(min(as_of, period.end), 1)
+        prior, period = pair.previous, pair.current
         counts: dict[str, int] = {}
         members: dict[str, list[dict]] = {}
         for customer_id, customer_rows in grouped.items():
@@ -96,8 +98,7 @@ def journey(sales: Iterable[SaleRow], as_of: date, months: int = 12, *,
             cur = revenue_in(customer_rows, period)
             if prev <= 0 and cur <= 0:
                 continue
-            traded_earlier = any(r.date < prior.start for r in customer_rows)
-            kind = classify(prev, cur, traded_earlier)
+            kind = kind_of(customer_rows, prev, cur, pair)
             counts[kind] = counts.get(kind, 0) + 1
             members.setdefault(kind, []).append({
                 "customer_id": customer_id,
@@ -229,8 +230,7 @@ def lost_revenue(sales: Iterable[SaleRow], names: dict[str, str],
         cur = revenue_in(customer_rows, comparison.current)
         if prev <= 0 or cur >= prev:
             continue
-        traded_earlier = any(r.date < comparison.previous.start for r in customer_rows)
-        kind = classify(prev, cur, traded_earlier)
+        kind = kind_of(customer_rows, prev, cur, comparison)
         if kind not in (LOST, "SHRUNK"):
             continue
 

@@ -87,6 +87,11 @@ into two containers instead.
    AUTO_BUILD_CATALOG=0
    ```
 
+   `AUTH_SECRET` needs 32 characters or more, and the backend does not start on a
+   value printed in this repository. A service already running on one stops
+   starting at its next deploy; see
+   [the runbook](operations.md#auth_secret-is-refused-after-an-upgrade).
+
    Add `ZOHO_QUOTE_SERVICE=live` once a company is connected and you want the
    Quote Builder to read its prices and create quotes there. Until then quotes
    are priced by hand and marked as sent, and the screen says so.

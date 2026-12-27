@@ -22,7 +22,7 @@ always wins over it**. All values have defaults that work for local development.
 | Variable | Default | Purpose |
 |---|---|---|
 | `APP_ENV` | `development` | `production` enables the hard guards below. |
-| `AUTH_SECRET` | `dev-secret-change-me` | Signs bearer tokens. **The app refuses to boot in production while this is the default** — the value is public, so a stale default would let anyone forge a token for any user and role. |
+| `AUTH_SECRET` | `dev-secret-change-me` | Signs bearer tokens. **The app refuses to boot in production while this is empty, a value printed in this repository (the default, or `.env.example`'s) or under 32 characters** — anyone who knew it could forge a token for any user and role. See [the note on upgrading](#auth_secret-is-refused-after-an-upgrade). |
 | `LOG_LEVEL` | `INFO` | Root log level (`DEBUG`/`INFO`/`WARNING`/`ERROR`). One place configures logging for the API, the sync CLI and bootstrap alike — `app/observability/logs.py`. |
 | `LOG_FILE` | *(empty)* | Also write the log to this file, rotating. Empty means stdout only, which is right where the platform captures stdout and wrong where nothing does. |
 | `LOG_FILE_MAX_BYTES` | `10485760` | Rotate at this size. |
@@ -309,8 +309,8 @@ operator.
 
 ### What `APP_ENV=production` changes
 
-1. **Boot guard** — the app refuses to start while `AUTH_SECRET` is the
-   development default.
+1. **Boot guard** — the app refuses to start while `AUTH_SECRET` is empty,
+   published in this repository or under 32 characters.
 2. **No auto-migration** — schema changes become a deliberate, reviewed deploy
    step. `AUTO_BOOTSTRAP` is ignored.
 3. **No demo data** — `DEMO_SEED_ON_START` is ignored, and
@@ -893,6 +893,26 @@ those two say what happened to the data.
 > application logging at all: no INFO, and no traceback from a failing sync.
 > Fixed by leaving logging alone when the app has already configured it. If you
 > add anything that reconfigures logging at runtime, this is the trap.
+
+### `AUTH_SECRET` is refused after an upgrade
+
+An installation that was already running can stop starting when it is upgraded,
+with `RuntimeError: AUTH_SECRET is a value published in this repository` (or *is
+N characters long*, or *is empty*) in the log. It has been signing sign-ins with
+that value all along. Earlier versions refused only one of the two published
+values and accepted anything else.
+
+Set a new one and start again:
+
+```bash
+python3 -c 'import secrets; print(secrets.token_urlsafe(32))'
+```
+
+Everybody is signed out once and signs in again with the password they have.
+Nothing stored is encrypted with it, so nothing is lost. Do not change
+`CREDENTIAL_ENCRYPTION_KEY` at the same time: that one does encrypt what is
+stored. To avoid the stop, check the value before upgrading; it needs 32
+characters or more.
 
 ### "Could not unwrap this organization's data key"
 

@@ -535,6 +535,12 @@ move.
 `compose.yaml` fired. Compose names the variable; the generator command for it
 is beside it in `deploy/production.env.example`.
 
+**`AUTH_SECRET is …, which a production environment does not start with`.** The
+value is empty, printed in this repository or under 32 characters. An
+installation that ran on one before an upgrade stops here too:
+[operations.md](operations.md#auth_secret-is-refused-after-an-upgrade) says what
+changing it costs, which is one sign-in each.
+
 **`release` exits with "SEED_PASSWORD is unset, or still the default".**
 Working as intended — see the gates below.
 

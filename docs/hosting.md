@@ -387,6 +387,10 @@ unchanged documents, so it costs list calls only — minutes, not the original
 hour — and short of a full re-read it is the only mode that notices a deleted
 invoice or bill.
 
+The current month is looked after without it. No pull looks past its own day, so
+the first one of each day lists the month it is in whole: a document raised
+earlier and dated today is under the mark already and would never be reached.
+
 What neither mode does is re-read a document whose modified stamp has not moved.
 A document edited in Zoho replaces the lines it had; one imported wrongly by an
 earlier version and not edited since is only corrected by `--full`.

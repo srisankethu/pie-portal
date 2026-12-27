@@ -50,6 +50,9 @@ _CANONICAL_STAMP_LIKE = "____-__-__T__:__:__Z"
 #: one pull, and the run row is already the record of a pull.
 LISTED_NOTE = "listed_to_the_end"
 
+#: Beside it, the last document date those listings asked for.
+LISTED_UNTIL_NOTE = "listed_until"
+
 #: How many runs ``finished_listing`` looks back through. The answer is almost
 #: always the newest row; past this many the window is listed in full, which
 #: costs list calls and loses nothing.
@@ -73,6 +76,9 @@ class FinishedListing:
     #: The kinds it finished. A stage the run swallowed the failure of, or one
     #: cut off at the page cap, is not among them.
     kinds: frozenset[str]
+    #: The last document date it asked for. It can say nothing about a document
+    #: dated later, however early that one was raised.
+    until: date
 
     @property
     def vouches_until(self) -> str:
@@ -733,7 +739,7 @@ class ReadModelRepository:
         connection. An all-companies run carries no connection of its own and
         names each company it read there, so it counts for all of them.
 
-        **A run that carries no note never counts**, and that is the recovery
+        **A run that carries no notes never counts**, and that is the recovery
         for a book the old rule has already cost documents. Those runs say OK
         and cannot be believed, so the first pull after this rule arrived finds
         nobody to vouch and lists every window whole. That is list calls only —
@@ -753,8 +759,10 @@ class ReadModelRepository:
         for started_at, finished_at, notes in rows:
             kinds = ((notes or {}).get(LISTED_NOTE) or {}).get(
                 self.connection_id or "")
-            if kinds:
-                return FinishedListing(started_at, finished_at, frozenset(kinds))
+            until = (notes or {}).get(LISTED_UNTIL_NOTE)
+            if kinds and until:
+                return FinishedListing(started_at, finished_at, frozenset(kinds),
+                                       date.fromisoformat(until))
         return None
 
     def ingested_high_water(self, doc_type: str,
@@ -1012,6 +1020,15 @@ class ReadModelRepository:
             self.s.delete(r)
         return len(rows)
 
+    def forget_ingested(self, doc_type: str, doc_ids: set[str]) -> None:
+        """Forget these documents only, so the next listing of them is fetched."""
+        for row in self.s.scalars(
+                select(models.IngestedDocument).where(
+                    models.IngestedDocument.organization_id == self.org,
+                    models.IngestedDocument.connection_id == self.connection_id,
+                    models.IngestedDocument.doc_type == doc_type)):
+            if row.doc_id in doc_ids:
+                self.s.delete(row)
 
     # ── supply, stock and cash ───────────────────────────────────────────────
     #

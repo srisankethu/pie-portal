@@ -19,6 +19,7 @@ from app.commercial.compute import recompute
 from app.db import get_session
 from app.domain import models
 from app.domain.enums import SignalType
+from app.ingestion import jobs
 from app.routers import accounts, commercial, insight, platform_auth
 from app.seed import SEED_PASSWORD, ensure_org_and_users
 
@@ -141,6 +142,28 @@ def test_a_relationship_with_no_sales_left_leaves_the_table(client):
     s.commit()
     held = {r.customer_id for r in s.query(models.CustomerItemMetric)}
     assert held == {"c2", "c3", "c4"}
+    s.close()
+
+
+def test_a_corrected_bill_reaches_every_customer_who_buys_the_item(client):
+    """A bill names a supplier and an item. The sync recomputed the customers it
+    had new invoices for, so on a day somebody else was invoiced a corrected
+    cost left this customer's margin where it was."""
+    s = client.Maker()
+    before = {r.customer_id: r.computed_at
+              for r in s.query(models.CustomerItemMetric)}
+    s.add(models.Customer(customer_id="c5", organization_id=ORG, external_id="c5",
+                          name="Epsilon Dies"))
+    run = models.SyncRun(organization_id=ORG, source="api", status="RUNNING",
+                         started_at=jobs._now())
+    s.add(run)
+    s.commit()
+
+    jobs.execute_analysis(s, run, ORG, customer_ids=["c5"], product_ids=["p1"])
+
+    s.expire_all()
+    for row in s.query(models.CustomerItemMetric):
+        assert row.computed_at > before[row.customer_id], row.customer_id
     s.close()
 
 

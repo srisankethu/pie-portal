@@ -21,10 +21,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import date
-from typing import Iterable, Optional
+from typing import Iterable, Mapping, Optional
 
 from ...signals import aggregates as agg
-from ...signals.base import SaleRow
+from ...signals.base import CostRow, SaleRow
+from ..economics import aggregate, line_economics
 from . import absence
 from .flow import LOST, classify
 from .periods import Comparison, Period, months_back, revenue_in
@@ -271,10 +272,14 @@ def lost_revenue(sales: Iterable[SaleRow], names: dict[str, str],
     }
 
 
-def health_timeline(sales: Iterable[SaleRow], costs_by_product: dict,
+def health_timeline(sales: Iterable[SaleRow],
+                    costs_by_product: Mapping[str, list[CostRow]],
                     as_of: date, months: int = 18,
                     payment_series: Optional[list[dict]] = None) -> dict:
     """One customer's revenue, order cadence, margin and days-to-pay, by month.
+
+    ``costs_by_product`` is each item's cost history, date-ascending, so every
+    sale is costed at what the item cost on the day it was sold.
 
     Payment behaviour used to be declared unavailable here, because the
     platform held invoice and bill lines and no receipts. It holds receipts
@@ -291,22 +296,17 @@ def health_timeline(sales: Iterable[SaleRow], costs_by_product: dict,
         revenue = float(sum(r.line_revenue for r in in_period))
         orders = len({(r.source_ref or {}).get("record_id") or r.external_ref
                       for r in in_period})
-        cost = 0.0
-        covered = 0
-        for row in in_period:
-            unit = costs_by_product.get(row.product_id)
-            if unit is not None:
-                cost += float(unit) * float(row.qty)
-                covered += 1
-        margin = ((revenue - cost) / revenue) if revenue and covered else None
+        econ = aggregate(line_economics(r, costs_by_product.get(r.product_id, []))
+                         for r in in_period)
         series.append({
             **period.to_dict(),
             "revenue": round(revenue, 2),
             "orders": orders,
-            "margin": round(margin, 4) if margin is not None else None,
+            "margin": round(econ.margin, 4) if econ.margin is not None else None,
             # Coverage travels with the margin so a screen can grey out a point
             # computed from a third of the lines instead of drawing it solid.
-            "cost_coverage": round(covered / len(in_period), 2) if in_period else None,
+            "cost_coverage": (round(econ.costed_txn_count / len(in_period), 2)
+                              if in_period else None),
         })
     if payment_series is not None:
         # Keyed by the month the invoice was raised, so the point sits beside

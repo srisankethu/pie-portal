@@ -28,6 +28,7 @@ from sqlalchemy.orm import Session
 
 from . import scope
 from ..config import CommercialThresholds
+from ..portfolio import costed_revenue_12m
 
 RELATIONSHIP = "relationship"
 PRODUCT = "product"
@@ -231,7 +232,7 @@ def _by_product(rows, names_p: dict, measure: str) -> list[Point]:
         e["revenue"] += revenue
         if r.gross_profit_12m is not None:
             e["profit"] += float(r.gross_profit_12m)
-            e["covered_revenue"] += revenue
+            e["covered_revenue"] += float(costed_revenue_12m(r))
         e["txns"] += r.transaction_count or 0
         e["qty_recent"] += _f(r.qty_recent) or 0.0
         e["qty_previous"] += _f(r.qty_previous) or 0.0

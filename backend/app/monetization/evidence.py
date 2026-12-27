@@ -39,6 +39,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from .. import clock
+from ..commercial.portfolio import aggregate_margin
 from ..domain import models
 from .customer import CustomerProfile, money
 from .segments import ARCHETYPES
@@ -151,29 +152,20 @@ def observe(session: Session, organization_id: str) -> ObservedInputs:
     # Margin from the persisted Customer x Item projection rather than from a
     # fresh join: those rows are computed by commercial/ and carry a
     # thresholds_version, so this reads the platform's one answer instead of
-    # producing a second one. Numerator and denominator are both restricted to
-    # rows carrying gross profit, which is the whole lesson of the "absence of
-    # evidence is not a pass" incidents — profit earned on costed revenue over
-    # *all* revenue banded a healthy book as poor.
-    costed_revenue, costed_gp = session.execute(
-        select(func.sum(models.CustomerItemMetric.revenue_12m),
-               func.sum(models.CustomerItemMetric.gross_profit_12m))
+    # producing a second one. The denominator is the revenue that has a cost
+    # behind it, which is the whole lesson of the "absence of evidence is not a
+    # pass" incidents — profit earned on costed revenue over *all* revenue
+    # banded a healthy book as poor.
+    book = aggregate_margin(session.scalars(
+        select(models.CustomerItemMetric)
         .where(models.CustomerItemMetric.organization_id == organization_id,
-               models.CustomerItemMetric.revenue_12m.is_not(None),
-               models.CustomerItemMetric.gross_profit_12m.is_not(None))).one()
-    all_revenue = session.scalar(
-        select(func.sum(models.CustomerItemMetric.revenue_12m))
-        .where(models.CustomerItemMetric.organization_id == organization_id,
-               models.CustomerItemMetric.revenue_12m.is_not(None)))
+               models.CustomerItemMetric.revenue_12m.is_not(None))))
 
     gross_margin: Optional[float] = None
     costed_share: Optional[float] = None
-    if costed_revenue is not None and Decimal(str(costed_revenue)) > 0:
-        gross_margin = round(
-            float(Decimal(str(costed_gp)) / Decimal(str(costed_revenue))), 4)
-        if all_revenue is not None and Decimal(str(all_revenue)) > 0:
-            costed_share = round(
-                float(Decimal(str(costed_revenue)) / Decimal(str(all_revenue))), 4)
+    if book.margin is not None:
+        gross_margin = round(book.margin, 4)
+        costed_share = round(book.revenue_coverage, 4)
     else:
         gaps.append(_gap("gross_margin",
                          "no customer-item row carries both revenue and gross "

@@ -44,6 +44,7 @@ from ..ingestion.normalize import ZOHO, reached_the_customer
 from ..signals.base import UNRECORDED_SOURCE, CostRow, SaleRow
 from .approval_rule import judged_cost, verdict_for
 from .benchmark import ItemBenchmark, compute_benchmark
+from .compute import window_end
 from .config import CommercialThresholds
 from .policy import load_for_org
 from .economics import LineEconomics, line_economics
@@ -201,6 +202,9 @@ def assess_quote(
 
     product_ids = {p.product_id for p in resolved.values() if p is not None}
     reference = as_of or date.today()
+    # Cost is the quote day's. The relationship's windows end where the item
+    # screen's do, or the two show one customer two "current" margins.
+    metrics_end = as_of or window_end(session, org, th)
 
     result = QuoteAssessment(
         customer_id=customer.customer_id if customer else None,
@@ -239,9 +243,9 @@ def assess_quote(
             history = by_pair.get((customer.customer_id, pid), [])
             if pid not in metric_cache:
                 metric_cache[pid] = compute_relationship(
-                    customer.customer_id, pid, history, reference, th)
+                    customer.customer_id, pid, history, metrics_end, th)
                 benchmark_cache[pid] = compute_benchmark(
-                    pid, customer.customer_id, by_product.get(pid, {}), reference, th)
+                    pid, customer.customer_id, by_product.get(pid, {}), metrics_end, th)
             metrics = metric_cache[pid]
             benchmark = benchmark_cache[pid]
 

@@ -1133,14 +1133,17 @@ def execute_analysis(session: Session, run: models.SyncRun, organization_id: str
         run.signals_emitted = detected.get("signals_emitted", 0)
 
     # Customer × Item metrics are derived from what just landed, so they are
-    # rebuilt here rather than on the next page load. Targeted at the
-    # relationships the pull actually moved — a full rebuild would scan the
-    # organization's entire history to re-derive rows nothing changed.
+    # rebuilt here rather than on the next page load. The whole book, not the
+    # customers the pull touched: every row is a trailing window ending on the
+    # book's last sale, so one new sale moves all of them, and a customer who
+    # stopped buying is by definition never touched. Only the touched customers'
+    # findings go to the decision queue.
     phase("Recomputing customer × item metrics")
     with _isolated(session, "Recomputing customer × item metrics", notes):
         from ..commercial.compute import recompute as recompute_commercial
 
-        ci = recompute_commercial(session, org, customer_ids=customer_ids)
+        ci = recompute_commercial(
+            session, org, signals_for=set(customer_ids) if customer_ids else None)
         run.signals_emitted += sum(ci.signals_by_type.values())
         notes["commercial"] = ci.to_dict()
 
@@ -1742,9 +1745,9 @@ def start_all(session: Session, organization_id: str, *,
     rows = list(session.scalars(
         select(models.SyncRun).where(models.SyncRun.sync_run_id.in_(run_ids))))
 
-    # The union of what the pulls moved, so the metric recompute stays targeted.
-    # An empty union would mean a full rebuild of the organization's history, so
-    # it is passed as None only when genuinely nothing was touched.
+    # The union of what the pulls moved, so the analysis raises findings about
+    # those customers. An empty union would mean everybody, so it is passed as
+    # None only when genuinely nothing was touched.
     touched: set[str] = set()
     touched_products: set[str] = set()
     for row in rows:

@@ -91,7 +91,8 @@ class MarginAggregate:
     """
 
     revenue: Decimal = _ZERO
-    #: Revenue whose margin is known, i.e. from rows that carry a gross profit.
+    #: Revenue whose margin is known: the costed part of each row, not the whole
+    #: revenue of every row that has some cost behind it.
     costed_revenue: Decimal = _ZERO
     #: None — not zero — when no row in the set has a cost behind it. "We cannot
     #: say" and "we made nothing" are different answers.
@@ -115,6 +116,27 @@ class MarginAggregate:
         return float(self.costed_revenue / self.revenue)
 
 
+def costed_revenue_12m(row: models.CustomerItemMetric) -> Decimal:
+    """The part of a row's twelve-month revenue its gross profit was earned on.
+
+    A relationship older than its first purchase bill is costed for some of its
+    lines and not the rest, and the row's profit covers only the costed ones.
+    The row holds no such figure, but it holds two that fix it: ``margin_12m``
+    is ``gross_profit_12m`` ÷ costed revenue (``economics.aggregate``).
+
+    Where profit is exactly nothing, or its only costed lines were given away,
+    the two do not say how much was costed and the whole revenue is taken. That
+    can only understate a margin.
+    """
+    if row.gross_profit_12m is None:
+        return _ZERO
+    revenue = Decimal(row.revenue_12m or 0)
+    profit = Decimal(row.gross_profit_12m)
+    if not profit or not row.margin_12m:
+        return revenue
+    return min(revenue, round(profit / Decimal(str(row.margin_12m)), 4))
+
+
 def aggregate_margin(
         rows: Iterable[models.CustomerItemMetric]) -> MarginAggregate:
     """Total revenue, costed revenue and gross profit over metric rows.
@@ -130,7 +152,7 @@ def aggregate_margin(
         if r.gross_profit_12m is not None:
             agg.gross_profit = ((agg.gross_profit or _ZERO)
                                 + Decimal(r.gross_profit_12m))
-            agg.costed_revenue += revenue
+            agg.costed_revenue += costed_revenue_12m(r)
     return agg
 
 

@@ -58,6 +58,7 @@ from ..signals import aggregates as agg
 from ..signals.base import CostRow, SaleRow
 from ..signals.config import load_thresholds
 from ..signals.quality import cost_anomalies, cost_is_reliable
+from .compute import last_traded_on
 
 _TWO_PLACES = Decimal("0.01")
 
@@ -518,7 +519,7 @@ def evaluate(session: Session, snapshot: models.OutcomeSnapshot, *,
                   f"{end.isoformat()}; {(end - ref).days} day(s) remain. "
                   "Nothing is asserted yet."))
 
-    last_sale = agg.last_sale_date(session, snapshot.organization_id)
+    last_sale = last_traded_on(session, snapshot.organization_id, ref)
     if last_sale is None or last_sale < end:
         observed = last_sale.isoformat() if last_sale else "no sale on record"
         return _unknown(

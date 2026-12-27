@@ -35,7 +35,7 @@ from ..repositories import DecisionRepository
 from .. import approvals, clock, groups, memberships
 from ..commercial import (economics, jurisdiction, ownership,
                           policy, portfolio, principals, quote_service)
-from ..commercial.compute import compute_for
+from ..commercial.compute import compute_for, last_traded_on
 from ..commercial import categories as cat
 from ..commercial.insight import (absence, adoption, bonds, cadence, capital,
                                   cashflow, cohorts, composition, credit, cycle,
@@ -131,6 +131,9 @@ def _context(session: Session, principal: Principal, **bound: Any):
     org = principal.organization_id
     snapshot = load_snapshot(session, org, **bound)
     th = policy.load_for_org(session, org)
+    # The day the stored metrics end their windows on, so a screen drawn from
+    # sale lines and one drawn from metric rows describe the same months.
+    snapshot.last_sale_on = last_traded_on(session, org, clock.today(th.timezone))
     return org, snapshot, th
 
 
@@ -518,26 +521,23 @@ def customer_timeline(customer_id: str,
     # ``rows`` and the name dictionaries, and ``as_of`` comes from the loader's
     # own whole-book query — so the rest of the organization cannot change this
     # answer, and used to be loaded anyway.
-    # One customer's lines, and no costs at all: the margin series on this
-    # screen is built from ``CustomerItemMetric`` below, not from cost records.
+    # Costs only for what they bought, and only for a reader who may see a
+    # margin: each month is costed at what the items cost that month.
+    restricted_ok = principal.role in (Role.SALES_MANAGER, Role.OWNER)
+    bought = list(session.scalars(
+        select(models.SalesTxn.product_id).distinct()
+        .where(models.SalesTxn.organization_id == principal.organization_id,
+               models.SalesTxn.customer_id == customer_id))) if restricted_ok else []
     org, snapshot, th = _context(session, principal,
                                  sales_for_customers=[customer_id],
-                                 costs_for_products=[])
+                                 costs_for_products=bought)
     _require_visible_customer(session, customer_id, principal)
     as_of = _as_of(snapshot)
     rows = snapshot.sales_for_customer(customer_id)
     if as_of is None or not rows:
         return _no_data(th, "this customer's history")
 
-    restricted_ok = principal.role in (Role.SALES_MANAGER, Role.OWNER)
-    costs: dict[str, Any] = {}
-    if restricted_ok:
-        for row in session.scalars(
-                select(models.CustomerItemMetric).where(
-                    models.CustomerItemMetric.organization_id == org,
-                    models.CustomerItemMetric.customer_id == customer_id)).all():
-            if row.current_effective_cost is not None:
-                costs[row.product_id] = float(row.current_effective_cost)
+    costs = {pid: snapshot.costs_for_product(pid) for pid in bought}
 
     # Days-to-pay, where this customer has any settled invoices. Passing None
     # rather than an empty list matters: none synced is a gap the screen should

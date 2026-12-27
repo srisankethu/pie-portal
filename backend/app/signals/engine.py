@@ -18,7 +18,7 @@ from sqlalchemy.orm import Session
 from ..config import settings
 from ..repositories import SignalRepository
 from . import cost_pass_through, decline, dormancy, margin
-from .aggregates import load_snapshot
+from .aggregates import business_day, load_snapshot
 from .base import Coverage, Snapshot, SignalDraft
 from .config import SignalThresholds, load_thresholds
 
@@ -107,6 +107,11 @@ def run_detectors(session: Session, organization_id: str,
     th = thresholds if thresholds is not None else thresholds_for_org(
         session, organization_id)
     snapshot = load_snapshot(session, organization_id)
+    today = business_day(session, organization_id)
+    ahead = sum(1 for s in snapshot.sales if s.date > today)
+    if ahead:
+        log.warning("%s: %d sale line(s) dated after today; they do not set the "
+                    "date signals are judged on", organization_id, ahead)
     examined = examine_all(snapshot, th, as_of)
     drafts = [d for coverage in examined.values() for d in coverage.drafts]
 
@@ -125,6 +130,7 @@ def run_detectors(session: Session, organization_id: str,
         "detector_version": settings.DETECTOR_VERSION,
         "threshold_config_version": th.version,
         "signals_emitted": len(drafts),
+        "future_dated_sales": ahead,
         "by_type": counts,
         "signal_ids": ids,
         # What each detector looked at and found nothing wrong with. The queue

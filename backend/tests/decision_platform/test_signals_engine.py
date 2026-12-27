@@ -2,12 +2,15 @@
 owner-only internal endpoint."""
 from __future__ import annotations
 
+from datetime import timedelta
+
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from sqlalchemy.orm import sessionmaker
 
 import dbsupport
+from app import clock
 from app.db import get_session
 from app.domain import models
 from app.routers import internal, platform_auth
@@ -19,6 +22,7 @@ from .signal_fixtures import (
     declining_customer,
     dormant_customer,
     margin_deterioration_product,
+    sale,
     steady_customer,
 )
 
@@ -141,6 +145,24 @@ def test_every_subject_is_found_withheld_or_cleared(session):
     for name, c in examined.items():
         assert c.considered == len(c.drafts) + len(c.withheld) + len(c.cleared), name
     assert "c_steady" in run_detectors(session, ORG)["cleared"]["CUSTOMER_DECLINE"]
+
+
+def test_an_invoice_dated_ahead_does_not_move_the_day_signals_are_judged_on(session):
+    """One typed a year ahead made every other customer look a year quiet, and
+    the one it was typed for look on time."""
+    _load_all(session, ORG)
+    _insert(session, ORG, sales=steady_customer())
+    session.commit()
+    before = run_detectors(session, ORG)
+
+    ahead = (clock.today() + timedelta(days=365)).isoformat()
+    _insert(session, ORG, sales=[sale("c_dormant", "p1", ahead, 1, 100, invoice="typo")])
+    session.commit()
+    after = run_detectors(session, ORG)
+
+    assert after["as_of"] == before["as_of"]
+    assert after["by_type"] == before["by_type"]
+    assert (before["future_dated_sales"], after["future_dated_sales"]) == (0, 1)
 
 
 def test_no_data_no_signals(session):

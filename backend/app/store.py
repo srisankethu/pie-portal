@@ -1198,6 +1198,21 @@ class QuoteStore:
         if cand:
             ln.supplyDesc = cand.desc
 
+    def set_quantity(self, ln: Line, quantity: float) -> None:
+        """Correct how many of this line the customer asked for.
+
+        A whole number of at least one, refused otherwise rather than rounded:
+        what is typed here is what they are sent. The product, its rate and
+        whoever set that rate stay as they are — how many is a fact about the
+        request — and so does a reading still to be checked, because the number
+        being right says nothing about the code beside it.
+        """
+        if not (math.isfinite(quantity) and quantity >= 1
+                and quantity == int(quantity)):
+            raise ValueError("A quantity must be a whole number, one or more. "
+                             "Remove the line if none are wanted.")
+        ln.reqQty = int(quantity)
+
     def set_price(self, ln: Line, price: Optional[float]) -> None:
         """Set — or clear, with ``None`` — the rate on this line.
 

@@ -543,6 +543,11 @@ export default function QuoteBuilder({ session }: { session: PlatformSession }) 
       if ((e as { status?: number }).status === 409) {
         await api.getQuote(t, quote!.id).then(setQuote, () => {});
       }
+      // And whatever the reason, a rate or a quantity that was not saved must not
+      // stay in its cell looking as if it had been. New line objects are what
+      // the grid and the cards redraw from.
+      openQuote((shown) => shown && ({
+        ...shown, lines: shown.lines.map((l) => ({ ...l })) }));
     } finally {
       setBusy(false);
     }
@@ -626,6 +631,9 @@ export default function QuoteBuilder({ session }: { session: PlatformSession }) 
       const q = await api.selectSupply(t, quote!.id, drawerLineId!, drawerLine!.reqCode, false);
       setQuote(q);
     });
+
+  const doSetQuantity = (id: string, quantity: number) =>
+    guard(async () => setQuote(await api.setQuantity(t, quote!.id, id, quantity)));
 
   const doSetPrice = (id: string, price: number | null) =>
     guard(async () => setQuote(await api.setPrice(t, quote!.id, id, price)));
@@ -1233,6 +1241,7 @@ export default function QuoteBuilder({ session }: { session: PlatformSession }) 
             onSelectionChange={setSelectedIds}
             onOpen={setDrawerLineId}
             onSetPrice={doSetPrice}
+            onSetQuantity={doSetQuantity}
             onDeleteLine={doDeleteLine}
             onFix={doFix}
           />
@@ -1261,7 +1270,7 @@ export default function QuoteBuilder({ session }: { session: PlatformSession }) 
               <span className="kbd">Space</span> select
             </span>
             <span>
-              <span className="kbd">F2</span> edit the rate
+              <span className="kbd">F2</span> edit the rate or quantity
             </span>
             <span>
               <span className="kbd">/</span> search

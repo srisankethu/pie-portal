@@ -989,7 +989,7 @@ NO PRICE · NOT IN BOOKS · BOOKS OFFLINE · UNRESOLVED · AMBIGUOUS · PIE OFFL
 
 **Branches.** No lines → "Paste an RFQ to start" · filter matches nothing →
 reset button · viewport <700 px → cards replace the grid (always-open price
-field, tap opens the drawer) · create-item without a supply product → 400.
+and quantity fields, tap opens the drawer) · create-item without a supply product → 400.
 **Ends.** Line confirmed · deleted · item created (auto-priced at list) ·
 CREATE FAILED held on the line.
 
@@ -1026,8 +1026,12 @@ with the engine's notes · PIE_DOWN/AMBIGUOUS cells read "awaiting PIE" /
 ### 7.5 Price lines and discount
 
 **Path.**
-1. "Quoted ₹" is the one editable cell (F2/double-click; Enter commits, Tab
-   moves down, Escape abandons; clearing sets NO PRICE). The "list" chip marks
+1. The rate and the quantity are the editable cells (F2/double-click; Enter
+   commits, Tab moves down, Escape abandons; clearing the rate sets NO PRICE,
+   clearing the quantity leaves it as it was). A quantity is a whole number of
+   at least one; changing it keeps the product and the rate, and ends an
+   approval given for the old one. A refused change goes back to the saved
+   number. The "list" chip marks
    rates nobody has priced; typing sets `priceSource=USER`.
 2. The sticky summary bar shows Subtotal with honesty caveats ("N not priced ·
    M still at list"), the tax line (a single rate only when every priced line
@@ -2167,6 +2171,7 @@ shims, are mounted but are not flows and are not listed here.
 | POST | `/api/v1/quotes/{quote_id}/lines/{line_id}/create-item` | signed-in | Create the supply product in the books; failure returns createItemError and leaves the line CREATE FAILED |
 | GET | `/api/v1/quotes/{quote_id}/lines/{line_id}/options` | signed-in | Ranked supply candidates for one line (the supply drawer's data) |
 | GET | `/api/v1/quotes/{quote_id}/item-search` | signed-in | Find an item by hand: this company's decoded catalogue and its synced ERP item master, searched together and reported separately. Carries no price, cost or margin. Each half says whether it could be searched, so an unsearchable catalogue never reads as "no such item" |
+| POST | `/api/v1/quotes/{quote_id}/lines/{line_id}/quantity` | signed-in | Correct the quantity on one line; a whole number, one or more |
 | POST | `/api/v1/quotes/{quote_id}/lines/{line_id}/price` | signed-in | Set/clear the quoted rate on one line (priceSource USER/LIST) |
 | POST | `/api/v1/quotes/{quote_id}/lines/{line_id}/cost` | signed-in | Set/clear the custom cost price on one line; `null` falls back to the cost on record |
 | POST | `/api/v1/quotes/{quote_id}/lines/{line_id}/supply` | signed-in | Select/revert a supply product; runs the identity-confirmation gate (confirm_proposed_identity) and re-enriches the line; note in response when a… |

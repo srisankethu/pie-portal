@@ -27,6 +27,7 @@ const saveQuote = vi.fn();
 const discardQuoteForm = vi.fn();
 const createQuoteForm = vi.fn();
 const confirmReading = vi.fn();
+const setQuantity = vi.fn();
 const navigate = vi.fn();
 
 vi.mock("./api", async () => {
@@ -40,6 +41,7 @@ vi.mock("./api", async () => {
       discardQuoteForm: (...a: unknown[]) => discardQuoteForm(...a),
       createQuoteForm: (...a: unknown[]) => createQuoteForm(...a),
       confirmReading: (...a: unknown[]) => confirmReading(...a),
+      setQuantity: (...a: unknown[]) => setQuantity(...a),
     },
   };
 });
@@ -71,6 +73,7 @@ afterEach(() => {
   discardQuoteForm.mockReset();
   createQuoteForm.mockReset();
   confirmReading.mockReset();
+  setQuantity.mockReset();
   navigate.mockReset();
   vi.unstubAllGlobals();
   // The economics toggle is remembered in `localStorage`, which jsdom keeps for
@@ -206,6 +209,25 @@ describe("two answers about one quote", () => {
     fireEvent.click(await screen.findByRole("button", { name: "That is right" }));
     expect(await screen.findByText(/changed at the same moment/)).toBeInTheDocument();
     expect(await screen.findByText(/Beta Works/)).toBeInTheDocument();
+  });
+});
+
+describe("a change the server refused", () => {
+  it("does not stay on screen looking saved", async () => {
+    pretendViewportIs(412);
+    getQuote.mockResolvedValue(quote({ lines: [line()], filterCounts: { ALL: 1 } }));
+    fieldDefinitions.mockResolvedValue([]);
+    setQuantity.mockRejectedValue(Object.assign(
+      new Error("A quantity must be a whole number"), { status: 400 }));
+    mount();
+
+    const field = await screen.findByLabelText(/^Quantity for/);
+    const saved = (field as HTMLInputElement).value;
+    fireEvent.focus(field);
+    fireEvent.change(field, { target: { value: "2.5" } });
+    fireEvent.blur(field);
+    expect(await screen.findByText(/must be a whole number/)).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByLabelText(/^Quantity for/)).toHaveValue(saved));
   });
 });
 

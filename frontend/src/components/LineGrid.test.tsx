@@ -19,7 +19,7 @@
 // So the fixture below is deliberately *hostile*: a line carrying a real cost
 // and a real margin, of the shape a manager's response has, rendered with
 // `mgmt={false}`. The salesperson's grid must show neither.
-import { fireEvent, render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { LineGrid } from "./LineGrid";
@@ -145,6 +145,7 @@ function props(mgmt: boolean, intel: Record<string, LineIntelligence> = {},
     onSelectionChange: NOOP,
     onOpen: NOOP,
     onSetPrice: NOOP,
+    onSetQuantity: NOOP,
     onDeleteLine: NOOP,
     onFix: NOOP,
   };
@@ -278,7 +279,7 @@ describe("on a phone", () => {
     const { container } = renderNarrowGrid(false);
     expect(screen.getByText("2001174")).toBeInTheDocument();      // what goes out
     expect(screen.getByText("asked for CNMG120408")).toBeInTheDocument();
-    expect(screen.getByText("Qty")).toBeInTheDocument();
+    expect(screen.getByLabelText("Quantity for CNMG120408")).toHaveValue("10");
     expect(container.textContent).toContain("10,000");            // line total
   });
 
@@ -305,6 +306,85 @@ describe("on a phone", () => {
     pretendViewportIs(NARROW_BREAKPOINT);
     const { container } = render(<LineGrid {...props(false)} />);
     expect(container.querySelector("[data-line-card]")).toBeNull();
+  });
+});
+
+describe("correcting a quantity", () => {
+  const field = () => screen.getByLabelText("Quantity for CNMG120408");
+  const type = (value: string) => {
+    fireEvent.focus(field());
+    fireEvent.change(field(), { target: { value } });
+    fireEvent.blur(field());
+  };
+
+  it("saves what was typed on a phone, and nothing when nothing changed", () => {
+    pretendViewportIs(412);
+    const onSetQuantity = vi.fn();
+    render(<LineGrid {...props(false)} onSetQuantity={onSetQuantity} />);
+    expect(field()).toHaveValue("10");
+    type("10");
+    expect(onSetQuantity).not.toHaveBeenCalled();
+    type("1,200");
+    expect(onSetQuantity).toHaveBeenCalledExactlyOnceWith("l1", 1200);
+  });
+
+  it("hands over a minus sign for the server to refuse, never drops it", () => {
+    pretendViewportIs(412);
+    const onSetQuantity = vi.fn();
+    render(<LineGrid {...props(false)} onSetQuantity={onSetQuantity} />);
+    type("-5");
+    expect(onSetQuantity).toHaveBeenCalledExactlyOnceWith("l1", -5);
+  });
+
+  it("reads an emptied field as an abandoned edit", () => {
+    pretendViewportIs(412);
+    const onSetQuantity = vi.fn();
+    render(<LineGrid {...props(false)} onSetQuantity={onSetQuantity} />);
+    type("");
+    expect(onSetQuantity).not.toHaveBeenCalled();
+    expect(field()).toHaveValue("10");
+  });
+
+  it("goes back to the saved number when the change was refused", () => {
+    // `QuoteBuilder` answers a refusal with the same line in a new object.
+    pretendViewportIs(412);
+    const view = render(<LineGrid {...props(false)} />);
+    type("2.5");
+    expect(field()).toHaveValue("2.5");
+    view.rerender(<LineGrid {...props(false)} />);
+    expect(field()).toHaveValue("10");
+  });
+
+  it("leaves what is being typed alone when another line's answer arrives", () => {
+    pretendViewportIs(412);
+    const view = render(<LineGrid {...props(false)} />);
+    fireEvent.focus(field());
+    fireEvent.change(field(), { target: { value: "25" } });
+    view.rerender(<LineGrid {...props(false)} />);
+    expect(field()).toHaveValue("25");
+  });
+
+  it("is an editable cell in the grid, and not for a reader", async () => {
+    const onSetQuantity = vi.fn();
+    const cell = (c: HTMLElement) =>
+      c.querySelector<HTMLElement>('.ag-row [col-id="reqQty"]')!;
+    const { container, unmount } = render(
+      <LineGrid {...props(false)} onSetQuantity={onSetQuantity} />);
+    await screen.findByText("Line total");
+    const input = await waitFor(() => {
+      const open = cell(container).querySelector("input");
+      if (!open) fireEvent.keyDown(cell(container), { key: "F2", code: "F2" });
+      expect(open).not.toBeNull();
+      return open!;
+    });
+    fireEvent.input(input, { target: { value: "25" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() => expect(onSetQuantity).toHaveBeenCalledExactlyOnceWith("l1", 25));
+    unmount();
+
+    const read = render(<LineGrid {...props(false)} readOnly />);
+    await screen.findByText("Line total");
+    expect(cell(read.container)).not.toHaveClass("qb-editable");
   });
 });
 
@@ -371,8 +451,12 @@ describe("a line with a problem", () => {
   it("says so under the row, with the fix on it", async () => {
     render(<LineGrid {...props(false, {}, [unresolved()])} />);
     await screen.findByText("Line total");
-    expect(await screen.findByText("Which item is this?")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "63201 · tech" })).toBeInTheDocument();
+    // Looked up afresh each time: the grid draws its rows once, measures itself
+    // and draws them again, and an element held across that is not on the page.
+    await waitFor(() => {
+      expect(screen.getByText("Which item is this?")).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "63201 · tech" })).toBeInTheDocument();
+    });
   });
 
   it("asks the screen for that fix, naming the line and the candidate", async () => {
@@ -380,8 +464,12 @@ describe("a line with a problem", () => {
     render(<LineGrid {...props(false, {}, [unresolved()])} onFix={onFix} />);
     await screen.findByText("Line total");
 
-    fireEvent.click(await screen.findByRole("button", { name: "63201 · tech" }));
-    expect(onFix).toHaveBeenCalledTimes(1);
+    await waitFor(() => {
+      if (!onFix.mock.calls.length) {
+        fireEvent.click(screen.getByRole("button", { name: "63201 · tech" }));
+      }
+      expect(onFix).toHaveBeenCalledTimes(1);
+    });
     const [line, fix] = onFix.mock.calls[0];
     expect(line.id).toBe("l1");
     expect(fix).toEqual({ kind: "choose-candidate", code: "63201" });

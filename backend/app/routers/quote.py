@@ -56,6 +56,7 @@ from ..schemas import (
     SetFieldsRequest,
     SetOwnerRequest,
     SetPriceRequest,
+    SetQuantityRequest,
 )
 from ..pie_service import Bands, pie_service
 from ..repositories import ReadModelRepository
@@ -1186,6 +1187,24 @@ def confirm_reading(quote_id: str, line_id: str,
     """
     q = _get_editable(session, principal, quote_id)
     store.confirm_reading(_get_line(q, line_id))
+    return _saved(session, principal, q)
+
+
+@router.post("/{quote_id}/lines/{line_id}/quantity")
+def set_quantity(quote_id: str, line_id: str, body: SetQuantityRequest,
+                 principal: Principal = Depends(current_principal),
+                 session: Session = Depends(get_session)):
+    """Correct a quantity that was read wrongly, or that the customer changed.
+
+    Without this the only way was to remove the line and paste it again, which
+    also threw away the product chosen for it and its price.
+    """
+    q = _get_editable(session, principal, quote_id)
+    ln = _get_line(q, line_id)
+    try:
+        store.set_quantity(ln, body.quantity)
+    except ValueError as e:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, str(e))
     return _saved(session, principal, q)
 
 

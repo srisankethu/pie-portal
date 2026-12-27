@@ -264,6 +264,13 @@ export const api = {
       t,
     ),
 
+  setQuantity: (t: string, id: string, lineId: string, quantity: number) =>
+    req<Quote>(
+      `/api/v1/quotes/${id}/lines/${lineId}/quantity`,
+      { method: "POST", body: JSON.stringify({ quantity }) },
+      t,
+    ),
+
   setPrice: (t: string, id: string, lineId: string, price: number | null) =>
     req<Quote>(
       `/api/v1/quotes/${id}/lines/${lineId}/price`,

@@ -30,6 +30,10 @@ so it has no cover — ``None``, never zero and never an infinity that sorts to
 the top of a "most cover" list. ``CLAUDE.md`` §1: absence of evidence is not a
 pass, in either direction.
 
+**What is promised is not on the shelf to sell, and a negative count is not a
+promise.** ``promised_beyond_shelf`` answers the one question both readers ask
+of the ERP's netting.
+
 One copy, two callers: ``commercial/insight/stock.py`` renders the column and
 ``state/opportunities/inventory.py``'s ``ExcessCoverDetector`` raises the
 decision card. Both used to be one calculation with one copy; the second copy
@@ -118,3 +122,18 @@ def months_of_cover(on_hand: Optional[Quantity], units_sold: Optional[Quantity],
     """
     days = days_of_cover(on_hand, units_sold, first_sold, as_of)
     return None if days is None else days / DAYS_PER_MONTH
+
+
+def promised_beyond_shelf(on_hand: Optional[Quantity],
+                          actual_available: Optional[Quantity]) -> Decimal:
+    """Units open orders promise that the shelf does not hold.
+
+    ``actual_available`` is the count net of open orders, so it is also negative
+    when the *count* is — an invoice entered before its bill — with nothing
+    promised to anybody. Only the part open orders account for is a shortfall.
+    """
+    if actual_available is None:
+        return Decimal(0)
+    counted = _decimal(on_hand) if on_hand is not None else Decimal(0)
+    promised = counted - _decimal(actual_available)
+    return max(promised - max(counted, Decimal(0)), Decimal(0))

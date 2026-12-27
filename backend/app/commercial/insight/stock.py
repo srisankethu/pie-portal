@@ -297,7 +297,7 @@ class StockLine:
     @property
     def oversold(self) -> bool:
         """Committed past what exists. Zoho's own arithmetic, not ours."""
-        return self.actual_available is not None and self.actual_available < 0
+        return offtake.promised_beyond_shelf(self.on_hand, self.actual_available) > 0
 
     @property
     def below_reorder(self) -> bool:

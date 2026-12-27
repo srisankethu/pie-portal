@@ -896,6 +896,85 @@ def test_an_order_with_no_quantities_counts_in_full_and_says_so(session):
     assert "1 of them counted at the full order value" in d.rationale
 
 
+@pytest.mark.parametrize("over, still_open", [
+    ({"status": "billed", "received_status": None}, False),
+    ({"status": "closed", "received_status": None}, False),
+    ({"status": "issued", "received_status": None}, True),
+    # What the books say about receipts outranks the order's own status.
+    ({"status": "billed", "received_status": "partially_received"}, True),
+    ({"status": "billed", "received_status": None,
+      "quantity_yet_to_receive": 5}, True),
+])
+def test_the_card_and_the_supply_screen_agree_on_what_is_still_to_come(
+        session, over, still_open):
+    """An order billed in full and never marked received was ₹10,00,000 of
+    exposure on the card for ever, and nothing at all on the screen."""
+    from app.commercial.insight import supply
+    from app.routers.insight import _supplier_order
+
+    _seed(session, purchase_orders=[_order(**over)])
+    _generate(session)
+    assert (DecisionType.SUP_OPEN_COMMITMENT.value in _by_type(session)) is still_open
+    orders = [_supplier_order(po, {}) for po in session.query(models.PurchaseOrderDoc)]
+    assert supply.build(orders, TODAY)["counts"]["open_orders"] == int(still_open)
+
+
+def _stock_item(on_hand, actual, **over):
+    return {"item_id": "x", "name": "Reamer 12H7", "unit": "pcs",
+            "status": "active", "track_inventory": True,
+            "item_type": "inventory", "stock_on_hand": on_hand,
+            "available_stock": on_hand, "actual_available_stock": actual,
+            "purchase_rate": "500", **over}
+
+
+def _sold(days_ago, qty=1):
+    return {"invoice_id": "i1", "invoice_number": "INV-1", "customer_id": "c1",
+            "date": _ago(days_ago), "status": "paid", "total": str(qty * 900),
+            "balance": "0",
+            "line_items": [{"line_item_id": "l1", "item_id": "x", "quantity": qty,
+                            "rate": "900", "item_total": str(qty * 900)}]}
+
+
+def _stock_cards(session, item, days_ago, qty=1):
+    _seed(session, items=[item], invoices=[_sold(days_ago, qty)], payments=[],
+          bills=[], purchase_orders=[])
+    _generate(session)
+    return {k: d for k, d in _by_type(session).items() if k.startswith("INV_")}
+
+
+def test_a_negative_count_with_nothing_promised_is_not_a_missed_delivery(session):
+    """An invoice entered before its bill. Nobody is waiting for anything."""
+    assert _stock_cards(session, _stock_item(-5, -5), 5) == {}
+
+
+def test_a_shortfall_under_a_negative_count_is_what_orders_promise(session):
+    d = _stock_cards(session, _stock_item(-5, -8), 5)[DecisionType.INV_OVERSOLD.value]
+    assert Decimal(d.impact["operational"]["short_by"]) == 3
+    assert "count itself is below zero" in d.rationale
+
+
+def test_an_item_with_no_shelf_cannot_be_oversold(session):
+    item = _stock_item(0, -3, track_inventory=False, item_type="sales_and_purchases")
+    assert _stock_cards(session, item, 5) == {}
+
+
+def test_stock_already_promised_is_not_offered_for_writing_off(session):
+    assert _stock_cards(session, _stock_item(1000, 0), 400) == {}
+
+
+def test_an_idle_line_is_sized_on_what_nobody_has_been_promised(session):
+    d = _stock_cards(session, _stock_item(1000, 400),
+                     400)[DecisionType.INV_DEAD_STOCK.value]
+    assert Decimal(d.impact["financial"]) == Decimal("200000")
+    assert "600 of it promised on open orders" in d.rationale
+
+
+def test_one_sale_last_week_is_not_a_rate_to_call_stock_excess_by(session):
+    """499 on the shelf and one sold in three days read as 49.9 months of
+    cover. The same shelf with nothing sold raises no card."""
+    assert _stock_cards(session, _stock_item(499, 499), 3) == {}
+
+
 def test_no_fold_means_no_decisions_rather_than_empty_ones(session):
     _seed(session)
     th = load_for_org(session, ORG)

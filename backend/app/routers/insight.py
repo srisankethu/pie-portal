@@ -2631,6 +2631,27 @@ def _bills_by_vendor(session: Session,
             for vid, n in counts.items()}
 
 
+def _supplier_order(po: models.PurchaseOrderDoc,
+                    vendors: dict[str, models.Vendor]) -> supply.SupplierOrder:
+    return supply.SupplierOrder(
+        vendor_id=po.vendor_id,
+        vendor_label=(vendors[po.vendor_id].name if po.vendor_id in vendors
+                      # An order whose supplier the vendor pull did not return
+                      # is still an order. Named honestly rather than dropped
+                      # or attributed to somebody else.
+                      else "Supplier not in the contact list"),
+        number=po.number,
+        ordered_on=po.date,
+        expected_on=po.expected_date,
+        received_on=po.received_on,
+        pending_qty=(float(po.pending_qty) if po.pending_qty is not None else None),
+        ordered_qty=(float(po.ordered_qty) if po.ordered_qty is not None else None),
+        total=(float(po.total) if po.total is not None else None),
+        status=po.status or "",
+        received_status=po.received_status,
+    )
+
+
 def _item_cost_ranges(session: Session, org: str) -> list[supply.ItemCostRange]:
     """How far each repeat-bought item's unit cost has ranged, per supplier.
 
@@ -2718,22 +2739,7 @@ def supplier_position(
                         missing="purchase order", group=group)
 
     orders = [
-        supply.SupplierOrder(
-            vendor_id=po.vendor_id,
-            vendor_label=(vendors[po.vendor_id].name if po.vendor_id in vendors
-                          # An order whose supplier the vendor pull did not
-                          # return is still an order. Named honestly rather
-                          # than dropped or attributed to somebody else.
-                          else "Supplier not in the contact list"),
-            number=po.number,
-            ordered_on=po.date,
-            expected_on=po.expected_date,
-            received_on=po.received_on,
-            pending_qty=float(po.pending_qty or 0),
-            ordered_qty=float(po.ordered_qty or 0),
-            total=(float(po.total) if po.total is not None else None),
-            status=po.status or "",
-        )
+        _supplier_order(po, vendors)
         for po in rows
     ]
     # The agreed term where one was recorded, the ERP's otherwise. A supplier
@@ -3038,16 +3044,7 @@ def _vendor_bonds(session: Session, org: str,
     # Reliability comes from orders, not from bills: a bill is what arrived, and
     # "did they leave an order hanging" is only answerable from the order.
     orders = [
-        supply.SupplierOrder(
-            vendor_id=po.vendor_id,
-            vendor_label=(vendors[po.vendor_id].name if po.vendor_id in vendors
-                          else "Supplier not in the contact list"),
-            number=po.number, ordered_on=po.date, expected_on=po.expected_date,
-            received_on=po.received_on,
-            pending_qty=float(po.pending_qty or 0),
-            ordered_qty=float(po.ordered_qty or 0),
-            total=(float(po.total) if po.total is not None else None),
-            status=po.status or "")
+        _supplier_order(po, vendors)
         for po in session.scalars(
             select(models.PurchaseOrderDoc)
             .where(models.PurchaseOrderDoc.organization_id == org)).all()
@@ -5158,16 +5155,7 @@ def daily(moved_from: Optional[date] = Query(None),
         select(models.PurchaseOrderDoc)
         .where(models.PurchaseOrderDoc.organization_id == org)).all()
     supply_result = supply.build(
-        [supply.SupplierOrder(
-            vendor_id=po.vendor_id,
-            vendor_label=(vendors[po.vendor_id].name if po.vendor_id in vendors
-                          else "Supplier not in the contact list"),
-            number=po.number, ordered_on=po.date, expected_on=po.expected_date,
-            received_on=po.received_on,
-            pending_qty=float(po.pending_qty or 0),
-            ordered_qty=float(po.ordered_qty or 0),
-            total=(float(po.total) if po.total is not None else None),
-            status=po.status or "") for po in po_rows],
+        [_supplier_order(po, vendors) for po in po_rows],
         as_of) if po_rows else {}
 
     # Cadence needs the lines, and is the one genuinely expensive read here.

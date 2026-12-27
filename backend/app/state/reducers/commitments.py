@@ -47,6 +47,31 @@ _RECEIVED = {"received"}
 #: Statuses that never were a commitment. A draft promises nobody anything and
 #: a cancelled order promises nobody anything any more.
 NOT_A_PROMISE = {"draft", "void", "cancelled", "canceled", "rejected"}
+#: A purchase order its supplier has billed, or that somebody has closed. Read
+#: only where the books say nothing about receipts: goods are normally billed as
+#: they arrive, and an order nobody will ever receive against would otherwise be
+#: outstanding for ever.
+_FINISHED = {"billed", "closed"}
+
+
+def purchase_still_to_come(status: Optional[str], received_status: Optional[str],
+                           pending: Optional[Any]) -> bool:
+    """Whether a purchase order still has goods to arrive.
+
+    The one answer, read by this fold and by the supply screen. What the books
+    say about receipts comes first — the quantity still pending, then the
+    received status — and the order's own status only where they say neither. An
+    open order with no quantities on it is still to come: calling it arrived
+    would quietly empty the supply screen.
+    """
+    said = str(status or "").lower()
+    if said in NOT_A_PROMISE:
+        return False
+    if pending is not None:
+        return pending > 0
+    if received_status:
+        return received_status.lower() not in _RECEIVED
+    return said not in _FINISHED
 
 
 _PAISE = Decimal("0.01")
@@ -115,14 +140,8 @@ class CommitmentsReducer:
         if vendor_id is None:
             return ()
         pending = as_decimal(payload.get("pending_qty"))
-        received = str(payload.get("received_status") or "").lower()
-        # Open when Zoho says something is still pending, or says it has not
-        # been received. A blank pending quantity on an unreceived order is
-        # common in this book, and treating that as "arrived" would quietly
-        # empty the supply screen.
-        still_coming = (pending is not None and pending > 0) or (
-            pending is None and received not in _RECEIVED)
-        if still_coming:
+        if purchase_still_to_come(payload.get("status"),
+                                  payload.get("received_status"), pending):
             total = as_decimal(payload.get("total")) or Decimal(0)
             share = _share_to_come(pending, as_decimal(payload.get("ordered_qty")))
             changes += [

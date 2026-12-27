@@ -661,6 +661,32 @@ def test_every_connector_says_which_orders_its_listing_held(connector):
         assert kind in src.listing_complete
 
 
+@pytest.mark.parametrize("connector, field, listings", [
+    ("dynamics365", "currencyCode", ("list_sales_orders", "list_purchase_orders")),
+    ("netsuite", "currency_code", ("list_sales_orders", "list_purchase_orders",
+                                   "list_customer_payments")),
+    ("acumatica", "CurrencyID", ("list_sales_orders", "list_purchase_orders",
+                                 "list_customer_payments")),
+    ("sage_x3", "CUR", ("list_sales_orders", "list_purchase_orders")),
+])
+def test_an_order_or_payment_says_which_currency_it_is_in(connector, field, listings):
+    """The sync refuses a foreign one, and can only refuse what it is told."""
+    for listing in listings:
+        src = _source_over([{field: "eur"}], connector)
+        assert [r["currency_code"] for r in getattr(src, listing)()] == ["EUR"], listing
+
+
+def test_netsuite_asks_for_the_currency_of_what_it_reads():
+    asked = []
+    src = netsuite.NetSuiteSource(
+        SimpleNamespace(suiteql=lambda q: iter(asked.append(q) or ())))
+    for listing in (src.list_sales_orders, src.list_purchase_orders,
+                    src.list_customer_payments):
+        list(listing())
+    assert len(asked) == 3
+    assert all("AS currency_code" in q and "LEFT JOIN currency c" in q for q in asked)
+
+
 @pytest.mark.parametrize("client, read", [
     (dynamics365.BusinessCentralClient(tenant_id="t", client_id="c", client_secret="s"),
      lambda c: c.pages("salesInvoices", company_id="co")),

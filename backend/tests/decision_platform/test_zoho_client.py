@@ -1487,6 +1487,31 @@ def test_an_order_is_read_from_the_list_row_alone():
     assert row["salesorder_number"] == "SO-1" and row["shipped_status"] == "pending"
 
 
+@pytest.mark.parametrize("read, path, key, id_key, detail_key", [
+    ("list_sales_orders", "/salesorders", "salesorders", "salesorder_id", None),
+    ("list_purchase_orders", "/purchaseorders", "purchaseorders",
+     "purchaseorder_id", None),
+    ("list_customer_payments", "/customerpayments", "customerpayments",
+     "payment_id", "payment"),
+    ("list_vendor_payments", "/vendorpayments", "vendorpayments", "payment_id",
+     "vendorpayment"),
+    ("list_credit_notes", "/creditnotes", "creditnotes", "creditnote_id",
+     "creditnote"),
+    ("list_vendor_credits", "/vendorcredits", "vendor_credits",
+     "vendor_credit_id", "vendor_credit"),
+])
+def test_every_amount_zoho_states_arrives_with_its_currency(
+        read, path, key, id_key, detail_key):
+    """The sync refuses a foreign one, and can only refuse what it is told."""
+    row = {id_key: "D1", "date": _today(1), "status": "open", "total": 100,
+           "amount": 100, "currency_code": "EUR", "exchange_rate": 90}
+    http = FakeHttp({
+        f"{path}/D1": {"code": 0, detail_key or "x": row},
+        path: {"code": 0, key: [row], "page_context": {"has_more_page": False}}})
+    rows = list(getattr(_src(http=http), read)())
+    assert [(r["currency_code"], r["exchange_rate"]) for r in rows] == [("EUR", 90)]
+
+
 def test_orders_and_payments_older_than_the_window_are_not_pulled(monkeypatch):
     monkeypatch.setattr(settings, "ZOHO_HISTORY_DAYS", 30)
     http = FakeHttp({

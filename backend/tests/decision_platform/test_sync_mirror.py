@@ -510,16 +510,17 @@ def test_a_removed_line_never_takes_a_similarly_named_documents_line(session):
 class _Supply(_Source):
     """A source holding one of everything ``run_supply`` reads, or none of it."""
 
-    def __init__(self, *, held=True, complete=True, applied=True):
+    def __init__(self, *, held=True, complete=True, applied=True, currency=None):
         super().__init__([], complete=complete)
         self._held = held
         self._applied = applied
+        self._currency = currency
 
     def _listing(self, kind, id_key, row):
         seen = self.listed.setdefault(kind, set())
         if self._held:
             seen.add(row[id_key])
-            yield row
+            yield {**row, "currency_code": self._currency}
         if self._complete:
             self.listing_complete.add(kind)
 
@@ -572,6 +573,39 @@ _SUPPLY_APPLICATIONS = (models.PaymentApplication, models.BillPaymentApplication
 def _held(session, tables) -> list[int]:
     return [session.query(table).filter_by(organization_id=ORG).count()
             for table in tables]
+
+
+def _book_in_rupees(session) -> None:
+    session.add(models.Organization(organization_id=ORG, name=ORG, currency="INR"))
+    session.commit()
+
+
+def test_an_order_payment_or_credit_in_another_currency_is_refused_and_leaves(session):
+    """Every total here is a bare number, so EUR 100 was added up as 100 of this
+    book's currency. One stored before it was refused has to go as well."""
+    _book_in_rupees(session)
+    _sync(session, _Supply())
+    assert _held(session, _SUPPLY_HEADERS) == [1] * 6
+
+    svc = _sync(session, _Supply(currency="EUR"))
+    assert _held(session, _SUPPLY_HEADERS) == [0] * 6
+    assert _held(session, _SUPPLY_APPLICATIONS) == [0] * 4
+    refused = {s["kind"]: s["context"] for s in svc.report.skipped
+               if s["code"] == "FOREIGN_CURRENCY"}
+    assert set(refused) == {"sales_order", "purchase_order", "payment",
+                            "vendor_payment", "credit_note", "vendor_credit"}
+    assert all(c["document_currency"] == "EUR" and c["total"]
+               for c in refused.values())
+
+    # Refused again next time, and there is nothing left to retire.
+    assert _sync(session, _Supply(currency="EUR")).report.retired == []
+
+
+def test_an_order_payment_or_credit_in_the_books_currency_stays(session):
+    _book_in_rupees(session)
+    svc = _sync(session, _Supply(currency="INR"))
+    assert _held(session, _SUPPLY_HEADERS) == [1] * 6
+    assert svc.report.foreign_currency_unknown == 0
 
 
 def test_an_order_payment_or_credit_deleted_in_the_source_leaves_this_book(session):

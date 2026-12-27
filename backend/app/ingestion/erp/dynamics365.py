@@ -340,6 +340,8 @@ def translate_purchase_order(row: dict[str, Any]) -> dict[str, Any]:
         "received_status": (None if received is None
                             else ("received" if received else "to_be_received")),
         "total": row.get("totalAmountExcludingTax"),
+        "currency_code": (str(row.get("currencyCode")).upper()
+                          if row.get("currencyCode") else None),
         "receives": [],
     }
 

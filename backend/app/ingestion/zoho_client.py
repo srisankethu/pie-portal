@@ -1724,6 +1724,8 @@ class ZohoApiSource(ZohoTransport):
                 "date": note.get("date"),
                 "last_modified_time": note.get("last_modified_time"),
                 "status": note.get("status"),
+                "currency_code": note.get("currency_code"),
+                "exchange_rate": note.get("exchange_rate"),
                 "total": note.get("total"),
                 # What is still unapplied. Zoho's own figure — never derived
                 # from total minus the applications below, because a refund
@@ -1837,6 +1839,8 @@ class ZohoApiSource(ZohoTransport):
                 "date": vc.get("date"),
                 "last_modified_time": vc.get("last_modified_time"),
                 "status": vc.get("status"),
+                "currency_code": vc.get("currency_code"),
+                "exchange_rate": vc.get("exchange_rate"),
                 "total": vc.get("total"),
                 # What is still unapplied. Zoho's own figure — never derived
                 # from total minus the applications below, because a refund
@@ -1912,6 +1916,8 @@ class ZohoApiSource(ZohoTransport):
                 # `_documents`.
                 "last_modified_time": (row.get("last_modified_time")
                                        or detail.get("last_modified_time")),
+                "currency_code": detail.get("currency_code"),
+                "exchange_rate": detail.get("exchange_rate"),
                 "amount": detail.get("amount"),
                 "payment_mode": detail.get("payment_mode"),
                 "is_advance_payment": bool(detail.get("is_advance_payment")),
@@ -1959,6 +1965,8 @@ class ZohoApiSource(ZohoTransport):
                 "received_status": po.get("received_status"),
                 "total_ordered_quantity": po.get("total_ordered_quantity"),
                 "quantity_yet_to_receive": po.get("quantity_yet_to_receive"),
+                "currency_code": po.get("currency_code"),
+                "exchange_rate": po.get("exchange_rate"),
                 "total": po.get("total"),
                 "receives": po.get("receives") or [],
                 "source_attributes": source_attributes(po),
@@ -1996,6 +2004,8 @@ class ZohoApiSource(ZohoTransport):
                 # they are not the same fact.
                 "invoiced_status": so.get("invoiced_status"),
                 "shipped_status": so.get("shipped_status"),
+                "currency_code": so.get("currency_code"),
+                "exchange_rate": so.get("exchange_rate"),
                 "total": so.get("total"),
                 "salesperson_id": so.get("salesperson_id"),
                 "source_attributes": source_attributes(so),
@@ -2154,6 +2164,8 @@ class ZohoApiSource(ZohoTransport):
                 "date": source.get("date"),
                 "last_modified_time": (p.get("last_modified_time")
                                        or source.get("last_modified_time")),
+                "currency_code": source.get("currency_code"),
+                "exchange_rate": source.get("exchange_rate"),
                 "amount": source.get("amount"),
                 "payment_mode": source.get("payment_mode"),
                 "reference_number": source.get("reference_number"),

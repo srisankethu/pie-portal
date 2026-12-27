@@ -164,8 +164,11 @@ export interface QuoteSummary {
    *  about a document the customer receives. */
   taxRate: number | null;
   /** How that tax was arrived at: how many priced lines carried a rate from the
-   *  books, and how many fell back to the configured default. */
-  taxBasis: { known: number; assumed: number; defaultRate: number };
+   *  books, and how many fell back to the configured default.
+   *
+   *  `defaultRate` is `null` where this company has not said what it charges.
+   *  The `assumed` lines are then in the total with no tax on them. */
+  taxBasis: { known: number; assumed: number; defaultRate: number | null };
   grand: number;
   total: number;
   /** Lines with no rate at all — they contribute nothing to the total above. */

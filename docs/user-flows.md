@@ -163,9 +163,11 @@ no demo configured → the demo CTA is absent · a deep link (e.g. a shared
 
 **Trigger.** Sign-up card (only reachable when `GET /signup` said enabled).
 **Path.**
-1. Four fields: company, name, work email, password (≥10 chars); optional plan
-   radio built from the server's ladder — the copy states every choice creates
-   the same free account with a full trial.
+1. Company, currency, time zone, name, work email, password (≥10 chars);
+   optional plan radio built from the server's ladder — the copy states every
+   choice creates the same free account with a full trial. The currency is
+   permanent. The time zone is this machine's until changed, and an owner can
+   move it later (§9.2).
 2. `POST /api/v1/signup` → creates Organization + OWNER user + membership,
    starts the 30-day Commercial Intelligence trial, records `requested_plan`
    (granted by nothing — an operator decides via CLI), opens a session, sets
@@ -175,7 +177,8 @@ no demo configured → the demo CTA is absent · a deep link (e.g. a shared
 
 **Branches.** Sign-up off → 404 ("not a door") · >5 sign-ups/hr per address →
 429 · email exists anywhere on the platform → 400 "sign in instead" · weak
-password / blank fields / unknown plan → 400 with the specific sentence · a
+password / blank fields / unknown plan or time zone → 400 with the specific
+sentence · a
 plan above the landing tier is recorded, never charged.
 **Ends.** Signed in as OWNER on `#/` with the checklist · refused on the form ·
 backs out to landing.
@@ -1078,7 +1081,8 @@ with the engine's notes · PIE_DOWN/AMBIGUOUS cells read "awaiting PIE" /
    rates nobody has priced; typing sets `priceSource=USER`.
 2. The sticky summary bar shows Subtotal with honesty caveats ("N not priced ·
    M still at list"), the tax line (a single rate only when every priced line
-   shares one; assumed-default lines are counted, not hidden), and the total.
+   shares one; assumed-default lines are counted, not hidden), and the total,
+   which says how many lines have no tax on them where nobody has set a rate.
 3. Selecting lines offers "Apply 10% discount" — off the **current** rate, so
    repeated presses compound downward and can never raise a price; lines with
    no rate fall back to list; lines with neither are skipped and not counted.
@@ -1617,6 +1621,19 @@ until an owner switches it on (`PUT /api/v1/admin/erp-fields`): one of them may
 hold a cost, and its name does not say so. Managers and owners always see all of
 them on the quote; a salesperson sees the branch and the ones switched on.
 
+At the top of the same screen, **Company** holds the time zone, the country, and
+the name and rate of the sales tax (`PUT /api/v1/admin/company`, all four at
+once). Managers read them. The time zone decides which day, month and year an
+order falls in; figures already computed move at the next sync. The country is
+what the statutory screens gate on. The tax applies to a quote line the books
+hold no rate for. A company that has set none falls back on `SALES_TAX_RATE`
+where whoever runs the installation set it; otherwise an Indian one, by its
+country or by keeping its books in rupees, gets 18% GST, and any other gets no
+tax and a note saying so on every quote it is missing from. The currency is
+shown and cannot be changed: every stored amount is in it. A check on a
+connection fills in the time zone and country the ERP reports where nobody has
+set them, and never replaces one.
+
 ### 9.3 Owner edits the margin policy (versioned)
 
 **Path.**
@@ -1789,7 +1806,8 @@ per-role filtered chain would not verify. Besides sign-ins, approvals and API
 keys it records every edit to the margin and approval policies
 (`POLICY_CHANGED`, both sides of each field), who was given access and what
 changed about it (`MEMBER_ADDED`, `MEMBER_CHANGED`), a password reset
-(`PASSWORD_RESET`, never the password) and an erasure (`ORGANIZATION_ERASED`).
+(`PASSWORD_RESET`, never the password), a change to where the company is or what
+tax it charges (`COMPANY_CHANGED`) and an erasure (`ORGANIZATION_ERASED`).
 **Ends.** Clean verdict · a named first break (an incident) · export
 downloaded · 403 for any non-owner.
 ---
@@ -2008,6 +2026,8 @@ shims, are mounted but are not flows and are not listed here.
 | PATCH | `/api/v1/admin/policy` | owner | Toggle the six policy flags (require_approval_for_quotes, below_cost_requires_owner, require_approval_below_review_floor, managers_may_edit_any_quote,… |
 | GET | `/api/v1/admin/quote-fields` | manager+ | The organization's quote-level field definitions, kinds, and whether the caller may edit them |
 | PUT | `/api/v1/admin/quote-fields` | owner | Replace the field list in order; a field left out is hidden, never deleted; 400 names a definition that cannot be rendered |
+| GET | `/api/v1/admin/company` | manager+ | The company's currency, time zone, country and sales tax, null where nobody has said, and the zone its days are measured in now |
+| PUT | `/api/v1/admin/company` | owner | Replace time zone, country and sales tax together; 400 names the one that cannot be kept; audited COMPANY_CHANGED |
 | GET | `/api/v1/admin/erp-fields` | manager+ | The custom fields the ERP puts on its own quotes, with how many quotes carry each, one value, and whether a salesperson is shown it |
 | PUT | `/api/v1/admin/erp-fields` | owner | Say which of them a salesperson is shown; 400 names a field no quote carries; audited ERP_FIELDS_SHOWN |
 | GET | `/api/v1/admin/users` | manager/owner | List all members of the org (ended memberships included, greyed in UI); returns roles list and can_manage (true only for OWNER) |

@@ -599,12 +599,14 @@ class Settings:
     DEFAULT_ORG_ID: str = os.environ.get("DEFAULT_ORG_ID", "org_pie")
     DEFAULT_ORG_NAME: str = os.environ.get("DEFAULT_ORG_NAME", "PIE")
     DEFAULT_CURRENCY: str = os.environ.get("DEFAULT_CURRENCY", "INR")
-    # Headline sales-tax rate and what the jurisdiction calls it, applied to a
-    # quote subtotal before any ERP has priced it. Defaults are Indian because
-    # the first deployment is; they are settings rather than constants because
-    # the next one will not be. A rate of 0 renders no tax line at all.
-    SALES_TAX_RATE: float = float(os.environ.get("SALES_TAX_RATE", "0.18"))
-    SALES_TAX_LABEL: str = os.environ.get("SALES_TAX_LABEL", "GST")
+    # Headline sales-tax rate and what the jurisdiction calls it, for a quote line
+    # no ERP has priced, in a company that has not set its own (``company.py``).
+    # The built-in rate is Indian GST and reaches Indian companies only. Set
+    # here, it reaches every company on the deployment that has none of its own.
+    # A rate of 0 renders no tax line at all.
+    SALES_TAX_RATE: float = float(os.environ.get("SALES_TAX_RATE") or "0.18")
+    SALES_TAX_RATE_IS_SET: bool = bool(os.environ.get("SALES_TAX_RATE"))
+    SALES_TAX_LABEL: str = os.environ.get("SALES_TAX_LABEL") or "GST"
 
     # There are deliberately no ZOHO_* credential settings. A Zoho grant (client
     # id, secret, refresh token, data centre, organization id) belongs to one

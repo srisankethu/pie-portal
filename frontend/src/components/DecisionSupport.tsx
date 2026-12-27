@@ -1,6 +1,7 @@
 import Button from "@mui/material/Button";
 import { useEffect, useState } from "react";
 import type { Line } from "../types";
+import { money } from "../money";
 import { productRef } from "../rel";
 import { authInit } from "../authFetch";
 
@@ -52,7 +53,7 @@ function fmt(value: QFact["value"], unit: string | null): string {
     if (value === "flat") return "→ flat";
     return value;
   }
-  if (unit === "currency") return "₹" + Math.round(value).toLocaleString("en-IN");
+  if (unit === "currency") return money(value);
   if (unit === "ratio") return (value * 100).toFixed(1) + "%";
   if (unit === "days" || unit === "count") return String(Math.round(value));
   return String(value);

@@ -1,5 +1,5 @@
 import type { MonetizationCalculation, MonetizationScorecard, MonetizationSegments } from "./types";
-import type { BindingChoice, DecoderArtifact, DecoderProposalResponse, AccessReport, Account, AccountItem, AiByokView, AiKeyTestResult, AiMetricsReport, AiReadiness, ApprovalRequest, AttributionEvaluation, AttributionEvents, AttributionRollup, AttributionSummary, CompanyCatalogue, CompanyCatalogues, ConnectionCheck, PhraseAliases, RetrievalReport, ConnectionsView, ConnectorCatalog, CustomerItemDetail, CustomerPortfolio, DataStatus, DecisionDetail, DecisionSummary, DecisionTrace, DemoOffer, DisclosureStatement, Entitlements, EntityGroup, EntityKind, ErasureState, ErpConnectInput, ErpDiscoveredCompany, ErpField, FixedThresholds, FloorBacktest, GroupDetail, GroupKind, GroupList, Identity, IdentityCoverage, IdentityPolicy, IdentitySuggestion, MarginPolicy, MarginPolicyPatch, NewConnectionInput, ObservabilityDashboard, OnboardingView, OrgPolicy, PayloadsReport, PlatformSession, PlatformUser, QuoteFieldSpec, QuoteGate, Retrospective, Role, SignupOffer, SkippedRows, StatusFilter, SyncOptions, SyncRunLogPage, SyncStartResponse, SyncState, ThresholdView, UnrecordedQuotes, ZohoConnection, ZohoConnectionInput, ZohoCredential, ZohoSecret, ZohoVisibleOrg } from "./types";
+import type { BindingChoice, DecoderArtifact, DecoderProposalResponse, AccessReport, Account, AccountItem, AiByokView, AiKeyTestResult, AiMetricsReport, AiReadiness, ApprovalRequest, AttributionEvaluation, AttributionEvents, AttributionRollup, AttributionSummary, CompanyCatalogue, CompanyCatalogues, CompanyDetails, CompanySettings, ConnectionCheck, PhraseAliases, RetrievalReport, ConnectionsView, ConnectorCatalog, CustomerItemDetail, CustomerPortfolio, DataStatus, DecisionDetail, DecisionSummary, DecisionTrace, DemoOffer, DisclosureStatement, Entitlements, EntityGroup, EntityKind, ErasureState, ErpConnectInput, ErpDiscoveredCompany, ErpField, FixedThresholds, FloorBacktest, GroupDetail, GroupKind, GroupList, Identity, IdentityCoverage, IdentityPolicy, IdentitySuggestion, MarginPolicy, MarginPolicyPatch, NewConnectionInput, ObservabilityDashboard, OnboardingView, OrgPolicy, PayloadsReport, PlatformSession, PlatformUser, QuoteFieldSpec, QuoteGate, Retrospective, Role, SignupOffer, SkippedRows, StatusFilter, SyncOptions, SyncRunLogPage, SyncStartResponse, SyncState, ThresholdView, UnrecordedQuotes, ZohoConnection, ZohoConnectionInput, ZohoCredential, ZohoSecret, ZohoVisibleOrg } from "./types";
 
 import { setMoneyCurrency } from "../money";
 import { setBusinessTimezone } from "../when";
@@ -200,6 +200,8 @@ interface SignUpBody {
    *  the product changes it afterwards. Omitting it is how every self-serve
    *  tenant ended up on the API's INR default. */
   currency?: string;
+  /** Where the company's day starts and ends, as an IANA name. */
+  timezone?: string;
 }
 
 interface LoginResp {
@@ -1189,6 +1191,14 @@ export const papi = {
     req<{ fields: QuoteFieldSpec[]; kinds: string[]; can_manage: boolean }>(
       "/api/v1/admin/quote-fields",
       { method: "PUT", body: JSON.stringify({ fields }) }, t),
+
+  /** The company's time zone, country and sales tax. Managers read; an owner
+   *  replaces all of them at once. */
+  getCompany: (t: string) => req<CompanySettings>("/api/v1/admin/company", {}, t),
+
+  updateCompany: (t: string, body: Omit<CompanyDetails, "currency">) =>
+    req<CompanySettings>("/api/v1/admin/company",
+      { method: "PUT", body: JSON.stringify(body) }, t),
 
   /** The ERP's own quote fields and which of them a salesperson is shown.
    *  Managers read; an owner replaces the set of shown ones. */

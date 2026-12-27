@@ -71,3 +71,31 @@ export const SIGNUP_CURRENCIES: { code: string; label: string }[] = [
 export function defaultCurrency(region: Region = detectRegion()): string {
   return region === "IN" ? "INR" : "USD";
 }
+
+// `lib` stops at ES2021, and this arrived in the one after.
+const listZones = (Intl as { supportedValuesOf?: (key: "timeZone") => string[] })
+  .supportedValuesOf;
+
+/** The browser's name for Indian time, as every other part of this platform
+ *  writes it. Some browsers still list the older alias and only that one. */
+const plain = (zone: string) => (zone === "Asia/Calcutta" ? "Asia/Kolkata" : zone);
+
+/** Where the visitor's machine is set to, or "" where it will not say. */
+export function visitorTimeZone(): string {
+  try {
+    return plain(Intl.DateTimeFormat().resolvedOptions().timeZone ?? "");
+  } catch {
+    return "";
+  }
+}
+
+/** Every time zone a company may be in, for a list to pick from.
+ *
+ *  `current` is always among them: the value already chosen may be one this
+ *  browser does not list, and a select that cannot show it shows another one. */
+export function timeZones(current = ""): string[] {
+  const all = new Set((listZones?.call(Intl, "timeZone") ?? []).map(plain));
+  all.add("UTC");
+  if (current) all.add(current);
+  return [...all].sort();
+}

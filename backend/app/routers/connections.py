@@ -31,9 +31,8 @@ from sqlalchemy import select
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
-from .. import clock, entitlements
+from .. import clock, company, entitlements
 from ..authz import Principal, require_manager_or_owner, require_owner
-from ..commercial import jurisdiction
 from ..config import settings
 from ..db import get_session
 from ..domain import models
@@ -851,59 +850,7 @@ def _check(session: Session, row: models.ZohoConnection) -> dict:
                 "detail": f"{type(e).__name__}: {e}"}
 
     found = info.get("organization_found")
-    # Zoho knows which zone the books are kept in. Recorded on the platform's
-    # organization while we have it, so "which day is it for this business?"
-    # stops depending on where the server happens to be hosted. Only ever
-    # filled in, never overwritten — an owner who has set it meant it.
-    zone = str(info.get("time_zone") or "").strip()
-    if found and zone:
-        org = session.get(models.Organization, row.organization_id)
-        if org is not None and not (org.timezone or "").strip():
-            org.timezone = zone
-            session.flush()
-
-    # Same treatment for the country the books are kept in: Zoho states it on
-    # the organization profile, and the statutory screens gate on it
-    # (``commercial/jurisdiction``) — without this fill there is no path in
-    # the product that records it at all, and the gate's refusal would name a
-    # fix nobody can perform. Filled in only when unset, like the zone, and
-    # only when the label places *exactly* — a mis-placed country would turn
-    # the gate's refusal into a confidently wrong answer.
-    code = jurisdiction.alpha2_from_label(info.get("country"))
-    if found and code:
-        org = session.get(models.Organization, row.organization_id)
-        if org is not None and not (org.country or "").strip():
-            org.country = code
-            session.flush()
-
-    # The currency this company keeps its books in, recorded on the connection.
-    #
-    # Overwritten on every check, unlike the timezone above, and the difference
-    # is deliberate: the zone is written to the *organization* as a default a
-    # person may then have meant to change, while this is a fact about one
-    # connected company that nothing here is entitled to override. A stale
-    # value would be worse than none, because it is what the sync compares
-    # every document against.
-    currency_note = ""
-    currency = str(info.get("currency") or "").strip().upper()
-    if found and currency:
-        row.base_currency = currency
-        session.flush()
-        org = session.get(models.Organization, row.organization_id)
-        rollup = str(getattr(org, "currency", "") or "").strip().upper()
-        if rollup and currency != rollup:
-            # Named on the connection rather than refused outright. Refusing
-            # would be a judgement this cannot make — the operator may be about
-            # to change the roll-up currency, or may want the company connected
-            # and quiet. What must not happen is the two disagreeing *silently*,
-            # because no money row in this platform records a currency, so a
-            # foreign document read from here would be summed with local ones
-            # and could never be told apart afterwards. The sync refuses those
-            # documents; this is what tells somebody why they are missing.
-            currency_note = (
-                f" This company keeps its books in {currency} and this "
-                f"platform reports in {rollup}, so its documents are not read "
-                f"— see the sync report.")
+    currency_note = _learn_company(session, row, info) if found else ""
 
     # Only worth asking once the login is known to reach this company: against
     # the wrong company every answer would describe a grant nobody is going to
@@ -953,6 +900,43 @@ def _check(session: Session, row: models.ZohoConnection) -> dict:
     }
 
 
+def _learn_company(session: Session, row: models.ZohoConnection,
+                   info: dict) -> str:
+    """Keep what the books say about the company, and say if they are foreign.
+
+    One function for every connector, because what a check learns does not
+    depend on which system answered it. The zone and the country go on the
+    platform's organization (``company.learn``); the currency goes on this
+    connection.
+
+    The currency is overwritten on every check, unlike the zone, and the
+    difference is deliberate: the zone is a default a person may then have meant
+    to change, while this is a fact about one connected company that nothing
+    here is entitled to override. A stale value would be worse than none,
+    because it is what the sync compares every document against.
+    """
+    company.learn(session, row.organization_id, info)
+    currency = str(info.get("currency") or "").strip().upper()
+    if not currency:
+        return ""
+    row.base_currency = currency
+    session.flush()
+    org = session.get(models.Organization, row.organization_id)
+    rollup = str(getattr(org, "currency", "") or "").strip().upper()
+    if not rollup or currency == rollup:
+        return ""
+    # Named on the connection rather than refused outright. Refusing would be a
+    # judgement this cannot make — the operator may want the company connected
+    # and quiet. What must not happen is the two disagreeing *silently*, because
+    # no money row in this platform records a currency, so a foreign document
+    # read from here would be summed with local ones and could never be told
+    # apart afterwards. The sync refuses those documents; this is what tells
+    # somebody why they are missing.
+    return (f" This company keeps its books in {currency} and this "
+            f"platform reports in {rollup}, so its documents are not read "
+            f"— see the sync report.")
+
+
 def _check_erp(session: Session, row: models.ZohoConnection) -> dict:
     """The check for a registered connector: sign in, reach the company,
     record the outcome.
@@ -978,7 +962,8 @@ def _check_erp(session: Session, row: models.ZohoConnection) -> dict:
                 "detail": f"{type(e).__name__}: {e}"}
 
     found = bool(info.get("organization_found"))
-    detail = ("Reached this company." if found else
+    detail = (("Reached this company." + _learn_company(session, row, info))
+              if found else
               f"Authenticated, but company {row.zoho_organization_id} was not "
               "found by this sign-in.")
     conn.record_check(session, row, ok=found, detail=detail)

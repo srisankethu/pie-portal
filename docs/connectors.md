@@ -387,7 +387,10 @@ satisfies it on both sides. That pin is what stops the two answers drifting
 apart; it has nothing to say about a stage that went missing from both, which
 is why the only thing keeping this list honest is somebody writing it down.
 
-A US client organization sets its own `currency` (e.g. USD) and timezone; a
+A US client organization chooses its own `currency` (e.g. USD) and time zone at
+sign-up, and its owner sets the zone, the country and the sales tax in Settings.
+A check fills in a zone or country the ERP reports where nobody has set one, but
+do not count on it: the NetSuite, Acumatica and Prophet 21 checks report none. A
 document denominated in anything else is refused at the seam and named on the
 sync report, exactly as the Zoho pull refuses them. Every document that carries
 an amount is held to that: invoices, bills, quotes, orders both ways, payments

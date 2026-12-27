@@ -136,8 +136,9 @@ def _refusal(country: Optional[str], statute: str,
         return (f"This organization's country is not set, so {statute} cannot "
                 f"be applied — a statute is the law of one country, and an "
                 f"unknown country is not India. Record the organization's "
-                f"country to enable this screen: running a check on a Zoho "
-                f"connection fills it from that organization's own profile.")
+                f"country to enable this screen: an owner sets it in Settings, "
+                f"and running a check on a Zoho connection fills it from that "
+                f"organization's own profile.")
     jurisdiction = SUPPORTED.get(code)
     if jurisdiction is None:
         return (f"Statutory rules for {code} are not supported — India (IN) is "

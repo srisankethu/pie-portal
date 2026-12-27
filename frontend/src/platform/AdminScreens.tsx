@@ -38,6 +38,7 @@ import { DataGrid, type ColDef } from "./DataGrid";
 import { EmptyState, ErrorState, LoadingState, MetricCard, StatusChip, type Tone } from "./kit";
 import { policyProblems } from "./policySchema";
 import { Bp, Labelled } from "./ui";
+import { CompanySection } from "./CompanySection";
 import { ErpFieldsSection } from "./ErpFieldsSection";
 import { QuoteFieldsSection } from "./QuoteFieldsSection";
 import { exactMoney, money, moneySymbol } from "../money";
@@ -532,7 +533,7 @@ function FloorBacktestPanel({ token, minMargin, marginFloor, ready }: {
           <Typography variant="body2" component="div">
             Out of {report.lines_examined} priced here.
             {report.revenue_newly_gated
-              ? ` They are worth ₹${report.revenue_newly_gated} between them.`
+              ? ` They are worth ${money(report.revenue_newly_gated)} between them.`
               : ""}
             {report.no_longer_requires_approval > 0
               ? ` ${report.no_longer_requires_approval} line(s) would no longer have needed one.`
@@ -1897,9 +1898,12 @@ function SessionsSection({ onSignedOutEverywhere }: { onSignedOutEverywhere: () 
 }
 
 export function SettingsScreen(
-  { session, onToken, onSignedOutEverywhere }: {
+  { session, onToken, onTimezone, onSignedOutEverywhere }: {
     session: PlatformSession;
     onToken: (token: string) => void;
+    /** Every time on screen is drawn in the company's zone, so the shell is told
+     *  when it moves and does not wait for the next reload. */
+    onTimezone: (zone: string) => void;
     /** "Sign out everywhere" ends this session too, so the shell must be told
      *  rather than left drawing a signed-in frame over a dead cookie. */
     onSignedOutEverywhere: () => void;
@@ -2061,6 +2065,9 @@ export function SettingsScreen(
           changing a password ends every session too. Shown to every role: a
           salesperson's sessions are as much theirs to end as an owner's. */}
       <SessionsSection onSignedOutEverywhere={onSignedOutEverywhere} />
+
+      {/* ── the company ── */}
+      {!isSales && <CompanySection token={session.token} onTimezone={onTimezone} />}
 
       {/* ── users and roles ── */}
       {!isSales && (

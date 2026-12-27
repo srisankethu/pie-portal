@@ -125,6 +125,15 @@ def zone(name: Optional[str] = None) -> ZoneInfo:
     return ZoneInfo("UTC")
 
 
+def is_zone(name: Optional[str]) -> bool:
+    """Whether ``zone`` would use this name or quietly fall back from it."""
+    try:
+        ZoneInfo((name or "").strip())
+    except (ZoneInfoNotFoundError, ValueError, OSError):
+        return False
+    return True
+
+
 def local_now(tz: Optional[str] = None) -> datetime:
     """The present, as a wall clock in the business's own timezone."""
     return now().astimezone(zone(tz))

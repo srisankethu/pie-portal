@@ -1544,6 +1544,25 @@ export interface QuoteFieldSpec {
   builtin?: boolean;
 }
 
+/** Where a company is and what sales tax it charges. `null` is "nobody has
+ *  said", which no screen may read as an answer. */
+export interface CompanyDetails {
+  currency: string;
+  timezone: string | null;
+  /** ISO 3166-1 alpha-2. */
+  country: string | null;
+  sales_tax_label: string;
+  /** A ratio. 0 is a company that charges none; `null` is not set. */
+  sales_tax_rate: number | null;
+}
+
+export interface CompanySettings {
+  company: CompanyDetails;
+  /** What its days are measured in now, set or not. */
+  timezone_in_use: string;
+  can_manage: boolean;
+}
+
 /** One field this organization's ERP adds to its own quotes. */
 export interface ErpField {
   key: string;

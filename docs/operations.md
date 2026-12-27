@@ -54,6 +54,8 @@ always wins over it**. All values have defaults that work for local development.
 | `DEFAULT_ORG_ID` | `org_pie` | The organization seeded automatically at bootstrap. Every other one is provisioned explicitly — see `app/provision_org.py` and [zoho-setup.md](zoho-setup.md#multiple-organizations). Each organization is a fully separate tenant: its own users, its own Zoho connection, its own decisions. |
 | `DEFAULT_ORG_NAME` | `PIE` | Display name for the default organization. |
 | `DEFAULT_CURRENCY` | `INR` | Reporting currency. |
+| `SALES_TAX_RATE` | — | Sales tax, as a ratio, for a quote line the books hold no rate for, in every company that has not set its own in Settings. Leave it unset where companies of several countries share the installation: Indian ones then get 18% GST and the rest no assumed tax. |
+| `SALES_TAX_LABEL` | `GST` | What that tax is called on a quote. |
 
 ### Plans and sign-up
 

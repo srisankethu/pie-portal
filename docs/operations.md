@@ -297,11 +297,13 @@ does exist it drains the same queue through the same `decide_request` — the
 payment confirmation takes the operator's place, and nothing above this line
 changes.
 
-**Watch the queue.** Nothing emails anybody yet: a request sits in the table
-until someone runs the command. An owner whose trial expires while their request
-is unread has been told the platform is listening and found that it is not, which
-is worse than the notice that used to say plainly that plans were set by the
-operator.
+**Watch the queue.** `python -m app.contact alert` announces a request once, to
+`ALERT_WEBHOOK`, by mail, or both — whichever the deployment has set
+([hosting.md](hosting.md), "The enquiry alert"). It has to be scheduled, and with
+neither set nobody is told: a request then sits in the table until someone runs
+the command above. An owner whose trial expires while their request is unread has
+been told the platform is listening and found that it is not, which is worse than
+the notice that used to say plainly that plans were set by the operator.
 
 ---
 

@@ -22,7 +22,9 @@ from __future__ import annotations
 
 import pytest
 
-from app import alerts, contact
+from app import alerts, contact, entitlements
+from app.domain import models
+from app.domain.enums import PlanTier
 
 
 @pytest.fixture()
@@ -164,3 +166,73 @@ def test_extra_cannot_replace_the_text(monkeypatch):
                         lambda url, json=None, **k: (sent.update(json=json), Ok())[1])
     alerts.deliver("the news", extra={"text": "", "chat_id": "42"})
     assert sent["json"] == {"text": "the news", "chat_id": "42"}
+
+
+# ── a customer asking for a plan ────────────────────────────────────────────
+@pytest.fixture()
+def ask(session, monkeypatch):
+    """An owner's request, and a run of the scheduled job that says what it sent."""
+    session.add(models.Organization(organization_id="org_buyer", name="Buyer Co",
+                                    plan="free"))
+    session.add(models.User(user_id="u_bea", organization_id="org_buyer", name="Bea",
+                            email="bea@buyer.example", role="OWNER", active=True))
+    session.flush()
+    row = entitlements.request_plan_change(
+        session, "org_buyer", requested_plan=PlanTier.PLATFORM, requested_by="u_bea",
+        note="three companies")
+    monkeypatch.setattr(contact.mailer, "configured", lambda: False)
+    monkeypatch.setattr(alerts, "configured", lambda: True)
+    sent: list[str] = []
+    monkeypatch.setattr(alerts, "deliver", lambda text: sent.append(text) or True)
+
+    def run(**kw):
+        sent.clear()
+        assert contact._alert(session, **kw) == 0
+        return list(sent)
+
+    run.row = row
+    return run
+
+
+def test_a_plan_request_is_announced_once(ask):
+    """A stranger's enquiry was announced and a paying customer's ask was not."""
+    text, = ask()
+    assert "Buyer Co asks for Platform" in text
+    assert "bea@buyer.example" in text and "three companies" in text
+    assert ask.row.request_id in text
+    assert ask() == [], "said once"
+
+
+def test_a_plan_request_waits_for_a_delivery_that_worked(ask, monkeypatch):
+    monkeypatch.setattr(alerts, "deliver", lambda text: False)
+    ask()
+    assert ask.row.notified_at is None
+
+
+def test_a_plan_request_already_decided_is_not_news(session, ask):
+    entitlements.decide_request(session, ask.row.request_id, apply=False,
+                                decided_by="operator")
+    assert ask() == []
+
+
+def test_a_deployment_that_only_sends_mail_hears_of_it_too(ask, monkeypatch):
+    mail = []
+
+    class Sender:
+        def send(self, message):
+            mail.append(message)
+            return contact.mailer.SendResult(ok=True)
+
+    monkeypatch.setattr(alerts, "configured", lambda: False)
+    monkeypatch.setattr(contact.mailer, "configured", lambda: True)
+    monkeypatch.setattr(contact.mailer, "select_sender", Sender)
+    ask()
+    ask()
+    message, = mail
+    assert message["reply_to"] == "bea@buyer.example"
+    assert message["subject"] == "Plan request — Buyer Co asks for Platform"
+
+
+def test_marking_the_backlog_covers_plan_requests(ask):
+    assert ask(mark_only=True) == []
+    assert ask() == []

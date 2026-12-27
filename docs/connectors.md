@@ -63,8 +63,11 @@ asks for is exactly what that system needs:
   fills the company GUID by name.
 - **Acumatica** — a dedicated integration user's name and password, the site
   URL, the tenant's login name, optionally a branch and the endpoint version.
-- **Prophet 21** — the middleware URL and an API-enabled user. Sites whose
-  OData views live under a non-default path or prefix enter theirs.
+- **Prophet 21** — the middleware URL, an API-enabled user and the company code
+  as P21 writes it. One database can hold several companies; a connection reads
+  the customers and documents of the one it names, and the items and suppliers
+  they share. Sites whose OData views live under a non-default path or prefix
+  enter theirs.
 - **Sage X3** — the Syracuse URL, an integration user, and the folder
   (endpoint) the company's books live in.
 - **Sage 100** — the SData provider URL, a user with SData access, and the

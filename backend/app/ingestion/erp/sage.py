@@ -28,10 +28,11 @@ the sync reports per document instead of averaging around.
 from __future__ import annotations
 
 import base64
-from datetime import date
+from datetime import date, timedelta
 from typing import Any, Iterable, Iterator, Optional
 import xml.etree.ElementTree as ET
 
+from ...clock import today
 from ..errors import SourceAuthError
 from ..source import SkipPredicate
 from .base import (ConnectorSpec, CredentialMaterial, DocumentTally, Field,
@@ -136,6 +137,13 @@ def x3_lines(record: dict[str, Any]) -> list[dict[str, Any]]:
     return []
 
 
+def _x3_modified(record: dict[str, Any]) -> str:
+    """When X3 last changed this record: the day, and the time where stated."""
+    day = iso_date(field_of(record, "UPDDAT")) or ""
+    at = field_of(record, "UPDTIM")
+    return f"{day} {at}" if day and at is not None else day
+
+
 def x3_translate_document(record: dict[str, Any], *, kind: str) -> dict[str, Any]:
     """One X3 invoice (sales or purchase) → a canonical document."""
     doc = _plain(record)
@@ -152,7 +160,7 @@ def x3_translate_document(record: dict[str, Any], *, kind: str) -> dict[str, Any
         "total": field_of(doc, "AMTNOT", "AMTNOTL"),
         "currency_code": (str(field_of(doc, "CUR")).upper()
                           if field_of(doc, "CUR") else None),
-        "last_modified_time": str(iso_date(field_of(doc, "UPDDAT")) or ""),
+        "last_modified_time": _x3_modified(doc),
         # ``CREDAT`` is X3's creation-date technical column, the pair of the
         # ``UPDDAT`` above; both sit on every X3 table by construction. Carried
         # raw rather than through ``iso_date`` on purpose — a representation
@@ -223,7 +231,7 @@ class SageX3Source:
             if not in_window(when, self._since, self._until):
                 continue
             self._tally.saw(kind, number)
-            modified = str(iso_date(field_of(summary, "UPDDAT")) or "")
+            modified = _x3_modified(summary)
             if skip is not None and skip(number, modified):
                 self._tally.documents_resumed += 1
                 continue
@@ -231,7 +239,15 @@ class SageX3Source:
             if record is None:
                 continue
             self._tally.documents_fetched += 1
-            yield x3_translate_document(record, kind=kind)
+            payload = x3_translate_document(record, kind=kind)
+            # The list's stamp, because the next listing is compared with it. A
+            # bare day cannot tell a second edit from the first, so it is not
+            # recorded until that day is over in every time zone.
+            still_open = (today() - timedelta(days=1)).isoformat()
+            payload["last_modified_time"] = (
+                "" if len(modified) == len(still_open) and modified >= still_open
+                else modified)
+            yield payload
         self._tally.complete(kind)
 
     # ── the source protocol ──────────────────────────────────────────────────

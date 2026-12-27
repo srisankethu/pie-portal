@@ -25,7 +25,7 @@ import hashlib
 import hmac
 import json
 import re
-from datetime import date
+from datetime import date, timedelta
 from decimal import Decimal
 from urllib.parse import quote, unquote
 
@@ -41,6 +41,7 @@ from sqlalchemy.orm import sessionmaker
 import time
 
 import dbsupport
+from app import clock
 from app.db import get_session
 from app.domain import models
 from app.domain.origin import CONNECTORS
@@ -797,6 +798,120 @@ def test_a_finished_order_is_not_counted_as_open(
 
     assert open_orders(sale, purchase) == 0
     assert open_orders({**sale, **still_open}, {**purchase, **still_open}) == 2
+
+
+def test_no_business_central_document_keeps_the_blank_date():
+    """Stored, it is an order due in the year 1 and a bill nobody ever paid."""
+    blank = dict.fromkeys(("invoiceDate", "dueDate", "orderDate", "documentDate",
+                           "requestedDeliveryDate", "requestedReceiptDate",
+                           "validUntilDate"), "0001-01-01")
+    for translate in (dynamics365.translate_sales_invoice,
+                      dynamics365.translate_purchase_invoice,
+                      dynamics365.translate_sales_order,
+                      dynamics365.translate_purchase_order,
+                      dynamics365.translate_sales_quote):
+        assert "0001-01-01" not in translate({"id": "1", **blank}).values()
+
+
+# ── Prophet 21: one database, several companies ─────────────────────────────
+def _p21(company, **views):
+    """A source over these views, with the probe's filter honoured."""
+    def view(name, *, filter_="", **_k):
+        rows = views.get(name, [])
+        wanted = re.search(r"company_id eq '(.+)'", filter_)
+        return iter([r for r in rows
+                     if not wanted or r.get("company_id") == wanted[1]])
+
+    return prophet21.Prophet21Source(SimpleNamespace(view=view), company=company)
+
+
+_P21_TWO = {
+    "customer": [{"customer_id": "1", "company_id": "01"},
+                 {"customer_id": "2", "company_id": "02"},
+                 {"customer_id": "3", "company_id": "03"}],
+    "invoice_hdr": [{"invoice_no": "100", "company_no": "01"},
+                    {"invoice_no": "200", "company_no": "02"}],
+    "apinv_hdr": [{"invoice_no": "A1", "company_no": "01"},
+                  {"invoice_no": "A2", "company_no": "02"}],
+    "oe_hdr": [{"order_no": "S1", "company_id": "01"},
+               {"order_no": "S2", "company_id": "02"}],
+    "po_hdr": [{"po_no": "P1", "company_no": "01"},
+               {"po_no": "P2", "company_no": "02"}]}
+
+
+def _p21_ids(source):
+    return [[r[key] for r in getattr(source, listing)()] for listing, key in (
+        ("list_contacts", "contact_id"), ("list_invoices", "invoice_id"),
+        ("list_bills", "bill_id"), ("list_sales_orders", "salesorder_id"),
+        ("list_purchase_orders", "purchaseorder_id"))]
+
+
+def test_a_prophet_21_connection_reads_only_the_company_it_names():
+    """Connected once for each company, every document was counted twice."""
+    assert _p21_ids(_p21("01", **_P21_TWO)) == [["1"], ["100"], ["A1"], ["S1"], ["P1"]]
+    assert _p21_ids(_p21("02", **_P21_TWO)) == [["2"], ["200"], ["A2"], ["S2"], ["P2"]]
+    # A company with nothing in the window is quiet, not mistyped.
+    assert _p21_ids(_p21("03", **_P21_TWO)) == [["3"], [], [], [], []]
+
+
+def test_a_prophet_21_code_that_names_no_company_is_refused_only_when_it_matters():
+    """The field used to be a label, so a site with one company may hold any
+    text there. That keeps reading; with two there is no telling which."""
+    one = {name: rows[:1] for name, rows in _P21_TWO.items()}
+    assert _p21_ids(_p21("Head office", **one)) == [
+        ["1"], ["100"], ["A1"], ["S1"], ["P1"]]
+    with pytest.raises(IngestionError, match="01, 02, 03"):
+        list(_p21("Head office", **_P21_TWO).list_contacts())
+
+
+def test_the_company_code_entered_on_the_form_reaches_the_prophet_21_source():
+    source = prophet21._build_source(erp.CredentialMaterial(
+        connector="prophet21", secrets={"password": "p"},
+        config={"base_url": "https://erp.example", "username": "u"},
+        connection_config={"company_id": "02"}, external_org_id="02"))
+    assert source._company == "02"
+
+
+# ── Sage X3: a stamp with no time on it ─────────────────────────────────────
+def test_a_second_edit_on_the_same_day_is_read_from_sage_x3(db, us_org):
+    """`UPDDAT` is a day. Read at 09:00 and edited again at 15:00, the invoice
+    carried the stamp already held and was skipped from then on."""
+    today = clock.today()
+    record = {"NUM": "SI1", "BPR": "C1", "INVDAT": today.isoformat(),
+              "UPDDAT": today.isoformat(), "CUR": "USD"}
+    fetched = []
+
+    def read(amount, **stamp):
+        record.update(stamp, AMTNOT=amount, LIN=[
+            {"SIDLIN": 1, "ITMREF": "CNMG", "QTY": 1, "NETPRI": amount,
+             "AMTNOTLIN": amount}])
+        rows = {"BPCUSTOMER": [{"BPCNUM": "C1", "BPCNAM": "Vaya"}],
+                "ITMMASTER": [{"ITMREF": "CNMG", "ITMDES1": "CNMG"}],
+                "SINVOICE": [{k: v for k, v in record.items() if k != "LIN"}]}
+        source = sage.SageX3Source(SimpleNamespace(
+            query=lambda entity: iter(rows.get(entity, [])),
+            details=lambda *_: fetched.append(1) or dict(record)))
+        SyncService(db, source, us_org, connector="sagex3", connection_id="x3").run()
+        db.commit()
+        return db.scalars(select(models.SalesTxn.line_revenue)).one()
+
+    assert read(100) == 100
+    assert read(5000) == 5000
+
+    # Once that day is over the stamp settles, and nothing is fetched again.
+    record["UPDDAT"] = (today - timedelta(days=3)).isoformat()
+    read(5000)
+    del fetched[:]
+    read(5000)
+    assert fetched == []
+
+    # Where the representation states the time, that tells them apart.
+    record["UPDDAT"] = today.isoformat()
+    read(5000, UPDTIM="09:00")
+    del fetched[:]
+    read(5000)
+    assert fetched == []
+    assert read(700, UPDTIM="15:00") == 700
 
 
 # ── the Business Central quote write ────────────────────────────────────────

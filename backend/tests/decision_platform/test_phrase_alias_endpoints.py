@@ -128,6 +128,29 @@ def test_retiring_is_an_owners_act_and_never_confirms_another_tenants_row(client
                          headers=_hdr(client, MANAGER)).status_code == 403
 
 
+def test_a_confirmed_code_is_listed_and_an_owner_can_remove_it(client):
+    """It resolves on its own, and until this there was no way back from a wrong
+    one: no route named it, and the engine never proposes it again."""
+    s = client.Maker()
+    identity_service.confirm_code_mapping(
+        s, "org_pie", identity_id="id-pitti", code="7781", target_record_id="2001174",
+        source_ref="quote q2 line l1", user_id="usr_sales")
+    s.commit()
+    s.close()
+    owner = _hdr(client, OWNER)
+    rows = client.get("/api/v1/data/catalog/aliases", headers=owner).json()["aliases"]
+    assert {(r["kind"], r["phrase"], r["customer"]) for r in rows} == {
+        ("code", "7781", "Pitti Engineering"),
+        ("phrase", "12mm drill for SS", "Pitti Engineering")}
+    code = next(r for r in rows if r["kind"] == "code")
+    url = f"/api/v1/data/catalog/aliases/{code['alias_id']}"
+    assert client.delete(url, headers=_hdr(client, MANAGER)).status_code == 403
+    assert client.delete(url, headers=owner).json() == {"retired": code["alias_id"]}
+    assert client.delete(url, headers=owner).status_code == 404
+    left = client.get("/api/v1/data/catalog/aliases", headers=owner).json()["aliases"]
+    assert [r["kind"] for r in left] == ["phrase"]
+
+
 def test_the_report_counts_this_organizations_quotes_and_reads_them(client):
     body = client.get("/api/v1/data/catalog/retrieval-report",
                       headers=_hdr(client, MANAGER)).json()

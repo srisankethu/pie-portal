@@ -15,7 +15,7 @@ from __future__ import annotations
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, status
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from ..authz import Principal, current_principal
@@ -28,7 +28,7 @@ router = APIRouter(prefix="/api/v1/quote-support", tags=["quote-support"])
 class QuoteSupportRequest(BaseModel):
     customer: str
     products: list[str] = []
-    proposed_price: Optional[float] = None
+    proposed_price: Optional[float] = Field(None, allow_inf_nan=False)
 
 
 @router.post("")

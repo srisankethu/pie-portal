@@ -353,7 +353,7 @@ def _holds_platform_quote(session: Session, principal: Principal,
     that pass False deliberately do not. It costs a probe a written, attributed,
     auditable row of their own each time and discloses no name, and the
     alternative — letting a snapshot be appended to a stranger's trail — hands
-    ``insight._latest_lines`` a price the customer never saw as the price they
+    ``quote_service.lines_as_sent`` a price the customer never saw as the price they
     answered.
 
     ``POST /outcome`` passed the ERP half's answer here for one round: a
@@ -369,8 +369,8 @@ def _holds_platform_quote(session: Session, principal: Principal,
     opens is attributed by clause 2 from the moment it exists.
 
     A manager or owner is not narrowed to any subset of the book, so nothing is
-    resolved for them at all and they keep today's behaviour exactly —
-    including opening a row for a quote id nothing has recorded yet.
+    resolved for them at all. Whether the quote exists is a separate question,
+    and ``POST /outcome`` asks it of everybody (``_is_on_record``).
     """
     if not principal.is_salesperson:
         return True
@@ -385,6 +385,21 @@ def _holds_platform_quote(session: Session, principal: Principal,
         if snapshot.customer_id:
             return _holds_account(session, principal, snapshot.customer_id)
     return when_unattributed
+
+
+def _is_on_record(session: Session, org: str, quote_id: str) -> bool:
+    """Whether this organization has a quote by that id, removed ones included.
+
+    Asked of every role. A manager is narrowed to no subset of the book, but the
+    book is still where the quote has to be: a win recorded on a mistyped id, or
+    on one from another company, opened a row about nothing and counted in this
+    organization's win rate. The outcome and the trail are asked too, for quotes
+    from before drafts were kept.
+    """
+    draft = session.get(models.QuoteDraft, quote_id)
+    return ((draft is not None and draft.organization_id == org)
+            or get_outcome(session, org, quote_id) is not None
+            or bool(snapshots_for_quote(session, org, quote_id)))
 
 
 def _holds_account(session: Session, principal: Principal,
@@ -597,7 +612,7 @@ def snapshot(
     # ``customer_ref`` and ``updated_by_user_id`` on the colleague's row —
     # DRAFT over DRAFT, so the lifecycle never objected — and then walk in the
     # front door and file the loss into their own numbers. The trail is the
-    # other half: ``insight._latest_lines`` reads the newest snapshot per quote
+    # other half: ``quote_service.lines_as_sent`` reads the newest snapshot per quote
     # as the price the customer answered, so an appended line is a price nobody
     # quoted counted as one that was.
     #
@@ -749,8 +764,10 @@ def quote_outcome(
     # empty one, one request per id. ``_holds_platform_quote``'s last
     # paragraphs have the walk.
     quote_key = (body.quote_id or "").strip() or None
-    if quote_key is not None and not _holds_platform_quote(
-            session, principal, quote_key, when_unattributed=False):
+    if quote_key is not None and not (
+            _is_on_record(session, org, quote_key)
+            and _holds_platform_quote(session, principal, quote_key,
+                                      when_unattributed=False)):
         raise HTTPException(status.HTTP_404_NOT_FOUND, _NO_SUCH_PLATFORM_QUOTE)
     try:
         row = set_outcome(

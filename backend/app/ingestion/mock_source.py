@@ -227,7 +227,8 @@ def _as_estimate(w: dict[str, Any]) -> dict[str, Any]:
     return {
         "estimate_id": est.document_id, "estimate_number": est.number,
         "reference_number": w["reference"], "customer_id": "",
-        "customer_name": w["customer"], "date": day, "expiry_date": "",
+        "customer_name": w["customer"], "date": day,
+        "expiry_date": w["details"].valid_until or "", "notes": w["details"].note,
         "status": "sent", "accepted_date": "", "declined_date": "",
         "total": total, "created_time": f"{day}T00:00:00+0530",
         "line_items": [

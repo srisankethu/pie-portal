@@ -17,7 +17,7 @@ function aliases(canManage = true): PhraseAliases {
   return {
     can_manage: canManage,
     aliases: [{
-      alias_id: "al1", identity_id: "id-pitti", customer: "Pitti Engineering",
+      alias_id: "al1", kind: "phrase", identity_id: "id-pitti", customer: "Pitti Engineering",
       phrase: "12mm drill for SS", target_record_id: "4149315",
       source_ref: "quote q1 line l1", recorded_by: "usr_sales",
       created_at: "2026-09-02T10:00:00Z",
@@ -52,6 +52,18 @@ describe("CatalogLearning", () => {
     expect(screen.getByText("50%")).toBeTruthy();
     expect(screen.getByText(/the ranking is the bottleneck/)).toBeTruthy();
     expect(screen.getByText(/1 phrases · 2 codes/)).toBeTruthy();
+  });
+
+  it("says which ones resolve on their own, and what removing one does", async () => {
+    const { aliases: [phrase], can_manage } = aliases();
+    vi.spyOn(papi, "phraseAliases").mockResolvedValue({ can_manage, aliases: [
+      { ...phrase, alias_id: "m1", kind: "code", phrase: "7781", target_record_id: "2001174" }] });
+    render(<CatalogLearning session={SESSION} />);
+
+    expect(await screen.findByText("Resolves on its own")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Retire" }));
+    expect(screen.getByText("Remove this code?")).toBeTruthy();
+    expect(screen.getByText(/will no longer be read as 2001174/)).toBeTruthy();
   });
 
   it("lets an owner retire a phrase after confirming, and reloads", async () => {

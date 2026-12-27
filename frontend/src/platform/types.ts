@@ -1228,11 +1228,13 @@ export interface CompanyCatalogue {
   union: CatalogueUnion | null;
 }
 
-/** One remembered phrase: what a customer asked for in their own words and
- *  the product a person put on the quote for it. Offered back beneath the
- *  engine's ranking on a similar line; never an identity. */
+/** One thing remembered for a customer: what they wrote, and the product a
+ *  person put on the quote for it. */
 export interface PhraseAlias {
   alias_id: string;
+  /** A `code` is one a person confirmed, and resolves on its own; a `phrase` is
+   *  only offered. */
+  kind: "code" | "phrase";
   identity_id: string;
   customer: string;
   phrase: string;

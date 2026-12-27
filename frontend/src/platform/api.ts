@@ -809,7 +809,8 @@ export const papi = {
   phraseAliases: (t: string) =>
     req<PhraseAliases>("/api/v1/data/catalog/aliases", {}, t),
 
-  /** Stop offering one remembered phrase. Deactivates; never deletes. */
+  /** Forget one remembered phrase or confirmed code. Deactivates; never
+   *  deletes. */
   retirePhraseAlias: (t: string, aliasId: string) =>
     req<{ retired: string }>(
       `/api/v1/data/catalog/aliases/${encodeURIComponent(aliasId)}`,

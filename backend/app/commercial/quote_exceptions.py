@@ -261,8 +261,8 @@ def evaluate(
                 title="This price does not cover what the item costs us",
                 detail=("At this price the line loses money on every unit. It "
                         "needs approval before it can go out."),
-                manager_detail=(f"Quoted {th.money(price)} against an effective "
-                                f"unit cost of {th.money(unit_cost)} — "
+                manager_detail=(f"Quoted {th.rate(price)} against an effective "
+                                f"unit cost of {th.rate(unit_cost)} — "
                                 f"{_pct(margin)} margin on {_qty(qty)} units."),
                 impact_amount=to_floor, impact_data_class=RESTRICTED,
                 reference_code=MIN_MARGIN_PRICE, requires_approval=True,
@@ -322,9 +322,9 @@ def evaluate(
         found.append(QuoteException(
             code=BELOW_LAST_PRICE, severity=WARNING,
             title="Below what this customer last paid",
-            detail=(f"They paid {th.money(last.value)} on "
+            detail=(f"They paid {th.rate(last.value)} on "
                     f"{last.as_of.isoformat() if last.as_of else 'the last order'}. "
-                    f"At {th.money(price)} you are giving back "
+                    f"At {th.rate(price)} you are giving back "
                     f"{th.money(gap)} across {_qty(qty)} units — deliberate is "
                     f"fine, accidental is not."),
             impact_amount=gap, impact_data_class=OPERATIONAL,
@@ -340,7 +340,7 @@ def evaluate(
             code=BELOW_BAND_PRICE, severity=WARNING,
             title=f"Below their usual price at {band.qty_band} units",
             detail=(f"Across {band.txn_count} past orders of this size they have "
-                    f"paid about {th.money(band.value)}. This quote is "
+                    f"paid about {th.rate(band.value)}. This quote is "
                     f"{th.money(gap)} below that on the line."),
             impact_amount=gap, impact_data_class=OPERATIONAL,
             reference_code=BAND_PRICE,
@@ -360,7 +360,7 @@ def evaluate(
                         "right for this account — volume, terms and freight "
                         "differ — but it is worth knowing before you send it."),
                 manager_detail=(f"Median across {peer.txn_count} other customers "
-                                f"is {th.money(peer.value)}; this quote is "
+                                f"is {th.rate(peer.value)}; this quote is "
                                 f"{th.money(gap)} below it on the line."),
                 impact_amount=gap, impact_data_class=RESTRICTED,
                 reference_code=PEER_MEDIAN_PRICE,
@@ -382,7 +382,7 @@ def evaluate(
                         "item. Defensible on service or terms — but expect it "
                         "to be challenged."),
                 manager_detail=(f"Median across {peer.txn_count} other customers "
-                                f"is {th.money(peer.value)}; this quote is "
+                                f"is {th.rate(peer.value)}; this quote is "
                                 f"{th.money(over)} above it on the line."),
                 impact_amount=over, impact_data_class=RESTRICTED,
                 reference_code=PEER_MEDIAN_PRICE,

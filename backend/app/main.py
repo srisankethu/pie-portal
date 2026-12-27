@@ -6,12 +6,15 @@ with role-gated economics.
 """
 from __future__ import annotations
 
+import json
 import logging
 import os
 import uuid
 from contextlib import asynccontextmanager
 
 from fastapi import Depends, FastAPI, Request, Response, status
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.middleware.cors import CORSMiddleware
 
@@ -245,6 +248,19 @@ _openapi = None if settings.is_production else "/openapi.json"
 app = FastAPI(title="PIE — Commercial Decision Platform", version="0.1.0",
               lifespan=lifespan,
               docs_url=_docs, redoc_url=_redoc, openapi_url=_openapi)
+
+@app.exception_handler(RequestValidationError)
+async def refused_request(request: Request, exc: RequestValidationError) -> JSONResponse:
+    """The framework's own 422, in JSON it can always write.
+
+    It quotes back what was sent, and ``NaN`` and ``Infinity`` are values
+    Python's JSON reader takes and its writer refuses — so correctly refusing
+    one as a price ended in a server error.
+    """
+    said = json.dumps(jsonable_encoder(exc.errors()))
+    return JSONResponse(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                        content={"detail": json.loads(said, parse_constant=str)})
+
 
 @app.exception_handler(Exception)
 async def unhandled_error(request: Request, exc: Exception) -> JSONResponse:

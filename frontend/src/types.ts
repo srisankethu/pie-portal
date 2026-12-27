@@ -557,6 +557,9 @@ export interface Quote {
    *  mutation with a 403 naming the owner otherwise; the screen disables the
    *  same controls so the refusal is never the first thing somebody sees. */
   canEdit: boolean;
+  /** Why nobody can change this quote any more, in the server's words, or null
+   *  when somebody can. `canEdit` is false whenever this is filled. */
+  closed: string | null;
   /** Quote-level details, keyed by the organization's field definitions. */
   fields: Record<string, string | number>;
   /** Labels of the mandatory details this quote has not answered. The send

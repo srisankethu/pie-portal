@@ -28,7 +28,7 @@ function quote(over: Partial<Quote> = {}): Quote {
       taxBasis: { known: 14, assumed: 0, defaultRate: 0.18 },
       grand: 993088, total: 14, unpriced: 0, atListPrice: 0,
     },
-    filterCounts: {}, missingFields: [], canEdit: true,
+    filterCounts: {}, missingFields: [], canEdit: true, closed: null,
     system: "zoho", systemLabel: "Zoho Books", systemShort: "Zoho",
     documentTerm: "estimate", booksLive: true, estimate: null,
     ...over,

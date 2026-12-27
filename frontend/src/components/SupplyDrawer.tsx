@@ -13,7 +13,7 @@ import { StatusChip } from "../platform/kit";
 import { DecisionSupport } from "./DecisionSupport";
 import { ItemSearch } from "./ItemSearch";
 import { QuoteIntelligence } from "./QuoteIntelligence";
-import { money } from "../money";
+import { exactMoney } from "../money";
 import { formatTime } from "../when";
 import { pathFor } from "../platform/route";
 
@@ -119,15 +119,15 @@ export function SupplyDrawer({
               <div className="drawer-pricing-grid">
                 <div>
                   <div className="drawer-pricing-label">Current quote</div>
-                  <div className="drawer-pricing-value">{money(line.quoted)}</div>
+                  <div className="drawer-pricing-value">{exactMoney(line.quoted)}</div>
                 </div>
                 <div>
                   <div className="drawer-pricing-label">Recommended</div>
-                  <div className="drawer-pricing-value">{money(line.economics.recommended)}</div>
+                  <div className="drawer-pricing-value">{exactMoney(line.economics.recommended)}</div>
                 </div>
                 <div>
                   <div className="drawer-pricing-label">Cost</div>
-                  <div className="drawer-pricing-value">{money(line.economics.cost)}</div>
+                  <div className="drawer-pricing-value">{exactMoney(line.economics.cost)}</div>
                   {/* Which cost this is. The card used to print the figure
                       alone, so a stand-in adapter's hashed number and a
                       ledger's landed cost were the same three glyphs in the
@@ -138,7 +138,7 @@ export function SupplyDrawer({
               </div>
               {pricingDelta !== null && (
                 <div className="drawer-pricing-footnote">
-                  Current quoted rate is {pricingDelta > 0 ? "above" : "below"} recommendation by {money(Math.abs(pricingDelta))}.
+                  Current quoted rate is {pricingDelta > 0 ? "above" : "below"} recommendation by {exactMoney(Math.abs(pricingDelta))}.
                 </div>
               )}
             </div>
@@ -162,12 +162,12 @@ export function SupplyDrawer({
               <div className="drawer-pricing-grid">
                 <div>
                   <div className="drawer-pricing-label">Current line rate</div>
-                  <div className="drawer-pricing-value">{money(line.quoted)}</div>
+                  <div className="drawer-pricing-value">{exactMoney(line.quoted)}</div>
                 </div>
                 {line.recommended !== null && (
                   <div>
                     <div className="drawer-pricing-label">Recommended</div>
-                    <div className="drawer-pricing-value">{money(line.recommended)}</div>
+                    <div className="drawer-pricing-value">{exactMoney(line.recommended)}</div>
                   </div>
                 )}
               </div>
@@ -175,7 +175,7 @@ export function SupplyDrawer({
                 <div className="drawer-pricing-footnote">
                   {line.quoted === line.recommended
                     ? "This line is at the recommended rate."
-                    : `Your rate is ${money(Math.abs(line.quoted - line.recommended))} `
+                    : `Your rate is ${exactMoney(Math.abs(line.quoted - line.recommended))} `
                       + `${line.quoted > line.recommended ? "above" : "below"} the recommendation.`}
                 </div>
               )}
@@ -360,7 +360,7 @@ export function SupplyDrawer({
 
           {mgmt && exactSelected && line.economics && (
             <div className="text-muted" style={{ fontSize: 11.5, marginTop: 12 }}>
-              Economics — cost {money(line.economics.cost)} · recommended {money(line.economics.recommended)}
+              Economics — cost {exactMoney(line.economics.cost)} · recommended {exactMoney(line.economics.recommended)}
               {line.economics.margin !== null
                 ? ` · margin ${(line.economics.margin * 100).toFixed(1)}%`
                 : ""}

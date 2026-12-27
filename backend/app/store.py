@@ -19,7 +19,9 @@ the row-to-dataclass half is ``quote_workspace``'s, and ``to_state`` /
 from __future__ import annotations
 
 import csv
+import hashlib
 import itertools
+import json
 import math
 import re
 import uuid
@@ -32,6 +34,7 @@ from .pie_service import Bands, Candidate, Resolution, pie_service
 from .ingestion.errors import (SourceUnavailable, SourceWriteRefused,
                                SourceWriteUnknown)
 from .zoho import (
+    DETAIL_KEYS,
     ZohoService,
 )
 
@@ -818,6 +821,12 @@ class Line:
     candidates: List[Candidate]
     outcome: str
     semantics: str
+    #: The part of ``raw`` that says which item, as the customer wrote it. Not
+    #: ``reqCode``, which on an answered line is the catalogue's own number for
+    #: what they wrote: resolving *that* again under another customer hands them
+    #: the first one's confirmed code. ``None`` on a line saved before this was
+    #: kept.
+    asked: Optional[str] = None
     notes: List[str] = field(default_factory=list)
     #: The identity this line was resolved under, if the customer is linked.
     #: Remembered rather than re-derived, so a confirmation is filed under the
@@ -1111,6 +1120,13 @@ class Line:
         return cls(**data)
 
 
+#: A hand-entered cost and everything that says whose it is. Moved together or
+#: not at all: the number without ``customCostRestricted`` is management's cost
+#: with nothing keeping it from the desk.
+_CUSTOM_COST = ("customCost", "customCostNote", "customCostBy", "customCostAt",
+                "customCostRestricted")
+
+
 def _candidate_from_state(state: Dict[str, Any]) -> Candidate:
     known = {f.name for f in fields(Candidate)}
     return Candidate(**{k: v for k, v in state.items() if k in known})
@@ -1377,17 +1393,48 @@ class Quote:
         }
 
 
-def _priced_fingerprint(quote: "Quote") -> str:
-    """What a Zoho estimate is built from, as one comparable string.
-
-    Exactly the fields that reach ``QuoteWriter.create_sales_quotes`` — product, quantity
-    and rate, per line, in order. Everything else about a quote can move without
-    changing what was sent, and a fingerprint that also covered, say, the filter
-    counts would call an unchanged quote changed.
-    """
+def _priced_lines(quote: "Quote") -> str:
     return "|".join(
         f"{ln.supplyCode}:{ln.reqQty}:{ln.quoted}"
         for ln in quote.lines if ln.supplyCode)
+
+
+#: Marks a digest of the lines and the details. A row without it was written
+#: when this was the lines themselves, spelled out.
+_DIGESTED = "v2:"
+
+
+def _priced_fingerprint(quote: "Quote", *, details: bool = True) -> str:
+    """What a Zoho estimate is built from, as one comparable string.
+
+    Exactly what reaches ``QuoteWriter.create_sales_quotes`` — product, quantity
+    and rate, per line, in order, and the details the desk filled in. Everything
+    else about a quote can move without changing what was sent, and a fingerprint
+    that also covered, say, the filter counts would call an unchanged quote changed.
+
+    ``details=False`` leaves the details out, for a document whose system was
+    not given them: changing one afterwards does not make that document wrong,
+    and a re-send would put a second, identical quote in somebody's books.
+
+    A digest because ``quote_documents.fingerprint`` is 128 characters wide.
+    Spelled out, five lines did not fit: PostgreSQL refused the row, and a quote
+    that was in the customer's books was not on record here as sent.
+    """
+    parts = [_priced_lines(quote)]
+    if details:
+        held = quote.fields or {}
+        parts.append(json.dumps([held.get(key) or "" for key in DETAIL_KEYS]))
+    return _DIGESTED + ":".join(
+        hashlib.sha256(part.encode("utf-8")).hexdigest()[:32] for part in parts)
+
+
+def _still_covers(held: str, quote: "Quote") -> bool:
+    if held.startswith(_DIGESTED):
+        return held in (_priced_fingerprint(quote),
+                        _priced_fingerprint(quote, details=False))
+    # Judged as it was recorded. The details were not part of it, and reading
+    # their absence as a change would mark every quote already sent as amended.
+    return held == _priced_lines(quote)
 
 
 class QuoteStore:
@@ -1447,6 +1494,7 @@ class QuoteStore:
                 proposed=bool(row.get("proposed")),
                 reading=str(row.get("reading") or ""),
                 raw=row["raw"],
+                asked=row["code"],
                 reqCode=res.reqCode or row["code"],
                 reqDesc=res.reqDesc or row["code"],
                 reqQty=row["qty"],
@@ -1623,9 +1671,20 @@ class QuoteStore:
 
     # ── mutations ────────────────────────────────────────────────────────────
     def select_supply(self, ln: Line, code: str, zoho: ZohoService, manual: bool = False) -> None:
+        """Put ``code`` on the line as the product being offered.
+
+        What a person had entered for a *different* product goes with that
+        product: its negotiated rate gives way to this one's list price, and a
+        supplier's cost for the other part is not a cost of this one. What they
+        entered while the line had no product yet stays. It was entered for
+        this request — a price brought over from the ERP, a supplier's offer
+        for a part nobody has bought — and saying which item that is does not
+        change it.
+        """
         cand = next((c for c in ln.candidates if c.code == code), None)
         was_exact = ln.is_request(code)
-        code_changed = ln.supplyCode != code
+        code_changed = ln.supplyCode is not None and (
+            normalize_sku(ln.supplyCode) != normalize_sku(code))
         ln.supplyCode = code
         if was_exact:
             ln.rel, ln.sel = "EXACT", "AUTO"
@@ -1635,10 +1694,10 @@ class QuoteStore:
         else:
             ln.rel = cand.rel if cand else "COMPAT"
             ln.sel = "USER"
-        if cand:
-            ln.reqDesc = ln.reqDesc  # requested stays; supplyDesc updated below
         ln.service = None
         ln.incompatReason = None
+        if code_changed:
+            self.set_custom_cost(ln, None, user_id=None)
         self._enrich_from_zoho(ln, zoho, code_changed=code_changed)
         if cand:
             ln.supplyDesc = cand.desc
@@ -1697,7 +1756,7 @@ class QuoteStore:
             ln.customCostAt = None
             ln.customCostRestricted = False
             return
-        if cost <= 0:
+        if not (math.isfinite(cost) and cost > 0):
             raise ValueError(
                 "A cost price must be greater than zero. Clear the field to go "
                 "back to the cost on record.")
@@ -1732,14 +1791,17 @@ class QuoteStore:
         customer, or an equivalence the engine only proposes within their
         scope, is exactly what choosing them is supposed to bring in.
 
-        Re-resolved from ``reqCode`` — the request as the engine normalised it
-        — not from the line's *previous* answer. Feeding a derived supply code
-        back in as the next resolution's input is the composition CLAUDE.md
-        §1 forbids, and the request is the one operand that never composes.
+        Re-resolved from ``asked`` — the customer's own words — and not from any
+        previous answer. ``reqCode`` is one: on a line a confirmed code
+        answered it holds the *catalogue's* number, so one customer's private
+        code came back exact, and ready to send, for the next one. Feeding a
+        derived code back in as the next resolution's input is the composition
+        CLAUDE.md §1 forbids, and the request is the one operand that never
+        composes.
 
-        What a person put on a line survives when it still applies: a price
-        they typed stays where the same product came back, and a reading they
-        confirmed stays confirmed. A substitution they chose does not — it
+        What a person put on a line survives when it still applies: a price or
+        a cost they entered stays where the same product came back, and a
+        reading they confirmed stays confirmed. A substitution they chose does not — it
         was a choice among that scope's candidates, and this is a new scope.
         Returns how many typed prices were carried over, for the sentence the
         screen says.
@@ -1748,7 +1810,7 @@ class QuoteStore:
         quote.customerId = customer_id or None
         if not quote.lines:
             return 0
-        rows = [{"raw": ln.raw, "code": ln.reqCode, "qty": ln.reqQty,
+        rows = [{"raw": ln.raw, "code": ln.asked or ln.reqCode, "qty": ln.reqQty,
                  "proposed": ln.proposed, "reading": ln.reading}
                 for ln in quote.lines]
         # The same pool and book the lines were first resolved with. Without
@@ -1763,8 +1825,11 @@ class QuoteStore:
             # Same id: the snapshots and approval requests filed under this
             # line are about this request, and the request has not changed.
             new.id = old.id
-            if (old.priceSource == "USER" and old.quoted is not None
-                    and new.supplyCode == old.supplyCode):
+            if new.supplyCode != old.supplyCode:
+                continue
+            for name in _CUSTOM_COST:
+                setattr(new, name, getattr(old, name))
+            if old.priceSource == "USER" and old.quoted is not None:
                 new.quoted, new.priceSource = old.quoted, "USER"
                 kept += 1
         quote.lines[:] = fresh
@@ -1796,7 +1861,7 @@ class QuoteStore:
             base = ln.quoted if ln.quoted is not None else ln.listPrice
             if base is None:
                 continue
-            ln.quoted = round(base * (1 - pct / 100.0))
+            ln.quoted = pricing.discounted(base, pct)
             ln.priceSource = "USER"
             n += 1
         return n
@@ -1851,9 +1916,14 @@ class QuoteStore:
         return [ln for ln in quote.lines if ln.status()["kind"] == "technical"]
 
     @staticmethod
-    def priced_fingerprint(quote: Quote) -> str:
+    def priced_fingerprint(quote: Quote, *, details: bool = True) -> str:
         """The quote's sendable content, for deciding whether a re-send is one."""
-        return _priced_fingerprint(quote)
+        return _priced_fingerprint(quote, details=details)
+
+    @staticmethod
+    def still_covers(held: str, quote: Quote) -> bool:
+        """Whether a document recorded under ``held`` is this quote as it stands."""
+        return _still_covers(held, quote)
 
 
 store = QuoteStore()

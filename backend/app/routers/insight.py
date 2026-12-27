@@ -1380,22 +1380,6 @@ def _scoped_outcomes(session: Session, org: str, principal: Principal,
     return list(session.scalars(stmt).all())
 
 
-def _latest_lines(session: Session, org: str,
-                  quote_ids: list[str]) -> dict[str, list[models.QuoteDecision]]:
-    """The last snapshot of each line, per quote — ``quote_service.latest_per_line``."""
-    if not quote_ids:
-        return {}
-    rows = session.scalars(
-        select(models.QuoteDecision)
-        .where(models.QuoteDecision.organization_id == org,
-               models.QuoteDecision.quote_id.in_(quote_ids))
-        .order_by(models.QuoteDecision.created_at)).all()
-    out: dict[str, list[models.QuoteDecision]] = {}
-    for (quote_id, _line), row in quote_service.latest_per_line(rows).items():
-        out.setdefault(quote_id, []).append(row)
-    return out
-
-
 def _line_value(row: models.QuoteDecision) -> Decimal:
     """What this line was quoted at, in money.
 
@@ -1625,7 +1609,7 @@ def _quote_evidence(session: Session, principal: Principal,
     records = _records_of(session, org, rows)
     decided = [r for r in rows if records[r.quote_outcome_id].decided]
     awaiting = [r for r in rows if not records[r.quote_outcome_id].decided]
-    lines_by_quote = _latest_lines(
+    lines_by_quote = quote_service.lines_as_sent(
         session, org, [o.quote_id for o in decided + awaiting])
     principal_names, principal_of, line_of = _quote_facets(session, org, th)
     # The ERP's priced lines, for the decided quotes this platform never
@@ -3333,22 +3317,16 @@ def _lost_asks(session: Session, org: str,
                customer_id: str) -> list[wallet.LostAsk]:
     """Quotes this customer did not give us, valued from their own snapshots.
 
-    The value comes from the `QuoteDecision` rows the quote carried, summed per
-    quote — that is what was actually put in front of the customer, and it is
-    already frozen against the day it was priced. Re-pricing today's catalogue
+    The value is that of the lines they were last sent (``lines_as_sent``) —
+    what was actually put in front of the customer, already frozen against the
+    day it was priced. Every row the quote ever wrote used to be summed, so one
+    re-priced three times was lost three times over. Re-pricing today's catalogue
     to value a quote lost in March would be valuing a thing that never happened.
 
     ``line_revenue`` only. The snapshot also holds cost, COGS and margin, and
     none of the three is touched here — which is what keeps this endpoint
     readable by a salesperson.
     """
-    values = dict(session.execute(
-        select(models.QuoteDecision.quote_id,
-               func.sum(models.QuoteDecision.line_revenue))
-        .where(models.QuoteDecision.organization_id == org,
-               models.QuoteDecision.customer_id == customer_id)
-        .group_by(models.QuoteDecision.quote_id)).all())
-
     # Every row on the account, then the outcome of record picks the losses:
     # a quote the ERP recorded as declined is a lost ask here too, with no
     # reason and therefore on neither side of the went-elsewhere split.
@@ -3357,12 +3335,13 @@ def _lost_asks(session: Session, org: str,
             models.QuoteOutcome.organization_id == org,
             models.QuoteOutcome.customer_id == customer_id)).all()
     records = _records_of(session, org, rows)
+    lost = [r for r in rows
+            if records[r.quote_outcome_id].status is QuoteOutcomeStatus.LOST]
+    values = _values_as_sent(session, org, [r.quote_id for r in lost])
 
     out: list[wallet.LostAsk] = []
-    for row in rows:
+    for row in lost:
         rec = records[row.quote_outcome_id]
-        if rec.status is not QuoteOutcomeStatus.LOST:
-            continue
         value = values.get(row.quote_id)
         if value is None:
             # A lost quote with no priced snapshot behind it has no value to
@@ -3378,7 +3357,7 @@ def _lost_asks(session: Session, org: str,
         went_elsewhere = (QuoteLossReason(rec.loss_reason).went_elsewhere
                           if rec.loss_reason else None)
         out.append(wallet.LostAsk(
-            quote_id=row.quote_id, value=Decimal(str(value)),
+            quote_id=row.quote_id, value=value,
             decided_on=rec.decided_on,
             went_elsewhere=went_elsewhere))
     return out
@@ -3396,13 +3375,19 @@ def _quoted_revenue(session: Session, org: str, customer_id: str) -> Decimal:
             models.QuoteOutcome.organization_id == org,
             models.QuoteOutcome.customer_id == customer_id,
             models.QuoteOutcome.status == QuoteOutcomeStatus.WON.value)).all()
-    if not won:
-        return Decimal("0")
-    total = session.scalar(
-        select(func.sum(models.QuoteDecision.line_revenue))
-        .where(models.QuoteDecision.organization_id == org,
-               models.QuoteDecision.quote_id.in_(won)))
-    return Decimal(str(total)) if total is not None else Decimal("0")
+    return sum(_values_as_sent(session, org, won).values(), Decimal("0"))
+
+
+def _values_as_sent(session: Session, org: str,
+                    quote_ids: Iterable[Optional[str]]) -> dict[str, Decimal]:
+    """What each quote came to as the customer last had it. A quote with no
+    priced line is absent rather than nought."""
+    out: dict[str, Decimal] = {}
+    for quote_id, lines in quote_service.lines_as_sent(session, org, quote_ids).items():
+        priced = [ln.line_revenue for ln in lines if ln.line_revenue is not None]
+        if priced:
+            out[quote_id] = sum((Decimal(v) for v in priced), Decimal("0"))
+    return out
 
 
 def _tender_observations(session: Session, org: str,

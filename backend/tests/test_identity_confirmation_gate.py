@@ -105,9 +105,11 @@ def _mapped(matches, outcome, semantics, suggestions=()):
 
 
 _CANDIDATE_MATCH = {"record_id": "2001174", "description": "CNMG 120408",
-                    "certainty": "CANDIDATE"}
+                    "certainty": "CANDIDATE",
+                    "matched_on": {"namespace": "manufacturer_catalog", "value": "7781"}}
 _SECOND_MATCH = {"record_id": "6739214", "description": "CNMG 120404",
-                 "certainty": "CANDIDATE"}
+                 "certainty": "CANDIDATE",
+                 "matched_on": {"namespace": "manufacturer_catalog", "value": "7781"}}
 _SCORED_SUGGESTION = {
     "record_id": "prod_000144", "description": "VSM17 MILLING INSERT R=1.2 MH",
     "combined_score": 0.93, "attributes": {"corner_radius_mm": 1.2},
@@ -134,6 +136,22 @@ def test_only_the_engines_own_single_candidate_proposal_is_confirmable():
     # to confirm.
     ambiguous = _mapped([_CANDIDATE_MATCH, _SECOND_MATCH], "NEEDS_REVIEW", "IDENTITY")
     assert _identity_candidate(ambiguous) is None
+
+
+@pytest.mark.parametrize("written, confirmable", [
+    ("2001174", True), (" 2001174 ", True), ("CNMG120408", True),
+    ("200117", False), ("2001", False), ("", False),
+])
+def test_a_cut_short_number_is_offered_and_never_confirmable(written, confirmable):
+    """The engine completes a cut-short number where one record begins with it,
+    and says NEEDS_REVIEW about its guess in the same shape as about a hit. The
+    guess is worth offering. Filed as an identity it made a typing slip this
+    customer's code for that product, on every quote from then on."""
+    match = {**_CANDIDATE_MATCH, "matched_on": {
+        "namespace": "manufacturer_material", "value": written}}
+    res = _mapped([match], "NEEDS_REVIEW", "IDENTITY")
+    assert [c.code for c in res.candidates] == ["2001174"], "still offered"
+    assert _identity_candidate(res) == ("2001174" if confirmable else None)
 
 
 def test_a_scored_suggestion_is_never_confirmable_however_the_outcome_reads():

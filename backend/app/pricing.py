@@ -17,6 +17,7 @@ any of it to a sales-role response — this module just computes it.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from decimal import ROUND_CEILING, ROUND_HALF_UP, Decimal
 from typing import Optional
 
 from .commercial.config import CommercialThresholds, load_commercial_thresholds
@@ -79,12 +80,52 @@ def recommend_price(cost: Optional[float], family: Optional[str],
     which reads as "nearest ₹5" and is right for a rupee-priced insert, but the
     same literal against a $100 tool rounds away 5% of the price. An increment
     of 0 returns the unrounded figure.
+
+    **Rounding never takes the price below the organization's own floor.** The
+    nearest 5 to ₹12.49 is ₹10, which on a cost of ₹9.49 makes 5%, and the
+    nearest 5 to ₹1.97 is nothing at all: the desk's "Use the recommended rate"
+    then set a rate the same policy sends for approval. Where the increment is
+    that coarse against the item, it is the wrong increment for it, and the
+    price that makes the target margin is recommended to the paisa instead —
+    not the next increment up, which on a ₹1.97 screw is ₹5.
     """
     if cost is None or cost <= 0:
         return None
-    rec = cost / (1 - target_margin(family, th))
-    step = (th or _th()).price_rounding_increment
-    return round(rec / step) * step if step > 0 else rec
+    th = th or _th()
+    target = target_margin(family, th)
+    rec = cost / (1 - target)
+    step = th.price_rounding_increment
+    if step <= 0:
+        return rec
+    rounded = _multiple(rec / step, step)
+    # A family may be given a target under the review floor. Its own target is
+    # then the most that can be asked of the rounding.
+    floor = min(max(th.margin_floor, th.min_margin), target)
+    margin = margin_pct(rounded, cost)
+    if margin is None or margin < floor:
+        return float(Decimal(str(rec)).quantize(_PAISA, rounding=ROUND_CEILING))
+    return rounded
+
+
+#: The smallest amount a rate is quoted in. Two decimals: paise, cents.
+_PAISA = Decimal("0.01")
+
+
+def _multiple(of: float, step: float) -> float:
+    """The nearest whole number of ``step``, without the binary residue that
+    made 239 steps of 0.05 come out as 11.950000000000001."""
+    return float(Decimal(str(step)) * round(of))
+
+
+def discounted(rate: float, pct: float) -> float:
+    """``rate`` less ``pct`` percent, to the paisa.
+
+    To the paisa and not to the rupee. Whole units are what a screen shows in a
+    headline; a *rate* is what the customer is charged per piece, and 10% off
+    ₹0.45 is ₹0.41, not nothing.
+    """
+    off = Decimal(str(rate)) * (100 - Decimal(str(pct))) / 100
+    return float(off.quantize(_PAISA, rounding=ROUND_HALF_UP))
 
 
 def margin_pct(price: Optional[float], cost: Optional[float]) -> Optional[float]:

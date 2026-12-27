@@ -853,7 +853,8 @@ LOST; WON and LOST are terminal ("a margin analysis has already counted it").
    only the owner changes or sends it, plus managers and owners where the
    policy flag *Managers and owners may change any quote* is on (default on).
    Anybody else opens it read-only, with a banner naming the owner, and every
-   mutation answers 403 in the owner's name. The owner (or a permitted
+   mutation answers 403 in the owner's name. A **won** quote is closed to
+   everybody (409): it is what the customer accepted. The owner (or a permitted
    manager) hands it over from the header (`PUT /api/v1/quotes/{id}/owner`).
    **Quote details** sit under the header: the organization's fields
    (Settings → Quote fields; built-in customer reference, valid until,
@@ -861,6 +862,10 @@ LOST; WON and LOST are terminal ("a margin analysis has already counted it").
    number / date / choice field), saved per field on commit
    (`PUT /api/v1/quotes/{id}/fields`). Required ones are marked, the missing
    ones named in an alert, and the send refuses by name until they are filled.
+   The built-in ones are written on the document the send makes — the date as
+   its expiry, the rest as its notes, under the organization's own labels — and
+   the send says so where a book cannot take them. A custom field stays in the
+   app.
 3. The customer is chosen when the desk knows — before or after the RFQ is
    pasted — through the **customer picker** (server-side debounced search of
    the directory, `GET /api/v1/accounts?q=…&connection_id=…`, narrowed to the
@@ -2009,8 +2014,8 @@ shims, are mounted but are not flows and are not listed here.
 | POST | `/api/v1/data/catalog/companies/{connection_id}/catalogues/{catalogue_key}/sources/{source_key}/propose-decoder` | owner | Read one stored file and propose a decoder built for it alone: its descriptions clustered into shapes, a pattern induced per shape and validated over every row, each captured group measured, and the groups the file's own text settles named. The rest come back with their evidence and the slots they could be. Proposes and returns; saves nothing |
 | POST | `/api/v1/data/catalog/companies/{connection_id}/catalogues/{catalogue_key}/sources/{source_key}/analyze` | owner | Analyse one stored file again from its bytes: every shipped rule set over its first rows, the parser's own counts for each, and a fresh proposal beside the file. A saved config stays saved |
 | DELETE | `/api/v1/data/catalog/companies/{connection_id}/catalogues/{catalogue_key}/sources/{source_key}` | owner | Stop building from one file. Superseded rather than deleted, and the built catalogue is left alone — it goes out of date, because rebuilding here would replace what a company resolves against as a side effect of tidying a file list |
-| GET | `/api/v1/data/catalog/aliases` | manager, owner | What the system remembers for this organization's customers: every active phrase alias — the customer's words and the product a person quoted for them — newest first, with the customer named. Read by managers because it is the sales team's own vocabulary; retiring is an owner's act |
-| DELETE | `/api/v1/data/catalog/aliases/{alias_id}` | owner | Stop offering one remembered phrase. Deactivates and audits; never deletes, and answers 404 alike for another tenant's row and an already-retired one |
+| GET | `/api/v1/data/catalog/aliases` | manager, owner | What the system remembers for this organization's customers: every confirmed code (`kind: code`, resolves on its own) and every active phrase alias (`kind: phrase`, only offered) — the customer's words and the product a person quoted for them — newest first, with the customer named. Read by managers because it is the sales team's own vocabulary; retiring is an owner's act |
+| DELETE | `/api/v1/data/catalog/aliases/{alias_id}` | owner | Forget one remembered phrase or confirmed code; a code is then asked about again. Deactivates and audits; never deletes, and answers 404 alike for another tenant's row and an already-retired one |
 | GET | `/api/v1/data/catalog/retrieval-report` | manager, owner | How the suggestion layers are doing, counted from this organization's stored quotes: how many of a person's choices took a record found beneath the ranking, how many were typed in with nothing offered, and how much has been learned — with the thresholds the next investments wait on printed beside the numbers |
 | POST | `/api/v1/data/catalog/companies/{connection_id}/catalogues/{catalogue_key}/build` | owner | Decode every file this catalogue holds, each through its own saved decoding config, merged after the parse and de-duplicated by part number (newest file wins, overlaps counted), then refresh the union the company resolves against (newest build wins a part number two catalogues both claim, counted). Refused by name when any file has no saved config — nothing decodes through a default. Synchronous — the response carries the finished result, so there is no job to poll |
 | GET | `/api/v1/data/credentials` | owner | Every Zoho grant this org may connect through, with used_by and sharing info |

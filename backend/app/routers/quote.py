@@ -76,8 +76,7 @@ log = logging.getLogger("pie_portal.quote")
 router = APIRouter(prefix="/api/v1/quotes", tags=["quotes"])
 
 
-def _get_quote(session: Session, quote_id: str, org: str,
-               user_id: Optional[str] = None) -> Quote:
+def _get_quote(session: Session, quote_id: str, org: str, *, user_id: str) -> Quote:
     """The quote — or the form somebody has open — if it belongs to this tenant.
 
     Read for this request — it is a row, not a process-wide object — and the
@@ -89,8 +88,8 @@ def _get_quote(session: Session, quote_id: str, org: str,
 
     ``user_id`` scopes the *unsaved* half and only that half: a quote is the
     desk's and a colleague may pick it up, while a form is one person still
-    typing into it. Callers that pass none get the tenant check alone, which is
-    the rule a saved quote has always had.
+    typing into it. It is asked for rather than defaulted because it was once
+    optional, and the two reads that left it out showed a colleague's form.
     """
     q = quote_workspace.load(session, org, quote_id, user_id=user_id)
     if q is None:
@@ -115,7 +114,8 @@ def _needs_saving(q: Quote, action: str) -> None:
             f"Press Save quote first.")
 
 
-def _get_editable(session: Session, principal: Principal, quote_id: str) -> Quote:
+def _get_editable(session: Session, principal: Principal, quote_id: str, *,
+                  won_too: bool = False) -> Quote:
     """The quote, for a change — refused unless this person may change it.
 
     Every quote has an owner (whoever started it) and only the owner changes
@@ -124,6 +124,9 @@ def _get_editable(session: Session, principal: Principal, quote_id: str) -> Quot
     "403" on a quote a colleague can plainly see is a locked door with no
     sign on it. A 404 stays a 404: this runs *after* the tenant check, so an
     outsider still learns nothing.
+
+    A won quote is refused to everybody (``quote_workspace.closed_by_a_win``).
+    ``won_too`` is for a change to who looks after it rather than to it.
     """
     q = _get_quote(session, quote_id, principal.organization_id,
                    user_id=principal.user_id)
@@ -136,6 +139,10 @@ def _get_editable(session: Session, principal: Principal, quote_id: str) -> Quot
             f"{q.number or 'This quote'} belongs to {owner}. Only they"
             + (" or a manager" if policy.managers_may_edit_any_quote else "")
             + " can change it — ask them, or have it handed to you.")
+    closed = ("" if won_too else
+              quote_workspace.closed_by_a_win(session, principal.organization_id, q))
+    if closed:
+        raise HTTPException(status.HTTP_409_CONFLICT, closed)
     return q
 
 
@@ -776,7 +783,7 @@ def set_owner(quote_id: str, body: SetOwnerRequest,
               session: Session = Depends(get_session)):
     """Hand the quote to another member. The owner may, and so may whoever the
     policy lets edit — handing over is a change like any other."""
-    q = _get_editable(session, principal, quote_id)
+    q = _get_editable(session, principal, quote_id, won_too=True)
     _needs_saving(q, "be handed to somebody else")
     try:
         with _telling_a_clash():
@@ -970,8 +977,8 @@ def _quote_customer_ref(session: Session, principal: Principal,
     exact rows this table is for — or writing a guess into a key.
     """
     try:
-        return _get_quote(session, quote_id,
-                          principal.organization_id).customer_ref or ""
+        return _get_quote(session, quote_id, principal.organization_id,
+                          user_id=principal.user_id).customer_ref or ""
     except HTTPException:
         return ""
 
@@ -1024,7 +1031,8 @@ def line_options(quote_id: str, line_id: str,
                  principal: Principal = Depends(current_principal),
                  session: Session = Depends(get_session)):
     """Ranked supply candidates for a line (the design's supply drawer)."""
-    q = _get_quote(session, quote_id, principal.organization_id)
+    q = _get_quote(session, quote_id, principal.organization_id,
+                   user_id=principal.user_id)
     ln = _get_line(q, line_id)
     return {
         "lineId": ln.id,
@@ -1075,7 +1083,8 @@ def item_search(quote_id: str, q: str = "", limit: int = 20,
     """
     q = (q or "").strip()
     limit = max(1, min(int(limit or 20), 50))
-    quote = _get_quote(session, quote_id, principal.organization_id)
+    quote = _get_quote(session, quote_id, principal.organization_id,
+                       user_id=principal.user_id)
     found = pie_service.search_catalogue(q, quote.connectionId, limit=limit)
     books = ReadModelRepository(session, principal.organization_id).search_items(
         q, connection_id=quote.connectionId, limit=limit)
@@ -1100,9 +1109,16 @@ def select_supply(quote_id: str, line_id: str, body: SelectSupplyRequest,
     ln = _get_line(q, line_id)
     confirmed = _confirm_identity(session, principal, q, ln, body.code)
     learned = _learn_phrase(session, principal, q, ln, body.code)
+    overruled = _overruled_code(session, principal, ln, body.code)
+    was, had_cost = ln.supplyCode, ln.customCost is not None
     store.select_supply(ln, body.code, zoho, manual=body.manual)
     out = _saved(session, principal, q)
-    if confirmed:
+    if overruled is not None:
+        out["note"] = (f"Changed on this quote only. This customer's {overruled.code} "
+                       f"is on record as {overruled.target_record_id} and will open as "
+                       "that again next time. If that is wrong, an owner can remove "
+                       "it under Decoded catalogue → What the system remembers.")
+    elif confirmed:
         # Worth saying out loud: the person has just taught the system something
         # permanent, and a change with no feedback reads as a change that did
         # not happen.
@@ -1113,7 +1129,25 @@ def select_supply(quote_id: str, line_id: str, body: SelectSupplyRequest,
         out["note"] = (f"Noted: for this customer, \"{ln.reqCode}\" was quoted as "
                        f"{body.code}. It will be offered next time they ask for "
                        "something close.")
+    if had_cost and ln.customCost is None:
+        out["note"] = " ".join(filter(None, [
+            out.get("note"),
+            f"The cost entered for {was} was cleared: it was a cost for that item."]))
     return out
+
+
+def _overruled_code(session: Session, principal: Principal, ln: Line,
+                    code: str) -> Optional[models.ConfirmedCodeMapping]:
+    """The confirmed code that put this line's product on it, where the desk is
+    now choosing a different one. A substitution is allowed to be only that, so
+    nothing is changed — but the person correcting the same line on every quote
+    is told why it keeps coming back."""
+    row = identity_service.active_code_mapping(
+        session, principal.organization_id,
+        identity_id=ln.customerScope, code=ln.asked)
+    if row is None or ln.supplyCode != row.target_record_id or code == ln.supplyCode:
+        return None
+    return row
 
 
 def _learn_phrase(session: Session, principal: Principal,
@@ -1310,6 +1344,13 @@ def _send_gates(session: Session, principal: Principal, q: Quote,
     the ERP send's book; the manual path has none and skips the one check
     that is about it.
     """
+    if not q.lines:
+        # The button is off on an empty quote, and nothing behind it was: the
+        # API answered with a document number for nothing.
+        return EstimateResponse(
+            ok=False, **words,
+            message="Add at least one line before sending — there is nothing "
+                    "on this quote yet.")
     blockers = store.blockers(q)
     if blockers:
         return EstimateResponse(
@@ -1386,7 +1427,7 @@ class _RevisionPlan:
 
 
 def _revision_plan(session: Session, org: str, q: Quote, system: str, *,
-                   manual: bool = False) -> _RevisionPlan:
+                   manual: bool = False, details: bool = True) -> _RevisionPlan:
     """Sending twice, and sending again — decided the same way for both ways out.
 
     Three presses used to create three estimates in Zoho, because nothing on
@@ -1402,8 +1443,10 @@ def _revision_plan(session: Session, org: str, q: Quote, system: str, *,
     marked. It does not cover the ERP send: the books hold nothing for it,
     and a person who marked a PDF as sent and now presses Send wants the
     document written, as the next revision under a reference of its own.
+
+    ``details`` is whether the document will carry the quote's details.
     """
-    fingerprint = store.priced_fingerprint(q)
+    fingerprint = store.priced_fingerprint(q, details=details)
     newest = quote_service.latest_document(session, org, quote_id=q.id)
     # An UNVERIFIED newest row is a send whose reply was lost and whose settle
     # read failed. This press retries *that* revision under *its* reference,
@@ -1412,7 +1455,7 @@ def _revision_plan(session: Session, org: str, q: Quote, system: str, *,
                 newest.write_state == QuoteDocumentWriteState.UNVERIFIED.value)
     covers = None
     covering = (newest is not None and not retrying
-                and newest.fingerprint == fingerprint
+                and store.still_covers(newest.fingerprint, q)
                 and (manual or newest.channel != QuoteDocumentChannel.MANUAL.value))
     if covering:
         # Named from the row rather than from the caller's book: this answers
@@ -1577,7 +1620,9 @@ def create_estimate(quote_id: str,
     # assessment is recorded: a press that creates nothing is not a send, and
     # writing a snapshot set for it grew the audit trail by a duplicate
     # decision per press.
-    plan = _revision_plan(session, org, q, books.system)
+    writer = books.quote_writer
+    carries_details = getattr(writer, "carries_details", False)
+    plan = _revision_plan(session, org, q, books.system, details=carries_details)
     if plan.covers is not None:
         return plan.covers
     fingerprint, newest, retrying = plan.fingerprint, plan.newest, plan.retrying
@@ -1615,10 +1660,13 @@ def create_estimate(quote_id: str,
     # decided which revision this is, and the source's pre-flight on the
     # reference is the other half — a repeat whose reply was lost is recognised
     # there, and an amendment is not mistaken for one.
+    defs = quote_fields.definitions_for(session, org)
+    extra = ({"details": quote_fields.for_document(defs, q.fields)}
+             if carries_details else {})
     try:
-        est = books.quote_writer.create_sales_quotes(q.customer, lines,
-                                                 customer_ref=books.contact_id,
-                                                 reference=reference)
+        est = writer.create_sales_quotes(q.customer, lines,
+                                         customer_ref=books.contact_id,
+                                         reference=reference, **extra)
     except SourceWriteRefused as e:
         refused = {c for c in e.codes if c}
         return EstimateResponse(
@@ -1732,6 +1780,14 @@ def create_estimate(quote_id: str,
         warning = (f"The outcome could not be recorded ({type(e).__name__}); the "
                    f"{words['documentTerm']} exists. Report this.")
 
+    left_out = [] if carries_details else quote_fields.filled_labels(defs, q.fields)
+    if left_out and not est.already_existed:
+        # Said with the send, while the document is still in front of somebody:
+        # the details are filled in here, and the customer would not see them.
+        warning = " ".join(filter(None, [warning, (
+            f"{', '.join(left_out)} could not be written into "
+            f"{words['systemLabel']} from here. Add what the customer should "
+            f"see to {words['documentTerm']} {est.number} there.")]))
     named = f"{words['systemLabel']} {words['documentTerm']}"
     superseded = previous.external_document_number if previous else None
     if est.already_existed:
@@ -1776,7 +1832,8 @@ def _view(session: Session, principal: Principal, q: Quote) -> dict[str, Any]:
         "name": _names(session, principal, [q.ownerId]).get(q.ownerId, "")}
     # Whether *this* reader may change it — the screen disables what the
     # server would refuse, in the same words `_get_editable` uses.
-    out["canEdit"] = quote_workspace.may_edit(
+    out["closed"] = quote_workspace.closed_by_a_win(session, org, q) or None
+    out["canEdit"] = out["closed"] is None and quote_workspace.may_edit(
         q, user_id=principal.user_id, role=principal.role, policy=policy)
     # The organization's mandatory details this quote has not answered. On
     # the quote rather than only in the send's refusal, so the form can mark
@@ -1829,7 +1886,7 @@ def _view(session: Session, principal: Principal, q: Quote) -> dict[str, Any]:
         # ERP: this platform wrote it. MANUAL: a person said it went out
         # another way, and there is no number because there is no document.
         "channel": sent.channel,
-        "current": sent.fingerprint == store.priced_fingerprint(q),
+        "current": store.still_covers(sent.fingerprint, q),
         # Named, because "Sent · SQ-1001" does not say where it was sent and
         # two connected systems can both answer to that.
         **_system_words(sent.external_system),

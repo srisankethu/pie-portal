@@ -5,7 +5,7 @@ import { useState } from "react";
 import type { Line, LineIntelligence, QuoteException } from "../types";
 import type { ApprovalStanding } from "./lineProblems";
 import { Labelled, Tip } from "../Tip";
-import { money } from "../money";
+import { exactMoney, money } from "../money";
 import { since } from "../when";
 
 /**
@@ -248,9 +248,9 @@ export function QuoteIntelligence({
                       {r.label}
                       <span className="qi-ref-basis">{r.basis}</span>
                     </th>
-                    <td className="num">{money(r.value)}</td>
+                    <td className="num">{exactMoney(r.value)}</td>
                     <td className={"num qi-delta " + (delta === null ? "" : delta < 0 ? "under" : "over")}>
-                      {delta === null ? "—" : `${delta < 0 ? "−" : "+"}${money(Math.abs(delta))}`}
+                      {delta === null ? "—" : `${delta < 0 ? "−" : "+"}${exactMoney(Math.abs(delta))}`}
                     </td>
                   </tr>
                 );
@@ -283,7 +283,7 @@ export function QuoteIntelligence({
                   Effective cost
                 </Labelled>
               </dt>
-              <dd>{intel.economics.unit_cost === null ? "not recorded" : money(intel.economics.unit_cost)}</dd>
+              <dd>{intel.economics.unit_cost === null ? "not recorded" : exactMoney(intel.economics.unit_cost)}</dd>
             </div>
             {intel.economics.cost_set_aside != null && (
               <div>
@@ -292,16 +292,16 @@ export function QuoteIntelligence({
                     Entered by the desk, not used
                   </Labelled>
                 </dt>
-                <dd>{money(intel.economics.cost_set_aside)}</dd>
+                <dd>{exactMoney(intel.economics.cost_set_aside)}</dd>
               </div>
             )}
             <div>
               <dt>Line revenue</dt>
-              <dd>{money(intel.economics.line_revenue)}</dd>
+              <dd>{exactMoney(intel.economics.line_revenue)}</dd>
             </div>
             <div>
               <dt>Gross profit</dt>
-              <dd>{intel.economics.gross_profit === null ? "—" : money(intel.economics.gross_profit)}</dd>
+              <dd>{intel.economics.gross_profit === null ? "—" : exactMoney(intel.economics.gross_profit)}</dd>
             </div>
             <div>
               <dt>

@@ -5,8 +5,13 @@
 // better than poking at `container.innerHTML`.
 import "@testing-library/jest-dom/vitest";
 
-import { cleanup } from "@testing-library/react";
+import { cleanup, configure } from "@testing-library/react";
 import { afterEach } from "vitest";
+
+// How long a query waits for something to appear. One second is the library's
+// own, and drawing a grid takes about that when the rest of the suite is using
+// every core — so what failed was whichever test the machine was slowest on.
+configure({ asyncUtilTimeout: 4000 });
 
 // Unmount between tests. Without it a component from the previous test is still
 // in `document.body`, and a `getByText` that should have failed finds the old

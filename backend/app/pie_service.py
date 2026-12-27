@@ -1055,6 +1055,7 @@ class PieService:
         suggestions = result.get("suggestions", []) or []
         notes = list(result.get("notes", []) or [])
         notes += list(result.get("narrowing_questions", []) or [])
+        notes = self._without_answered_size(notes, result)
 
         # (1) Authoritative identity -> EXACT. The matched record IS the product.
         #
@@ -1117,11 +1118,9 @@ class PieService:
         #      a cut-short number, though: that is its guess, not what was written.
         named = auth[0] if auth and is_reference else None
         hits = [m for m in matches if m.get("certainty") == "CANDIDATE"]
-        if not auth and len(hits) == 1 and outcome == "NEEDS_REVIEW" and semantics != "IDENTITY":
-            written = str((hits[0].get("matched_on") or {}).get("value"))
-            code = str(hits[0].get("record_id"))
-            if code == written or not code.startswith(written):
-                named = hits[0]
+        if (not auth and len(hits) == 1 and outcome == "NEEDS_REVIEW"
+                and semantics != "IDENTITY" and self._names_in_full(hits[0])):
+            named = hits[0]
         ref_cand: Optional[Candidate] = None
         if named is not None:
             code = str(named.get("record_id"))
@@ -1155,7 +1154,11 @@ class PieService:
         #      an identifier", which is exactly the precondition.
         cands_m = [m for m in matches if m.get("certainty") == "CANDIDATE"]
         if cands_m and outcome == "NEEDS_REVIEW" and semantics == "IDENTITY":
-            notes += [str(e) for e in (res.get("explanation") or [])]
+            # The engine names the customer by the identity it was given, which
+            # is a key of ours and means nothing to the person reading it.
+            notes += [str(e).replace(f"customer {customer_scope!r}", "this customer")
+                      .replace(f"for {customer_scope}/", "for this customer's ")
+                      for e in (res.get("explanation") or [])]
             return Resolution(
                 text, text, "Confirm this is the right product", "AMBIGUOUS", None,
                 [Candidate(code=str(m.get("record_id")),
@@ -1166,15 +1169,20 @@ class PieService:
                                self._record(view, str(m.get("record_id")))))
                  for m in cands_m],
                 outcome, semantics, notes,
-                # THE ONLY PLACE A CONFIRMABLE PROPOSAL IS CREATED. These records
-                # come out of `matches`, so each is an exact catalogue hit the
-                # engine declined to assert across namespaces — the one thing a
-                # person may answer "yes, that is what my code means" to. One
+                # THE ONLY PLACE A CONFIRMABLE PROPOSAL IS CREATED: an exact
+                # catalogue hit the engine declined to assert across namespaces
+                # — the one thing a person may answer "yes, that is what my code
+                # means" to. Exact is checked here and not taken from `matches`,
+                # which also carries the engine's completion of a cut-short
+                # number: `200117` for 2001174 is a slip of the keyboard, and
+                # confirming it made the slip this customer's code for good. It
+                # is still shown and can still be chosen, for this quote. One
                 # only: two candidates is an ambiguity, and there is no single
                 # answer to confirm. Every other branch leaves this None by
                 # omission, which is why the default matters as much as this line.
                 identity_candidate=(str(cands_m[0].get("record_id"))
-                                    if len(cands_m) == 1 else None))
+                                    if len(cands_m) == 1
+                                    and self._names_in_full(cands_m[0]) else None))
 
         # (2) Ambiguous / conflicting identity -> AMBIGUOUS (abstain, show options).
         if outcome in ("AMBIGUOUS", "CONFLICT"):
@@ -1637,6 +1645,19 @@ class PieService:
             ))
         return out
 
+    @staticmethod
+    def _names_in_full(match: Dict[str, Any]) -> bool:
+        """Whether the customer wrote the number this match was found by, all of it.
+
+        The engine completes a cut-short number too, and returns its guess in
+        the same shape as a hit. What tells them apart is that the number it
+        matched on is the *beginning* of the record's. A catalogue number that
+        found its record by name begins nothing of the record's own.
+        """
+        written = str((match.get("matched_on") or {}).get("value") or "").strip().upper()
+        code = str(match.get("record_id")).strip().upper()
+        return bool(written) and (code == written or not code.startswith(written))
+
     # ── a line that names an item and says more ──────────────────────────────
     @staticmethod
     def _words(text: str) -> List[str]:
@@ -1662,6 +1683,19 @@ class PieService:
         own = {*described, *self._words(f"{record.get('grade') or ''} {record.get('brand') or ''}")}
         said = self._words(rest)
         return bool(found) and (set(said) <= own or "".join(said) == "".join(described))
+
+    @staticmethod
+    def _without_answered_size(notes: List[str], result: Dict[str, Any]) -> List[str]:
+        """``notes`` less the engine's "no insert size given", where one was read.
+
+        It is written from the free-text reading alone. ``CNMG 120408-49`` gives
+        its size to the part-number reading instead, so the note sat above
+        candidates that said they matched on that size exactly.
+        """
+        spec = (result.get("understood_spec") or {}).get("engine_spec") or {}
+        if spec.get("edge_length_mm") is None and spec.get("ic_size_mm") is None:
+            return notes
+        return [n for n in notes if not n.startswith("no insert size given")]
 
     @staticmethod
     def _without_reference_note(notes: List[str], match: Dict[str, Any]) -> List[str]:

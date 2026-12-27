@@ -1098,10 +1098,13 @@ export default function QuoteBuilder({ session }: { session: PlatformSession }) 
         </Alert>
       )}
 
-      {/* Whose quote this is, when it is not the reader's to change. An
-          `Alert` rather than a disabled screen with no explanation: every
-          control below is greyed for a reason, and this is the reason. */}
-      {readOnly && (
+      {/* Why this quote cannot be changed: it was won, or it is somebody
+          else's. An `Alert` rather than a disabled screen with no explanation:
+          every control below is greyed for a reason, and this is the reason. */}
+      {quote.closed && (
+        <Alert severity="info" sx={{ mb: 2 }}>{quote.closed}</Alert>
+      )}
+      {readOnly && !quote.closed && (
         <Alert severity="info" sx={{ mb: 2 }}>
           <AlertTitle>This quote belongs to {ownerName}</AlertTitle>
           You can read it. Only {ownerName}

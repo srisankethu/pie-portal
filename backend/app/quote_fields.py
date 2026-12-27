@@ -17,6 +17,7 @@ completeness, so it sits outside ``commercial/`` and imports nothing from
 """
 from __future__ import annotations
 
+import math
 import re
 from datetime import date
 from typing import Any, Optional
@@ -26,6 +27,7 @@ from sqlalchemy.orm import Session
 
 from . import clock
 from .domain import models
+from .zoho import QuoteDetails
 
 #: What a field can hold. ``MULTILINE`` is ``TEXT`` with a taller box; the
 #: distinction is the screen's, kept here so the definition says how to render.
@@ -35,7 +37,8 @@ KINDS = ("TEXT", "MULTILINE", "NUMBER", "DATE", "CHOICE")
 #: of them are mandatory is the organization's decision, and a platform that
 #: refused every first quote for want of a delivery term would be switched off.
 #: ``builtin`` rows cannot be removed — only hidden by ``active`` — because a
-#: draft may already hold a value under the key.
+#: draft may already hold a value under the key. They are also the ones that go
+#: out on the document (``for_document``).
 BUILTIN: tuple[dict[str, Any], ...] = (
     {"key": "customer_reference", "label": "Customer reference", "kind": "TEXT"},
     {"key": "valid_until", "label": "Valid until", "kind": "DATE"},
@@ -167,9 +170,12 @@ def normalise(defs: list[models.QuoteFieldDefinition],
             continue
         if d.kind == "NUMBER":
             try:
-                out[key] = float(raw)
+                number = float(raw)
             except (TypeError, ValueError):
-                raise FieldError(f"{d.label} must be a number.") from None
+                number = math.nan
+            if not math.isfinite(number):
+                raise FieldError(f"{d.label} must be a number.")
+            out[key] = number
         elif d.kind == "DATE":
             try:
                 out[key] = date.fromisoformat(str(raw).strip()).isoformat()
@@ -184,6 +190,32 @@ def normalise(defs: list[models.QuoteFieldDefinition],
         else:
             out[key] = str(raw).strip()
     return out
+
+
+def for_document(defs: list[models.QuoteFieldDefinition],
+                 values: Optional[dict[str, Any]]) -> QuoteDetails:
+    """The built-in details, as they go on the customer's document.
+
+    Under the organization's own labels, since that is what the desk filled in.
+    The fields an organization *added* stay here: nothing says whether one is
+    for the customer, and "Expected cost" on somebody's estimate is not a
+    mistake that can be taken back.
+    """
+    held = values or {}
+    filled = {d.key: (d.label, str(held[d.key])) for d in defs
+              if d.builtin and held.get(d.key) not in (None, "")}
+    _, valid_until = filled.pop("valid_until", ("", None))
+    _, note = filled.pop("notes", ("", ""))
+    stated = "\n".join(f"{label}: {value}" for label, value in filled.values())
+    return QuoteDetails(valid_until=valid_until,
+                        note="\n\n".join(part for part in (stated, note) if part))
+
+
+def filled_labels(defs: list[models.QuoteFieldDefinition],
+                  values: Optional[dict[str, Any]]) -> list[str]:
+    """The labels of the details ``for_document`` would send, in order."""
+    held = values or {}
+    return [d.label for d in defs if d.builtin and held.get(d.key) not in (None, "")]
 
 
 def missing_required(defs: list[models.QuoteFieldDefinition],

@@ -204,7 +204,9 @@ FIELD_HELP: dict[str, tuple[str, str]] = {
         "Recommended prices are rounded to a multiple of this, because quoting "
         "an exact 1,847.31 invites an argument about the 31. Scale it to the "
         "currency — a tick that is sensible on a ₹2,000 insert is a 5% "
-        "distortion on a $100 one. Set 0 to quote the unrounded number."),
+        "distortion on a $100 one. An item so cheap that rounding would take it "
+        "below your margin floor is recommended to two decimals instead. Set 0 "
+        "to quote the unrounded number."),
     "msme_default_days": (
         "MSME limit without a written agreement",
         "How long you have to pay a registered micro or small supplier when no "

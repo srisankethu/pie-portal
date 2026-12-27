@@ -99,7 +99,7 @@ function quote(over: Partial<Quote> = {}): Quote {
     savedAt: "2026-09-02T08:00:00Z",
     system: "", systemLabel: "your books", systemShort: "books",
     documentTerm: "quote", booksLive: false,
-    ownerId: "u1", owner: { id: "u1", name: "R. Nair" }, canEdit: true,
+    ownerId: "u1", owner: { id: "u1", name: "R. Nair" }, canEdit: true, closed: null,
     fields: {}, missingFields: [], lines: [],
     summary: {
       subtotal: 0, tax: 0, taxLabel: "GST", taxRate: null,
@@ -307,6 +307,30 @@ describe("opening a quote", () => {
     expect(screen.getByText("Enter the prices yourself and mark it as sent."))
       .toBeInTheDocument();
     expect(screen.queryByText(/stand-in figures/)).not.toBeInTheDocument();
+  });
+
+  it("says a won quote is closed, and not that it is somebody else's", async () => {
+    const closed = "QB-0001 was won, so it can no longer be changed.";
+    getQuote.mockResolvedValue(quote({
+      canEdit: false, closed, lines: [line()], filterCounts: { ALL: 1 },
+    }));
+    fieldDefinitions.mockResolvedValue([]);
+    mount();
+
+    expect(await screen.findByText(closed)).toBeInTheDocument();
+    expect(screen.queryByText(/This quote belongs to/)).not.toBeInTheDocument();
+  });
+
+  it("names the details that will not reach the customer", async () => {
+    getQuote.mockResolvedValue(quote({ missingFields: ["Machine"] }));
+    fieldDefinitions.mockResolvedValue([
+      field({ key: "notes", label: "Notes", builtin: true }),
+      field({ key: "machine", label: "Machine", builtin: false }),
+    ]);
+    mount();
+
+    expect(await screen.findByText(/not written on the customer's quote: Machine\./))
+      .toBeInTheDocument();
   });
 
   it("says why a draft could not be opened", async () => {

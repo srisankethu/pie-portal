@@ -32,6 +32,8 @@ from datetime import date
 
 import pytest
 
+import dbsupport
+
 from app.commercial import quote_service
 from app.config import settings
 from app.domain import models
@@ -122,16 +124,21 @@ def test_a_salesperson_still_records_their_own_platform_quote(api_client, book):
 
 
 def test_a_manager_is_not_narrowed_on_the_platform_quote_path(api_client, book):
-    """A manager keeps today's behaviour exactly, including opening a row for a
-    quote id nothing has recorded yet — the same carve-out
-    ``_may_record_erp_quote`` makes, and for the same reason: a manager is not
-    scoped to a subset of the book, so there is no subset to check against."""
+    """A manager is not scoped to a subset of the book, so any quote in it is
+    theirs to record — the carve-out ``_may_record_erp_quote`` makes."""
     assert _post(api_client, MANAGER, quote_id="q-theirs", status="WON",
                  customer="Beta Works").status_code == 200
-    fresh = _post(api_client, MANAGER, quote_id="q-nobody-has-seen",
-                  status="SENT", customer="Acme Engineering")
-    assert fresh.status_code == 200, fresh.text
-    assert fresh.json()["status"] == "SENT"
+
+
+def test_nobody_records_an_outcome_on_a_quote_that_is_not_here(api_client, book):
+    """The book is still where the quote has to be. A win on a mistyped id, or on
+    another company's, opened a row about nothing and counted in the win rate."""
+    dbsupport.a_quote(book, "org_other", "q-next-door")
+    for unknown in ("q-nobody-has-seen", "q-next-door"):
+        r = _post(api_client, MANAGER, quote_id=unknown, status="WON",
+                  customer="Acme Engineering")
+        assert r.status_code == 404, r.text
+        assert book.query(models.QuoteOutcome).filter_by(quote_id=unknown).count() == 0
 
 
 def test_an_unattributable_platform_quote_fails_closed_for_a_salesperson(
@@ -242,7 +249,7 @@ def test_snapshotting_cannot_launder_another_desks_quote_onto_your_own_account(
     let the caller overwrite. DRAFT is the state every unpushed platform quote
     sits in, which is precisely the population that has a ``quote_id``.
 
-    The append-only half matters as much as the row: ``insight._latest_lines``
+    The append-only half matters as much as the row: ``quote_service.lines_as_sent``
     reads the newest snapshot per quote as the price the customer answered, so
     a line appended here is a price nobody quoted counted as one that was.
     """

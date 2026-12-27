@@ -1057,3 +1057,19 @@ def test_a_learned_word_makes_the_real_engine_rank_the_family():
     assert all(c.attributes.get("product_family") == "solid_carbide_drill" for c in ranked)
     assert all(c.attributes.get("cutting_dia_mm") == 12 for c in ranked)
     assert any("Read 'BOHRER' as drill" in n for n in res.notes)
+
+
+@pytest.mark.parametrize("asked, sized", [
+    ("CNMG 120408-49 - TN2000", True), ("CNMG 1204 TN2000", True), ("CNMG insert", False)])
+def test_no_size_given_is_said_only_where_none_was(asked, sized):
+    """The note sat above candidates matched on that very size: the engine
+    writes it from the free text and reads the size from the part number."""
+    res = pie_service.resolve(asked, connection_id=COMPANY)
+    assert any("no insert size given" in n for n in res.notes) is not sized
+
+
+def test_a_question_about_the_customers_code_does_not_print_our_id_for_them():
+    res = pie_service.resolve("2001174", customer_scope=PITTI, connection_id=COMPANY)
+    assert any("the source named this customer;" in n for n in res.notes)
+    assert any("No confirmed mapping for this customer's 2001174" in n for n in res.notes)
+    assert not any(PITTI in n for n in res.notes)

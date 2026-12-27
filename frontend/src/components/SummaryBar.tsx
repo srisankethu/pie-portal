@@ -101,6 +101,7 @@ export function SummaryBar({
       <Stat
         label="Subtotal"
         value={quote.summary.subtotal}
+        exact
         /* What the figure leaves out, next to the figure. A four-line quote
            with two unresolved lines printed a Quotation total in the same
            weight as a finished one, with nothing saying it was the total of
@@ -121,10 +122,11 @@ export function SummaryBar({
         <Stat
           label={taxLabel(quote.summary)}
           value={quote.summary.tax}
+          exact
           note={taxNote(quote.summary)}
         />
       )}
-      <Stat label="Quotation total" value={quote.summary.grand} strong />
+      <Stat label="Quotation total" value={quote.summary.grand} strong exact />
 
       <Box sx={{ flex: 1 }} />
 

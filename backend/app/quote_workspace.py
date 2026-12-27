@@ -41,13 +41,14 @@ from sqlalchemy import func, inspect, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from . import approvals, clock, memberships, quote_fields, quote_merge
+from . import approvals, clock, enquiry, memberships, quote_fields, quote_merge
 from .commercial import quote_service
 from .commercial.config import CommercialThresholds
 from .commercial.policy import load_for_org
 from .config import settings
 from .domain import models
-from .domain.enums import ApprovalKind, ApprovalStatus, QuoteDocumentWriteState, Role
+from .domain.enums import (ApprovalKind, ApprovalStatus, QuoteDocumentWriteState,
+                           QuoteOutcomeStatus, Role)
 from .domain.origin import Companies
 from .ingestion import connections as conn
 from .store import Line, Quote, store
@@ -537,6 +538,7 @@ def save_form(session: Session, org: str, form_id: str,
                   source_erp=_pointer(row.source_erp_connection_id,
                                       row.source_erp_quote_ref))
     session.delete(row)
+    enquiry.follow_quote(session, org, form_id=form_id, quote_id=quote.id)
     session.flush()
     return quote
 
@@ -607,6 +609,19 @@ def may_edit(quote: Quote, *, user_id: str, role: Role,
         return True
     return (role in (Role.SALES_MANAGER, Role.OWNER)
             and bool(policy.managers_may_edit_any_quote))
+
+
+def closed_by_a_win(session: Session, org: str, quote: Quote) -> str:
+    """Why nobody may change this quote any more, or "".
+
+    What is on a won quote is what the customer accepted, and the win is final
+    (``quote_service.set_outcome``). Edited and sent again it put a second
+    document in the books, under a win that went on naming the first.
+    """
+    if not quote.saved or not quote_service.is_won(session, org, quote.id):
+        return ""
+    return (f"{quote.number} was won, so it can no longer be changed: it is what "
+            f"the customer accepted. Start a new quote for anything more.")
 
 
 def set_owner(session: Session, org: str, quote: Quote, new_owner_id: str,
@@ -803,12 +818,12 @@ def list_drafts(session: Session, org: str, *, user_id: str = "",
                                    needs=needs.get(quote.id, {})),
             "ownerId": quote.ownerId,
             "owner": names.get(quote.ownerId or "", ""),
-            "canEdit": (may_edit(quote, user_id=user_id, role=role, policy=policy)
-                        if role is not None else False),
+            "canEdit": (role is not None and not _won(records.get(quote.id))
+                        and may_edit(quote, user_id=user_id, role=role, policy=policy)),
             "sent": None if sent is None else {
                 "number": sent.external_document_number,
                 "systemLabel": conn.system_label_for(sent.external_system),
-                "current": sent.fingerprint == store.priced_fingerprint(quote),
+                "current": store.still_covers(sent.fingerprint, quote),
                 # ERP: the books hold the number. MANUAL: a person said it
                 # went out another way, and there is no number to show.
                 "channel": sent.channel,
@@ -875,7 +890,7 @@ def readiness(session: Session, org: str, quote: Quote,
         return "NO_CUSTOMER"
     if _unverified(newest):
         return "UNVERIFIED_SEND"
-    if newest is not None and newest.fingerprint == store.priced_fingerprint(quote):
+    if newest is not None and store.still_covers(newest.fingerprint, quote):
         return "SENT"
     if needs is None:
         needs = approval_needs(session, org, [quote]).get(quote.id, {})
@@ -888,6 +903,10 @@ def readiness(session: Session, org: str, quote: Quote,
             models.ApprovalRequest.subject_id == quote.id,
             models.ApprovalRequest.status == ApprovalStatus.PENDING.value))
     return "AWAITING_APPROVAL" if pending else "NEEDS_APPROVAL"
+
+
+def _won(record: Optional[quote_service.OutcomeOfRecord]) -> bool:
+    return record is not None and record.status is QuoteOutcomeStatus.WON
 
 
 def _user_names(session: Session, org: str, ids: set[Optional[str]]) -> dict[str, str]:

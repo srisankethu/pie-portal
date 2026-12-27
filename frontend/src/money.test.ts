@@ -8,7 +8,7 @@
 // `NaN` on a dashboard.
 import { beforeEach, describe, expect, it } from "vitest";
 
-import { count, money, moneyCurrency, moneySymbol, setMoneyCurrency } from "./money";
+import { count, exactMoney, money, moneyCurrency, moneySymbol, setMoneyCurrency } from "./money";
 
 // The module holds the currency at module scope, so each test states the
 // currency it means rather than inheriting whatever ran before it.
@@ -94,5 +94,25 @@ describe("count", () => {
     expect(count(null)).toBe("—");
     expect(count(undefined)).toBe("—");
     expect(count(Number.NaN)).toBe("—");
+  });
+});
+
+describe("exactMoney", () => {
+  it("keeps the paise of a rate, both digits or neither", () => {
+    expect(exactMoney(12.4)).toBe("₹12.40");
+    expect(exactMoney(0.45)).toBe("₹0.45");
+    expect(exactMoney(5480)).toBe("₹5,480");
+    expect(exactMoney("123456.5")).toBe("₹1,23,456.50");
+  });
+
+  it("does not show a binary residue as paise", () => {
+    expect(exactMoney(11.850000000000001)).toBe("₹11.85");
+    expect(exactMoney(199.99999999999997)).toBe("₹200");
+  });
+
+  it("follows the currency, and says when there is no figure", () => {
+    setMoneyCurrency("USD");
+    expect(exactMoney(12.49)).toBe("$12.49");
+    expect(exactMoney(null)).toBe("—");
   });
 });

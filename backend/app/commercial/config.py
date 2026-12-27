@@ -951,6 +951,11 @@ class CommercialThresholds:
         from .money import money as _fmt
         return _fmt(amount, self.currency, unknown=unknown)
 
+    def rate(self, amount, unknown: str = "unknown") -> str:
+        """The price of one, in this policy's currency — ``₹12.40``."""
+        from .money import rate as _fmt
+        return _fmt(amount, self.currency, unknown=unknown)
+
     # ── incentive scheme ─────────────────────────────────────────────────────
     # There are deliberately no incentive rates here.
     #

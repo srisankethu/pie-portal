@@ -55,7 +55,7 @@ import type { Line, LineIntelligence } from "../types";
 import { approvalStanding, problemsFor, type Fix, type LineProblem, type ProblemTone }
   from "./lineProblems";
 import { relTone } from "../rel";
-import { money } from "../money";
+import { exactMoney } from "../money";
 import { formatDate } from "../when";
 import { DataGrid, numeric, type ColDef } from "../platform/DataGrid";
 import { EmptyState, StatusChip, TOUCH, type Tone } from "../platform/kit";
@@ -356,7 +356,7 @@ function LineCard({
             Line total
           </Typography>
           <Typography variant="body2" sx={{ fontVariantNumeric: "tabular-nums" }}>
-            {money(line.lineTotal)}
+            {exactMoney(line.lineTotal)}
           </Typography>
         </Box>
         {mgmt && econ && margin !== null && (
@@ -396,10 +396,13 @@ function LineCard({
 }
 
 /** What somebody typed, as a number — or `null` where there is none in it.
- *  "1,200" and "₹ 1200" are both 1200. A minus sign is kept: the server refuses
+ *  "1,200", "₹ 1200" and "Rs. 1200/-" are all 1200. A minus sign is kept: the server refuses
  *  a negative one and says why, where dropping the sign would save another number. */
 function typedNumber(raw: string): number | null {
-  const n = Number.parseFloat(raw.replace(/[^0-9.-]/g, ""));
+  // Words first, each with the full stop that belongs to it: in "Rs. 450" the
+  // stop abbreviates "Rupees", and left behind it made the rate 0.45.
+  const written = raw.split(/[A-Za-z]+\.?/).find((part) => /[0-9]/.test(part));
+  const n = Number.parseFloat((written ?? "").replace(/[^0-9.-]/g, ""));
   return Number.isNaN(n) ? null : n;
 }
 
@@ -707,7 +710,7 @@ export function LineGrid({
         return (
           <Stack sx={{ alignItems: "flex-end", lineHeight: 1.2 }}>
             <Stack direction="row" spacing={0.5} sx={{ alignItems: "center" }}>
-              <span>{p.value == null ? "—" : money(Number(p.value))}</span>
+              <span>{p.value == null ? "—" : exactMoney(Number(p.value))}</span>
               {l?.priceSource === "LIST" && (
                 <StatusChip
                   label="list" tone="neutral" dense
@@ -718,14 +721,14 @@ export function LineGrid({
             {under && (
               <Typography variant="caption" color="text.secondary" sx={{ lineHeight: 1.2 }}
                           title="What this line would be priced at from this customer's history and the organisation's policy. Guidance — the rate that goes out is the one you set.">
-                rec {money(l!.recommended)}
+                rec {exactMoney(l!.recommended)}
               </Typography>
             )}
           </Stack>
         );
       },
     },
-    numeric<Row>("lineTotal", "Line total", money, {
+    numeric<Row>("lineTotal", "Line total", exactMoney, {
       ...fixed(120), filter: false,
     }),
     /* The economics, for a reader who has them and has asked to see them.
@@ -736,7 +739,7 @@ export function LineGrid({
      * that role these were two columns of em-dashes explaining nothing. */
     ...(mgmt && econ
       ? [
-          numeric<Row>("cost", "Cost", money, {
+          numeric<Row>("cost", "Cost", exactMoney, {
             ...fixed(104), filter: false,
             headerTooltip: "The landed cost this line's margin is measured "
               + "against — the recorded purchase cost where one has synced, the "

@@ -48,7 +48,7 @@ import ArrowDownward from "@mui/icons-material/ArrowDownward";
 import RemoveIcon from "@mui/icons-material/Remove";
 import CloseIcon from "@mui/icons-material/Close";
 
-import { money } from "../money";
+import { exactMoney, money } from "../money";
 import { tokens } from "../theme";
 import { Tip } from "../Tip";
 
@@ -226,7 +226,7 @@ export function FieldLabel({
  *  optional sign are decided once. Columns of rupees that do not line up are
  *  columns nobody adds up by eye. */
 export function CurrencyValue({
-  value, signed = false, bold = false, sx,
+  value, signed = false, exact = false, bold = false, sx,
 }: {
   /** A string is not a mistake here. Decision money is serialized as a decimal
    *  *string* (`DecisionImpact.financial`, `DecisionRanking.financial`) so the
@@ -236,6 +236,9 @@ export function CurrencyValue({
   value: number | string | null | undefined;
   /** Show an explicit + for a positive. For a movement, not for a balance. */
   signed?: boolean;
+  /** Keep the paise, where there are any. For a rate and for a document's own
+   *  total, which somebody checks against the paper; not for a headline. */
+  exact?: boolean;
   bold?: boolean;
   sx?: object;
 }) {
@@ -254,7 +257,7 @@ export function CurrencyValue({
         ...sx,
       }}
     >
-      {sign}{money(Math.abs(n))}
+      {sign}{(exact ? exactMoney : money)(Math.abs(n))}
     </Box>
   );
 }
@@ -1135,13 +1138,15 @@ export function IdentityStrip({
  *  two unpriced lines and one that omits nothing render identically without it,
  *  and the first is a number somebody would otherwise read as the whole quote. */
 export function Stat({
-  label, value, strong = false, note,
+  label, value, strong = false, exact = false, note,
 }: {
   label: string;
   /** `null` renders an em dash, through `CurrencyValue` — a total the source
    *  never gave is not a total of nought. */
   value: number | string | null | undefined;
   strong?: boolean;
+  /** Keep the paise. See `CurrencyValue`. */
+  exact?: boolean;
   /** What this figure does not account for. */
   note?: string | null;
 }) {
@@ -1153,6 +1158,7 @@ export function Stat({
       </Typography>
       <CurrencyValue
         value={value}
+        exact={exact}
         bold={strong}
         sx={{ fontFamily: "var(--font-heading)", fontSize: 20 }}
       />

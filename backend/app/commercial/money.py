@@ -76,9 +76,30 @@ def money(amount: Optional[Amount], currency: str,
 
     Whole units only. Every caller here is writing a sentence a person reads
     ("you are ₹1,650 under their last price"), and paise in that sentence is
-    noise that makes the number harder to hold, not more accurate.
+    noise that makes the number harder to hold, not more accurate. A price for
+    *one* of something is the exception — see :func:`rate`.
     """
     if amount is None:
         return unknown
     value = amount if isinstance(amount, Decimal) else Decimal(str(amount))
     return symbol(currency) + group(value, currency)
+
+
+def rate(amount: Optional[Amount], currency: str,
+         unknown: str = "unknown") -> str:
+    """The price of one: ``₹5,480``, and ``₹12.40`` where it has paise.
+
+    Not :func:`money`, because a unit price is multiplied. "They paid ₹12, at
+    ₹12 you are giving back ₹500 across 1,000 units" is what a 12.49 and a
+    11.99 read as in whole units.
+    """
+    if amount is None:
+        return unknown
+    value = amount if isinstance(amount, Decimal) else Decimal(str(amount))
+    value = value.quantize(Decimal("0.01"), rounding="ROUND_HALF_UP")
+    whole = int(abs(value))
+    paise = int(abs(value) * 100) - whole * 100
+    if not paise:
+        return money(value, currency)
+    sign = "-" if value < 0 else ""
+    return f"{symbol(currency)}{sign}{group(Decimal(whole), currency)}.{paise:02d}"

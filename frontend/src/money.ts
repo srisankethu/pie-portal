@@ -33,17 +33,22 @@ const LOCALE: Record<string, string> = {
 };
 
 let format = build(currency);
+let formatExact = build(currency, true);
 
-function build(code: string): Intl.NumberFormat {
+function build(code: string, exact = false): Intl.NumberFormat {
+  // Exact leaves the digits to the currency: two for rupees and dollars, none
+  // for yen.
+  const digits = exact ? {} : { maximumFractionDigits: 0 };
   try {
     return new Intl.NumberFormat(LOCALE[code] ?? "en-US", {
       style: "currency",
       currency: code,
-      maximumFractionDigits: 0,
+      ...digits,
     });
   } catch {
     // An unrecognised ISO code must not take a screen down over a label.
-    return new Intl.NumberFormat("en-US", { maximumFractionDigits: 0 });
+    return new Intl.NumberFormat("en-US", exact
+      ? { minimumFractionDigits: 2, maximumFractionDigits: 2 } : digits);
   }
 }
 
@@ -53,6 +58,7 @@ export function setMoneyCurrency(code: string | null | undefined): void {
   if (!next || next === currency) return;
   currency = next;
   format = build(next);
+  formatExact = build(next, true);
 }
 
 export function moneyCurrency(): string {
@@ -87,4 +93,18 @@ export function money(n: number | string | null | undefined): string {
   const value = typeof n === "string" ? Number(n) : n;
   if (value === null || value === undefined || !Number.isFinite(value)) return "—";
   return format.format(Math.round(value));
+}
+
+/** `₹5,480`, and `₹12.40` where there are paise: what one costs, and what a
+ *  document adds up to.
+ *
+ *  Not `money`, because a rate is multiplied. A quote is read by checking that
+ *  the rate times the quantity is the line total beside it, and in whole units
+ *  a ₹12.40 screw read ₹12 and a ₹0.45 one read ₹0. Both decimals or neither,
+ *  so a rate is never `₹12.4`. */
+export function exactMoney(n: number | string | null | undefined): string {
+  const value = typeof n === "string" ? Number(n) : n;
+  if (value === null || value === undefined || !Number.isFinite(value)) return "—";
+  const paise = Math.round(value * 100);
+  return paise % 100 === 0 ? format.format(paise / 100) : formatExact.format(value);
 }

@@ -610,6 +610,21 @@ def normalize_code(raw: str) -> str:
     return (raw or "").strip().upper()
 
 
+def active_code_mapping(session: Session, organization_id: str, *,
+                        identity_id: Optional[str], code: Optional[str]
+                        ) -> Optional[models.ConfirmedCodeMapping]:
+    """What this customer's ``code`` is on record as meaning, if anything."""
+    key = normalize_code(code or "")
+    if not (identity_id and key):
+        return None
+    return session.scalars(
+        select(models.ConfirmedCodeMapping).where(
+            models.ConfirmedCodeMapping.organization_id == organization_id,
+            models.ConfirmedCodeMapping.identity_id == identity_id,
+            models.ConfirmedCodeMapping.code == key,
+            models.ConfirmedCodeMapping.active.is_(True))).first()
+
+
 def confirm_code_mapping(session: Session, organization_id: str, *,
                          identity_id: str, code: str, target_record_id: str,
                          relationship: str = "SAME_PRODUCT",
@@ -631,12 +646,8 @@ def confirm_code_mapping(session: Session, organization_id: str, *,
     if not (identity_id and key and target_record_id):
         return None
 
-    current = session.scalars(
-        select(models.ConfirmedCodeMapping).where(
-            models.ConfirmedCodeMapping.organization_id == organization_id,
-            models.ConfirmedCodeMapping.identity_id == identity_id,
-            models.ConfirmedCodeMapping.code == key,
-            models.ConfirmedCodeMapping.active.is_(True))).first()
+    current = active_code_mapping(session, organization_id,
+                                  identity_id=identity_id, code=key)
     if current is not None and current.target_record_id == target_record_id:
         return current
 
@@ -658,6 +669,35 @@ def confirm_code_mapping(session: Session, organization_id: str, *,
                  identity_id=identity_id, action="CODE_MAPPING_CONFIRMED",
                  actor=user_id or "SYSTEM",
                  detail=f"{key} -> {target_record_id} ({source_ref})")
+    return row
+
+
+def retire_code_mapping(session: Session, organization_id: str, *,
+                        mapping_id: str, user_id: Optional[str] = None
+                        ) -> Optional[models.ConfirmedCodeMapping]:
+    """Take back a confirmed code. The eraser for ``confirm_code_mapping``.
+
+    A confirmed code resolves on its own, so nothing ever proposes it again,
+    and the only writer refuses anything but a proposal. Without this a wrong
+    one stayed for good: the desk picked the right product on every quote and
+    the next quote opened on the wrong one, exact and ready to send.
+
+    Retired rather than repointed. What the code *does* mean is a second
+    assertion, and it goes through the gate below like any other: with the
+    mapping gone the engine asks again.
+
+    Deactivated, never deleted, and ``None`` for "not yours" and "already
+    retired" alike — :func:`retire_phrase_alias` says why.
+    """
+    row = session.get(models.ConfirmedCodeMapping, mapping_id)
+    if row is None or row.organization_id != organization_id or not row.active:
+        return None
+    row.active = False
+    session.flush()
+    record_event(session, organization_id, entity_type=CUSTOMER,
+                 identity_id=row.identity_id, action="CODE_MAPPING_RETIRED",
+                 actor=user_id or "SYSTEM",
+                 detail=f"{row.code} -> {row.target_record_id} retired")
     return row
 
 

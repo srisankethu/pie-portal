@@ -608,7 +608,7 @@ class OwnerReport:
 def render_operations(ops: OperationsDiagnosis, *,
                       th: CommercialThresholds) -> OperationsCard:
     """The desk's card, from the desk's own type. Never sees a cost."""
-    quoted = th.money(ops.quoted_unit_price) if ops.quoted_unit_price else "—"
+    quoted = th.rate(ops.quoted_unit_price) if ops.quoted_unit_price else "—"
     historical = _range(ops.historical_low, ops.historical_high, th)
     return OperationsCard(
         line_id=ops.line_id,
@@ -705,9 +705,9 @@ def render_owner(owner: OwnerDiagnosis, opportunity: Opportunity, *,
 
     if band.median is not None:
         lines.append(
-            f"Quoted {th.money(owner.quoted_unit_price)} per unit against a "
+            f"Quoted {th.rate(owner.quoted_unit_price)} per unit against a "
             f"supported range of {_range(band.low, band.high, th)} "
-            f"(median {th.money(band.median)}), from {band.sample_count} "
+            f"(median {th.rate(band.median)}), from {band.sample_count} "
             f"comparable transactions knowable on {owner.as_of.isoformat()}.")
     else:
         lines.append("No comparable transaction was knowable when this quote "
@@ -730,7 +730,7 @@ def render_owner(owner: OwnerDiagnosis, opportunity: Opportunity, *,
             f"{owner.price.resistance.lost_at_or_below_band} quote(s) to this "
             f"customer were declined at or below the top of this range. The "
             f"highest price they have accepted is "
-            f"{th.money(owner.price.resistance.highest_accepted)}.")
+            f"{th.rate(owner.price.resistance.highest_accepted)}.")
 
     return OwnerReport(
         line_id=owner.line_id,
@@ -973,7 +973,7 @@ def _capital_headline(capital: WorkingCapital, th: CommercialThresholds) -> str:
         return ("No funding charge on this line: the money is back before the "
                 "supplier is paid.")
     return (f"Funding this line's cash costs {th.money(capital.line_charge)} "
-            f"({th.money(capital.charge_per_unit)} per unit), taking "
+            f"({th.rate(capital.charge_per_unit)} per unit), taking "
             f"{_pp_magnitude(capital.effect_pp)} off its margin.")
 
 
@@ -991,9 +991,9 @@ def _capital_figures(capital: WorkingCapital, th: CommercialThresholds,
         ("Supplier credit", _days(capital.supplier_credit_days)),
         ("Money out for", _days(capital.funded_days)),
         ("Capital at risk", f"{th.money(capital.capital_at_risk)} "
-                            f"({th.money(capital.capital_per_unit)} per unit)"),
+                            f"({th.rate(capital.capital_per_unit)} per unit)"),
         ("Funding charge", f"{th.money(capital.line_charge)} "
-                           f"({th.money(capital.charge_per_unit)} per unit)"),
+                           f"({th.rate(capital.charge_per_unit)} per unit)"),
         ("Margin effect", _signed_pp(capital.effect_pp)),
         ("Cost of capital", _annual_pct(capital.rate)),
     )
@@ -1193,8 +1193,8 @@ def _loss_line(loss: LossLine, th: CommercialThresholds) -> LossLineView:
     return LossLineView(
         line_id=loss.line_id, product_id=loss.product_id,
         sentence=(f"Line {loss.line_id} loses {th.money(lost)} at the price "
-                  f"quoted: {th.money(econ.quoted_unit_price)} per unit "
-                  f"against a cost of {th.money(econ.unit_cost)}, on "
+                  f"quoted: {th.rate(econ.quoted_unit_price)} per unit "
+                  f"against a cost of {th.rate(econ.unit_cost)}, on "
                   f"{_qty(econ.qty)}{margin}."))
 
 
@@ -1282,14 +1282,14 @@ def _cost_lines(owner: OwnerDiagnosis, th: CommercialThresholds) -> list[str]:
         return ["No purchase cost was knowable when this quote was written, so "
                 "the cost side of this diagnosis is withheld rather than "
                 "estimated."]
-    out = [f"Expected cost {th.money(cost.expected_cost)} per unit, from "
+    out = [f"Expected cost {th.rate(cost.expected_cost)} per unit, from "
            f"{cost.observations} purchase(s) on record."]
     if KNOWN_COST_CHANGE in owner.codes:
         out.append(
-            f"Cost had already moved to {th.money(cost.latest_cost)} on "
+            f"Cost had already moved to {th.rate(cost.latest_cost)} on "
             f"{cost.latest_on.isoformat()}, recorded before this quote was "
             f"written, so the baseline reflects the new level rather than the "
-            f"historical {th.money(cost.historical_cost)}.")
+            f"historical {th.rate(cost.historical_cost)}.")
     if POSSIBLE_COST_DRIVEN in owner.context:
         out.append(
             "At least one purchase sat well below the normal acquisition band "
@@ -1307,7 +1307,7 @@ def _peer_lines(owner: OwnerDiagnosis, th: CommercialThresholds) -> list[str]:
              else "every other customer on record")
     return [f"This quote is consistent with this account's own history, and "
             f"that whole history sits below what {peer.customer_count} of "
-            f"{scope} pay — a median of {th.money(peer.stats.median)}. That is "
+            f"{scope} pay — a median of {th.rate(peer.stats.median)}. That is "
             f"an account-level pricing question, not a question about this "
             f"quote, and it is not shown to the salesperson."]
 
@@ -1348,16 +1348,16 @@ def _range_words(low, high, th: CommercialThresholds) -> str:
     if low is None or high is None:
         return "an unknown range"
     if low == high:
-        return th.money(low)
-    return f"{th.money(low)} and {th.money(high)}"
+        return th.rate(low)
+    return f"{th.rate(low)} and {th.rate(high)}"
 
 
 def _range(low, high, th: CommercialThresholds) -> str:
     if low is None or high is None:
         return "—"
     if low == high:
-        return th.money(low)
-    return f"{th.money(low)} – {th.money(high)}"
+        return th.rate(low)
+    return f"{th.rate(low)} – {th.rate(high)}"
 
 
 def _evidence_detail(total: int, recent: int) -> str:

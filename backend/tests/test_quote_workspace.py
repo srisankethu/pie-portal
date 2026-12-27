@@ -27,12 +27,15 @@ from sqlalchemy.orm import sessionmaker
 
 import dbsupport
 import piesupport
-from app import quote_workspace
+from app import enquiry, quote_workspace
 from app.db import get_session
 from app.domain import models  # noqa: F401  (populate metadata)
+from app.domain.enums import QuoteLossReason, QuoteOutcomeStatus
 from app.routers import admin, platform_auth, quote
+from app.routers.quote import QuoteBooks, books_for_quote
 from app.seed import SEED_PASSWORD, ensure_org_and_users, provision_organization
-from app.store import Line
+from app.store import Line, Quote, store
+from app.zoho import MockZoho
 
 OWNER = "s.menon@pie.example"
 SALES = "r.nair@pie.example"
@@ -1543,3 +1546,241 @@ def test_a_field_definition_is_refused_with_the_reason(client, owner):
     r = client.put("/api/v1/admin/quote-fields",
                    json={"fields": specs + [{"label": "", "kind": "TEXT"}]}, headers=owner)
     assert r.status_code == 400
+
+
+# ── what the customer's document says besides the lines ──────────────────────
+DETAILS = {"customer_reference": "RFQ-7781", "valid_until": "2027-01-31",
+           "payment_terms": "30 days", "notes": "Prices exclude freight"}
+
+
+class _Books:
+    """A book that keeps what it was asked to write, and takes the details."""
+
+    available = True
+    carries_details = True
+
+    def __init__(self) -> None:
+        self.written: list[dict] = []
+        self._mock = MockZoho()
+
+    def get_item(self, code):
+        return self._mock.get_item(code)
+
+    def create_sales_quotes(self, customer, lines, **said):
+        self.written.append(said)
+        return self._mock.create_sales_quotes(
+            customer, lines, customer_ref=said["customer_ref"], reference=said["reference"])
+
+
+class _PlainBooks(_Books):
+    """One whose writer has no such argument, as the other ERPs' have not."""
+
+    carries_details = False
+
+    def create_sales_quotes(self, customer, lines, *, customer_ref=None, reference=None):
+        return super().create_sales_quotes(customer, lines, customer_ref=customer_ref,
+                                           reference=reference)
+
+
+@pytest.fixture()
+def books(client):
+    def bind(service):
+        client.app.dependency_overrides[books_for_quote] = lambda: QuoteBooks(
+            zoho=service, contact_id="3300000009")
+        return service
+    yield bind
+    client.app.dependency_overrides.pop(books_for_quote, None)
+
+
+def _priced(client, hdr, *lines: Line) -> dict:
+    q = client.post("/api/v1/quotes", json={"customer": "Pitti"}, headers=hdr).json()
+    _seed_lines(client, q["id"], *(lines or (_line("L1"),)))
+    return q
+
+
+def _fill(client, hdr, quote_id: str, **values) -> None:
+    r = client.put(f"/api/v1/quotes/{quote_id}/fields", json={"fields": values}, headers=hdr)
+    assert r.status_code == 200, r.text
+
+
+def _send(client, hdr, quote_id: str) -> dict:
+    return client.post(f"/api/v1/quotes/{quote_id}/estimate", headers=hdr).json()
+
+
+def test_the_details_filled_in_go_on_the_customers_document(client, owner, books):
+    """They were asked for, marked required, and written nowhere but here."""
+    held = books(_Books())
+    q = _priced(client, owner)
+    _fill(client, owner, q["id"], **DETAILS)
+    sent = _send(client, owner, q["id"])
+    assert sent["ok"] is True and sent["warning"] is None, sent
+    said = held.written[-1]["details"]
+    assert said.valid_until == "2027-01-31"
+    assert said.note == ("Customer reference: RFQ-7781\nPayment terms: 30 days"
+                         "\n\nPrices exclude freight")
+    # Ours stays ours: it is how a repeated send is recognised.
+    assert held.written[-1]["reference"] == q["reference"]
+
+
+def test_a_field_the_organization_added_stays_here(client, owner, books):
+    """Nothing says one is for the customer, and "Expected cost" would not be."""
+    held = books(_Books())
+    fields = client.get("/api/v1/admin/quote-fields", headers=owner).json()["fields"]
+    r = client.put("/api/v1/admin/quote-fields", headers=owner, json={"fields": [
+        *fields, {"label": "Expected cost", "kind": "NUMBER", "required": False}]})
+    assert r.status_code == 200, r.text
+    key = next(f["key"] for f in r.json()["fields"] if f["label"] == "Expected cost")
+    q = _priced(client, owner)
+    _fill(client, owner, q["id"], notes="Ex-works", **{key: 412})
+    assert _send(client, owner, q["id"])["ok"] is True
+    assert held.written[-1]["details"].note == "Ex-works"
+
+
+def test_a_book_that_cannot_take_the_details_says_which(client, owner, books):
+    held = books(_PlainBooks())
+    q = _priced(client, owner)
+    _fill(client, owner, q["id"], **DETAILS)
+    sent = _send(client, owner, q["id"])
+    assert sent["ok"] is True and "details" not in held.written[-1]
+    assert sent["warning"].startswith(
+        "Customer reference, Valid until, Payment terms, Notes to the customer "
+        "could not be written")
+    # Not a new document either, then: the one there says the same as it would.
+    _fill(client, owner, q["id"], **{**DETAILS, "payment_terms": "60 days"})
+    assert _send(client, owner, q["id"])["alreadyExisted"] is True
+
+
+def test_a_changed_detail_is_a_change_to_what_was_sent(client, owner, books):
+    books(_Books())
+    q = _priced(client, owner)
+    _fill(client, owner, q["id"], **DETAILS)
+    first = _send(client, owner, q["id"])
+    assert _send(client, owner, q["id"])["alreadyExisted"] is True
+    _fill(client, owner, q["id"], **{**DETAILS, "valid_until": "2027-02-28"})
+    view = client.get(f"/api/v1/quotes/{q['id']}", headers=owner).json()
+    assert view["estimate"]["current"] is False
+    again = _send(client, owner, q["id"])
+    assert (again["revision"], again["superseded"]) == (2, first["documentNumber"])
+
+
+def test_what_a_send_covered_fits_the_column_it_is_kept_in():
+    """The lines were spelled out in it, and a fifth one overflowed the 128
+    characters PostgreSQL holds the column to: the document was in the books and
+    recording it failed."""
+    width = models.QuoteDocument.__table__.c.fingerprint.type.length
+    q = Quote(id="q", customer="Pitti", number="QB-0001",
+              lines=[_line(f"L{i}", price=1234.5 + i) for i in range(200)])
+    assert len(store.priced_fingerprint(q)) <= width
+
+
+def test_a_send_recorded_the_old_way_still_covers_the_quote():
+    """Written before details were part of it, so they cannot make it stale."""
+    q = Quote(id="q", customer="Pitti", number="QB-0001", lines=[_line("L1")])
+    was = "2001174:10:500.0"
+    q.fields = dict(DETAILS)
+    assert store.still_covers(was, q)
+    q.lines[0].quoted = 501.0
+    assert not store.still_covers(was, q)
+
+
+# ── a won quote ──────────────────────────────────────────────────────────────
+def _decide(client, quote_id: str, status: QuoteOutcomeStatus, **why) -> None:
+    from app.commercial import quote_service
+    with client.Maker() as s:
+        quote_service.set_outcome(s, ORG, quote_id=quote_id, status=status,
+                                  user_id=None, **why)
+        s.commit()
+
+
+def test_a_won_quote_is_closed(client, owner, sales):
+    """It could be re-priced and sent again, which put a second document in the
+    books under a win that went on naming the first."""
+    q = _priced(client, sales)
+    assert _send(client, sales, q["id"])["ok"] is True
+    _decide(client, q["id"], QuoteOutcomeStatus.WON)
+
+    at = f"/api/v1/quotes/{q['id']}"
+    for hdr in (sales, owner):
+        for refused in (
+                client.post(f"{at}/lines/L1/price", json={"price": 400}, headers=hdr),
+                client.delete(f"{at}/lines/L1", headers=hdr),
+                client.put(f"{at}/fields", json={"fields": DETAILS}, headers=hdr),
+                client.post(f"{at}/estimate", headers=hdr),
+                client.post(f"{at}/mark-sent", headers=hdr)):
+            assert refused.status_code == 409, refused.text
+            assert f"{q['number']} was won" in refused.json()["detail"]
+        view = client.get(at, headers=hdr).json()
+        assert view["canEdit"] is False and q["number"] in view["closed"]
+        listed = next(r for r in client.get("/api/v1/quotes", headers=hdr).json()["quotes"]
+                      if r["id"] == q["id"])
+        assert listed["canEdit"] is False
+
+    # Who looks after the account is not part of what the customer accepted.
+    handed = client.put(f"{at}/owner", json={"user_id": "usr_owner"}, headers=sales)
+    assert handed.status_code == 200, handed.text
+
+
+def test_a_lost_quote_can_still_be_worked(client, owner):
+    q = _priced(client, owner)
+    assert _send(client, owner, q["id"])["ok"] is True
+    _decide(client, q["id"], QuoteOutcomeStatus.LOST,
+            loss_reason=QuoteLossReason.PRICE)
+    r = client.post(f"/api/v1/quotes/{q['id']}/lines/L1/price", json={"price": 450},
+                    headers=owner)
+    assert r.status_code == 200, r.text
+    assert (r.json()["canEdit"], r.json()["closed"]) == (True, None)
+
+
+# ── what only the API could ask for ──────────────────────────────────────────
+def test_a_quote_with_nothing_on_it_is_not_sent(client, owner):
+    q = client.post("/api/v1/quotes", json={"customer": "Pitti"}, headers=owner).json()
+    for how in ("estimate", "mark-sent"):
+        r = client.post(f"/api/v1/quotes/{q['id']}/{how}", headers=owner).json()
+        assert r["ok"] is False and "at least one line" in r["message"], r
+    with client.Maker() as s:
+        assert s.query(models.QuoteDocument).filter_by(quote_id=q["id"]).count() == 0
+
+
+@pytest.mark.parametrize("value", ["NaN", "Infinity", "1e999"])
+def test_a_number_that_is_not_one_is_refused(client, owner, value):
+    q = _priced(client, owner)
+    at = f"/api/v1/quotes/{q['id']}"
+    as_json = {**owner, "content-type": "application/json"}
+    for url, body in ((f"{at}/lines/L1/price", '{"price": %s}'),
+                      (f"{at}/lines/L1/quantity", '{"quantity": %s}'),
+                      (f"{at}/lines/L1/cost", '{"cost": %s}'),
+                      (f"{at}/discount", '{"lineIds": ["L1"], "percent": %s}')):
+        r = client.post(url, content=body % value, headers=as_json)
+        assert r.status_code == 400, (url, r.text)
+
+
+def test_a_colleagues_unsaved_form_is_not_there_to_read(client, owner, sales):
+    form = client.post("/api/v1/quotes/form", json={"customer": "Pitti"},
+                       headers=sales).json()["id"]
+    with client.Maker() as s:
+        q = quote_workspace.load(s, ORG, form, user_id="usr_sales")
+        q.lines.append(_line("L1"))
+        quote_workspace.save(s, q, "usr_sales")
+        s.commit()
+    for read in ("", "/lines/L1/options", "/item-search?q=CNMG"):
+        assert client.get(f"/api/v1/quotes/{form}{read}", headers=sales).status_code == 200
+        assert client.get(f"/api/v1/quotes/{form}{read}", headers=owner).status_code == 404
+
+
+def test_the_enquiry_follows_the_form_into_the_quote(client, owner):
+    """Saving a form gives it a new id and drops the old, so what was read on it
+    was filed under a quote nobody could open."""
+    form = client.post("/api/v1/quotes/form", json={"customer": "Pitti"},
+                       headers=owner).json()["id"]
+    refs = [f"quote:{form}", f"quote:{form} doc:9", f"quote:{form}0", f"mail:{form}"]
+    with client.Maker() as s:
+        for ref in refs:
+            enquiry.capture(s, ORG, raw_text="10 nos", channel="EMAIL", source_ref=ref)
+        enquiry.capture(s, "org_rival", raw_text="10 nos", channel="EMAIL", source_ref=refs[0])
+        s.commit()
+    saved = client.post(f"/api/v1/quotes/form/{form}/save", headers=owner).json()["id"]
+    assert saved != form
+    with client.Maker() as s:
+        held = {(r.organization_id, r.source_ref) for r in s.query(models.InboundLine)}
+    assert held == {(ORG, f"quote:{saved}"), (ORG, f"quote:{saved} doc:9"),
+                    (ORG, refs[2]), (ORG, refs[3]), ("org_rival", refs[0])}

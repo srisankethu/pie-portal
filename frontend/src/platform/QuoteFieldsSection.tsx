@@ -117,7 +117,9 @@ export function QuoteFieldsSection({ token, canManage }: { token: string; canMan
         tip="What every quote carries besides its lines. A required field stops the send until it is answered; the list shows which quotes are waiting on one."
         sub={<>
           The details the Quote Builder asks for on every quote, in this order.
-          Switch on <b>required</b> to stop a quote being sent without it. Owner only.
+          Switch on <b>required</b> to stop a quote being sent without it. The
+          details that came with the app are written on the quote the customer
+          gets; a field you add stays in this app. Owner only.
         </>}
         // Said once, at the top, rather than left for somebody to infer from
         // every control being greyed out. A manager reads this list; only an

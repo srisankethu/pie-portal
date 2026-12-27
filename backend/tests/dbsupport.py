@@ -189,3 +189,17 @@ def _fresh_postgres():
         conn.execute(text("SET LOCAL lock_timeout = '10s'"))
         conn.execute(text(_truncate_sql))
     return _pg_engine
+
+
+def a_quote(session, organization_id: str, quote_id: str) -> None:
+    """A saved quote by that id and nothing else, for a test about its outcome.
+
+    An outcome is recorded on a quote that is there; one test file invented the
+    ids it recorded on, which is what the endpoint now refuses.
+    """
+    n = session.query(models.QuoteDraft).filter_by(
+        organization_id=organization_id).count() + 1
+    session.add(models.QuoteDraft(
+        quote_id=quote_id, organization_id=organization_id, number=f"QB-{n:04d}",
+        sequence=n, reference=f"QB-{n:04d}-{quote_id}", customer_name="", lines=[], fields={}))
+    session.commit()

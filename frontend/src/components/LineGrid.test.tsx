@@ -309,6 +309,34 @@ describe("on a phone", () => {
   });
 });
 
+describe("a rate in paise", () => {
+  const cheap = (mgmt: boolean) => {
+    const p = props(mgmt);
+    return { ...p, lines: [{ ...p.lines[0], quoted: 12.4, recommended: 12.49, lineTotal: 124 }] };
+  };
+
+  it("is shown as it is quoted, so it multiplies out to the line total", async () => {
+    const { container } = render(<LineGrid {...cheap(false)} />);
+    await screen.findByText("₹12.40");
+    expect(container.textContent).toContain("rec ₹12.49");
+    expect(container.textContent).toContain("₹124");
+  });
+
+  it.each([
+    ["Rs. 450", 450], ["Rs.450/-", 450], ["INR 1,200.50", 1200.5], ["₹ 1200", 1200],
+    ["$.45", 0.45], ["0.45", 0.45], ["450 per 10 pcs", 450], ["Rs. -5", -5],
+  ])("reads %s as %d", (typed, rate) => {
+    pretendViewportIs(412);
+    const onSetPrice = vi.fn();
+    render(<LineGrid {...cheap(false)} onSetPrice={onSetPrice} />);
+    const field = screen.getByLabelText("Quoted rate for CNMG120408");
+    fireEvent.focus(field);
+    fireEvent.change(field, { target: { value: typed } });
+    fireEvent.blur(field);
+    expect(onSetPrice).toHaveBeenCalledExactlyOnceWith("l1", rate);
+  });
+});
+
 describe("correcting a quantity", () => {
   const field = () => screen.getByLabelText("Quantity for CNMG120408");
   const type = (value: string) => {

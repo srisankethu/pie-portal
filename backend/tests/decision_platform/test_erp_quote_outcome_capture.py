@@ -21,6 +21,8 @@ from datetime import date
 
 import pytest
 
+import dbsupport
+
 from app.config import settings
 from app.domain import models
 from app.domain.enums import SELECTABLE_LOSS_REASONS
@@ -59,6 +61,7 @@ def book(session):
     session.add(models.Customer(customer_id="c2", organization_id=ORG,
                                 external_id="c2", name="Beta Works",
                                 assigned_user_id="usr_manager"))
+    dbsupport.a_quote(session, ORG, "q1-1")
     for ref in ("est-1", "est-9"):
         session.add(models.QuoteDoc(
             organization_id=ORG, connector="zoho", connection_id="conn-a",

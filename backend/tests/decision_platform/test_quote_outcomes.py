@@ -740,7 +740,7 @@ def test_a_quote_awaiting_an_answer_is_listed_but_counted_nowhere(client):
     Counting it as one would turn the win rate into a measure of how fast
     customers reply.
     """
-    _outcome(client, MANAGER, "pending", "SENT", customer="Acme Engineering")
+    _outcome(client, MANAGER, _raised(client, "pending"), "SENT", customer="Acme Engineering")
     body = client.get("/api/v1/insight/quote-outcomes",
                       headers=_hdr(client, MANAGER)).json()
     assert body["decided"] == 11
@@ -772,6 +772,12 @@ def test_a_quote_lands_under_its_principal_and_its_product_line(client):
 
 
 # ── recording the reason ────────────────────────────────────────────────────
+def _raised(c, quote_id: str) -> str:
+    with c.Maker() as s:
+        dbsupport.a_quote(s, ORG, quote_id)
+    return quote_id
+
+
 def _outcome(c, email, quote_id, status, **body):
     return c.post("/api/v1/quote-intelligence/outcome",
                   json={"quote_id": quote_id, "status": status, **body},
@@ -779,7 +785,7 @@ def _outcome(c, email, quote_id, status, **body):
 
 
 def test_a_quote_cannot_be_marked_lost_without_saying_why(client):
-    _outcome(client, MANAGER, "new1", "SENT")
+    _outcome(client, MANAGER, _raised(client, "new1"), "SENT")
     r = _outcome(client, MANAGER, "new1", "LOST")
     assert r.status_code == 422
     assert "reason" in r.json()["detail"].lower()
@@ -791,7 +797,7 @@ def test_a_quote_cannot_be_marked_lost_without_saying_why(client):
 
 
 def test_the_recorded_reason_reaches_the_analysis(client):
-    _outcome(client, MANAGER, "new2", "SENT", customer="Acme Engineering")
+    _outcome(client, MANAGER, _raised(client, "new2"), "SENT", customer="Acme Engineering")
     r = _outcome(client, MANAGER, "new2", "LOST", customer="Acme Engineering",
                  loss_reason="DELIVERY", note="Six weeks, they needed two")
     assert r.status_code == 200
@@ -810,7 +816,7 @@ def test_a_won_quote_cannot_carry_a_loss_reason(client):
     and refusing would break the case main wrote it for: a form that still
     holds a reason from an earlier attempt, switched to WON before sending.
     """
-    _outcome(client, MANAGER, "new3", "SENT")
+    _outcome(client, MANAGER, _raised(client, "new3"), "SENT")
     r = _outcome(client, MANAGER, "new3", "WON", loss_reason="PRICE")
     assert r.status_code == 200
     assert r.json()["loss_reason"] is None
@@ -819,7 +825,7 @@ def test_a_won_quote_cannot_carry_a_loss_reason(client):
 def test_a_mistyped_reason_can_be_corrected_without_touching_the_snapshot(client):
     """The outcome is mutable because it is learned late; the priced snapshot
     is not, and correcting one must not rewrite the other."""
-    _outcome(client, MANAGER, "new4", "SENT")
+    _outcome(client, MANAGER, _raised(client, "new4"), "SENT")
     _outcome(client, MANAGER, "new4", "LOST", loss_reason="PRICE")
     r = _outcome(client, MANAGER, "new4", "LOST", loss_reason="COMPETITOR")
     assert r.status_code == 200 and r.json()["loss_reason"] == "COMPETITOR"

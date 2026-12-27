@@ -779,6 +779,68 @@ def latest_per_line(
     return latest
 
 
+def lines_as_sent(session: Session, org: str,
+                  quote_ids: Iterable[str]) -> dict[str, list[models.QuoteDecision]]:
+    """The lines the customer was last sent, per quote: what it is worth.
+
+    A send records every line on the quote and then the document. So the lines
+    of a send are the ones recorded just before its document, as many as the
+    document holds. ``latest_per_line`` cannot answer this: a line the customer
+    asked to have dropped is still the last word on *itself*, and it went on
+    being counted in the value of the quote they accepted without it. Nor is a
+    price tried after the send one they were ever asked to pay.
+
+    A quote with no document behind it, recorded before sends were kept, is
+    answered with ``latest_per_line``, which is all there is.
+    """
+    ids = {q for q in quote_ids if q}
+    if not ids:
+        return {}
+    trail: dict[str, list[models.QuoteDecision]] = defaultdict(list)
+    for row in session.scalars(
+            select(models.QuoteDecision)
+            .where(models.QuoteDecision.organization_id == org,
+                   models.QuoteDecision.quote_id.in_(ids))
+            .order_by(models.QuoteDecision.created_at,
+                      models.QuoteDecision.quote_decision_id)):
+        trail[row.quote_id].append(row)
+    documents: dict[str, list[models.QuoteDocument]] = defaultdict(list)
+    for doc in session.scalars(
+            select(models.QuoteDocument)
+            .where(models.QuoteDocument.organization_id == org,
+                   models.QuoteDocument.quote_id.in_(ids))
+            .order_by(models.QuoteDocument.written_at.desc(),
+                      models.QuoteDocument.quote_document_id.desc())):
+        documents[doc.quote_id].append(doc)
+    return {quote_id: (_recorded_with(rows, documents.get(quote_id, []))
+                       or list(latest_per_line(rows).values()))
+            for quote_id, rows in trail.items()}
+
+
+def _recorded_with(rows: list[models.QuoteDecision],
+                   documents: list[models.QuoteDocument]) -> list[models.QuoteDecision]:
+    """Of ``rows`` (oldest first), those of the send that wrote the newest
+    confirmed document."""
+    newest = next((d for d in documents
+                   if d.write_state == QuoteDocumentWriteState.WRITTEN.value), None)
+    if newest is None:
+        return []
+    sent_at = clock.aware(newest.written_at)
+    if newest.already_existed:
+        # The source already held it: an earlier press landed it and lost the
+        # reply, so what it holds is what that press sent.
+        sent_at = min(clock.aware(d.written_at) for d in documents
+                      if d.reference == newest.reference)
+    lines: dict[str, models.QuoteDecision] = {}
+    for row in reversed(rows):
+        if clock.aware(row.created_at) > sent_at:
+            continue
+        if row.quote_line_id in lines or len(lines) == newest.line_count:
+            break
+        lines[row.quote_line_id] = row
+    return list(reversed(lines.values()))
+
+
 def snapshots_for_quote(session: Session, org: str, quote_id: str) -> list[models.QuoteDecision]:
     return list(session.scalars(
         select(models.QuoteDecision)
@@ -1495,6 +1557,13 @@ def records_for_rows(session: Session, org: str,
     for r in erp_only:
         out[r.quote_outcome_id] = decide(r, erp_by_row.get(r.quote_outcome_id))
     return out
+
+
+def is_won(session: Session, org: str, quote_id: str) -> bool:
+    """Whether the outcome of record is that the customer took this quote."""
+    row = get_outcome(session, org, quote_id)
+    return row is not None and (
+        outcomes_of_record(session, org, [row])[quote_id].status is QuoteOutcomeStatus.WON)
 
 
 def erp_outcomes_of_record(session: Session, org: str,

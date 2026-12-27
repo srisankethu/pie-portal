@@ -169,7 +169,7 @@ function quote(over: Partial<Quote> = {}): Quote {
     lines: [line()], summary: { subtotal: 10000, tax: 1800, taxLabel: "GST",
       taxRate: 0.18, taxBasis: { known: 1, assumed: 0, defaultRate: 0.18 },
       grand: 11800, total: 1, unpriced: 0, atListPrice: 0 },
-    filterCounts: {}, missingFields: [], canEdit: true,
+    filterCounts: {}, missingFields: [], canEdit: true, closed: null,
     system: "zoho", systemLabel: "Zoho Books", systemShort: "Zoho",
     documentTerm: "estimate", booksLive: true,
     ...over,

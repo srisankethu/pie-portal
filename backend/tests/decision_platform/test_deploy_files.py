@@ -52,6 +52,17 @@ def test_the_rest_of_the_template_is_read_by_the_stack_itself():
     assert {n for n in _documented() if f"${{{n}:" not in text} == set()
 
 
+def test_a_redeploy_rebuilds_the_catalogues_its_new_disk_has_lost():
+    """No volume holds them and the image cannot: each is decoded from price
+    lists in the database. So start-up is what brings them back, here and in
+    the hosted recipe, unless the operator turns it off."""
+    api = COMPOSE["services"]["api"]
+    assert "volumes" not in api
+    assert api["environment"]["AUTO_BUILD_CATALOG"] == "${AUTO_BUILD_CATALOG:-1}"
+    hosted = (REPO / "docs" / "hosting-free-tier.md").read_text(encoding="utf-8")
+    assert not re.search(r"^\s*AUTO_BUILD_CATALOG=0", hosted, re.MULTILINE)
+
+
 def test_the_image_holds_every_file_the_release_step_runs():
     script = (REPO / "deploy" / "release.sh").read_text(encoding="utf-8")
     runs = set(re.findall(r"^python \.\./(deploy/\S+)", script, re.MULTILINE))

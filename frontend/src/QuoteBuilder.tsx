@@ -176,6 +176,19 @@ function passesFilter(l: Line, f: string, flagged: Set<string>): boolean {
   }
 }
 
+/** Which of two answers about a quote is the one to show.
+ *
+ *  Every change answers with the whole quote, and two changes made together can
+ *  answer in the other order: a price is quick and a product waits for the
+ *  books. Shown as they arrive, the older one takes the newer one's edit back off
+ *  the screen — still saved, and looking lost. An answer about a *different*
+ *  quote is somebody's last click before they opened this one. */
+export function laterAnswer(shown: Quote, next: Quote): Quote {
+  if (next.id !== shown.id) return shown;
+  const at = (q: Quote) => (q.changedAt ? Date.parse(q.changedAt) : NaN);
+  return at(next) < at(shown) ? shown : next;
+}
+
 export default function QuoteBuilder({ session }: { session: PlatformSession }) {
   const t = session.token;
   // Mirrors the server, which omits cost and margin for a salesperson rather
@@ -187,7 +200,11 @@ export default function QuoteBuilder({ session }: { session: PlatformSession }) 
   // whichever desk follows the link — there is no other source.
   const { id } = useParams<{ id: string }>();
 
-  const [quote, setQuote] = useState<Quote | null>(null);
+  // `openQuote` puts a quote on the screen; `setQuote` is for what comes back
+  // from a change to it, which may not be the latest word — see `laterAnswer`.
+  const [quote, openQuote] = useState<Quote | null>(null);
+  const setQuote = useCallback((next: Quote) =>
+    openQuote((shown) => (shown ? laterAnswer(shown, next) : next)), []);
   // Why the draft could not be opened: it was removed, or it is not this
   // organization's, or the request failed. Held so the screen can say so
   // and offer the way back, rather than sitting on skeletons.
@@ -260,10 +277,10 @@ export default function QuoteBuilder({ session }: { session: PlatformSession }) 
       return;
     }
     let cancelled = false;
-    setQuote(null);
+    openQuote(null);
     setLoadError(null);
     api.getQuote(t, id)
-      .then((q) => { if (!cancelled) setQuote(q); })
+      .then((q) => { if (!cancelled) openQuote(q); })
       .catch((e) => { if (!cancelled) setLoadError((e as Error).message); });
     return () => { cancelled = true; };
   }, [id, t, navigate]);
@@ -369,7 +386,7 @@ export default function QuoteBuilder({ session }: { session: PlatformSession }) 
   const doSaveQuote = () =>
     guard(async () => {
       const q = await api.saveQuote(t, quote!.id);
-      setQuote(q);
+      openQuote(q);
       navigate(pathFor("quotes", q.id), { replace: true });
       flash(`Saved as ${q.number}`, "success");
     });
@@ -521,6 +538,11 @@ export default function QuoteBuilder({ session }: { session: PlatformSession }) 
       return await fn();
     } catch (e) {
       flash((e as Error).message);
+      // Refused because the quote had moved on: "check it as it stands now" is
+      // only an instruction somebody can follow if that is what is on screen.
+      if ((e as { status?: number }).status === 409) {
+        await api.getQuote(t, quote!.id).then(setQuote, () => {});
+      }
     } finally {
       setBusy(false);
     }

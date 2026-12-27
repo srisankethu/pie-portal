@@ -31,6 +31,7 @@ from decimal import Decimal
 from typing import TYPE_CHECKING, Any, Iterable, Mapping, Optional
 
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from . import clock
@@ -73,8 +74,14 @@ def get_policy(session: Session, org: str) -> models.OrgPolicy:
     policy = session.get(models.OrgPolicy, org)
     if policy is None:
         policy = models.OrgPolicy(organization_id=org)
-        session.add(policy)
-        session.flush()
+        try:
+            with session.begin_nested():
+                session.add(policy)
+                session.flush()
+        except IntegrityError:
+            # Another request read it first, in the same moment: a new
+            # organization's first screen asks for several things at once.
+            policy = session.get(models.OrgPolicy, org)
     return policy
 
 

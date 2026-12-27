@@ -29,6 +29,7 @@ column and the readiness is a predicate over rows, which is all §1 asks.
 """
 from __future__ import annotations
 
+import json
 import logging
 import uuid
 from datetime import timedelta
@@ -36,11 +37,11 @@ from decimal import Decimal
 from types import SimpleNamespace
 from typing import Any, Iterable, Optional
 
-from sqlalchemy import func, select
+from sqlalchemy import func, inspect, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from . import approvals, clock, memberships, quote_fields
+from . import approvals, clock, memberships, quote_fields, quote_merge
 from .commercial import quote_service
 from .commercial.config import CommercialThresholds
 from .commercial.policy import load_for_org
@@ -187,18 +188,71 @@ def load(session: Session, org: str, quote_id: str,
     tenant check alone, which is the rule a saved quote has always had.
     """
     row = _row(session, org, quote_id)
-    if row is not None:
-        return _to_quote(row, load_for_org(session, org))
-    form = _form_row(session, org, quote_id, user_id)
-    return None if form is None else _to_unsaved(form, load_for_org(session, org))
+    form = None if row is not None else _form_row(session, org, quote_id, user_id)
+    if row is None and form is None:
+        return None
+    th = load_for_org(session, org)
+    quote = _to_quote(row, th) if row is not None else _to_unsaved(form, th)
+    quote.base = snapshot(quote)
+    return quote
+
+
+def snapshot(quote: Quote) -> dict[str, Any]:
+    """Everything a request can change on a quote, as a value of its own.
+
+    Through JSON because that is what the row does to it: a tuple comes back a
+    list, and a copy that kept the tuple would read as a change nobody made.
+    """
+    return json.loads(json.dumps({
+        "customerId": quote.customerId or None, "customer": quote.customer,
+        "ownerId": quote.ownerId, "fields": quote.fields,
+        "lines": quote.lines_state()}))
+
+
+def _for_update(session: Session, model: Any, key: str) -> None:
+    """Hold this row until the request ends, and read it as it stands now.
+
+    The session has usually read it already and would go on answering with that
+    copy, so the read is a fresh one. SQLite has no row lock and ignores the
+    clause; an update that changes nothing takes its write lock instead, which
+    is the same promise — nobody writes between the read and the save.
+    """
+    if session.get_bind().dialect.name == "sqlite":
+        session.execute(
+            update(model).where(inspect(model).primary_key[0] == key)
+            .values(updated_at=model.updated_at)
+            .execution_options(synchronize_session=False))
+    session.get(model, key, populate_existing=True, with_for_update=True)
+
+
+def _reconcile(quote: Quote, current: Quote) -> None:
+    """Bring in whatever was saved to this quote since the request read it.
+
+    ``current`` is the row as it is now, held. The locks are taken here and not
+    when the quote is loaded, because between the two a request may spend
+    seconds with somebody's live books, and a price typed meanwhile should not
+    have to wait for that. See ``quote_merge`` for what the two are allowed to
+    disagree about.
+    """
+    if quote.base is None:
+        return                       # built here rather than read from a row
+    mine = snapshot(quote)
+    merged = quote_merge.merge(quote.base, mine, snapshot(current))
+    if merged != mine:
+        quote.customerId, quote.customer = merged["customerId"], merged["customer"]
+        quote.ownerId, quote.fields = merged["ownerId"], merged["fields"]
+        quote.lines = [Line.from_state(state) for state in merged["lines"]]
+    quote.base = merged
 
 
 def save(session: Session, quote: Quote, user_id: Optional[str]) -> None:
-    """Write the working object back over its row.
+    """Write the working object back to its row, beside whatever else was saved.
 
     Every mutation endpoint ends here. The lines go back whole — cost and
-    all, see ``Line.to_state`` — and the quote-level fields that can change
-    after creation (the customer, and nothing else today) go with them.
+    all, see ``Line.to_state`` — with the quote-level facts that can change
+    after creation, and first with any change somebody else saved while this
+    request was working (``_reconcile``). Raises ``quote_merge.EditConflict``
+    where both changed the same thing.
 
     An unsaved form is written back to its own table, which is the one thing
     that makes editing one safe: the work survives a reload and a colleague's
@@ -207,6 +261,7 @@ def save(session: Session, quote: Quote, user_id: Optional[str]) -> None:
     if not quote.saved:
         _save_form(session, quote, user_id)
         return
+    _for_update(session, models.QuoteDraft, quote.id)
     row = _row(session, quote.organizationId, quote.id)
     if row is None:
         # The draft was deleted underneath this request. Nothing to write to,
@@ -214,6 +269,12 @@ def save(session: Session, quote: Quote, user_id: Optional[str]) -> None:
         # kind of helpful.
         log.warning("quote %s vanished before it could be saved", quote.id)
         return
+    _reconcile(quote, _to_quote(row, quote.thresholds))
+    _write(session, row, quote, user_id)
+
+
+def _write(session: Session, row: models.QuoteDraft, quote: Quote,
+           user_id: Optional[str]) -> None:
     now = clock.now()
     row.customer_id = quote.customerId or None
     row.customer_name = quote.customer
@@ -222,20 +283,34 @@ def save(session: Session, quote: Quote, user_id: Optional[str]) -> None:
     row.salesperson_id = quote.ownerId
     row.updated_by_user_id = user_id
     row.updated_at = now
-    quote.savedAt = clock.iso(now)
+    quote.savedAt = quote.changedAt = clock.iso(now)
     session.flush()
 
 
 def _save_form(session: Session, quote: Quote, user_id: Optional[str]) -> None:
+    _for_update(session, models.QuoteFormDraft, quote.id)
     row = _form_row(session, quote.organizationId, quote.id, user_id)
     if row is None:
-        log.warning("form %s vanished before it could be written", quote.id)
+        # Saved as a quote while this was working — somebody typed a price and
+        # pressed Save quote. The price belongs on the quote it became.
+        done = _promoted(session, quote.organizationId, quote.id)
+        if done is None:
+            log.warning("form %s vanished before it could be written", quote.id)
+            return
+        _for_update(session, models.QuoteDraft, done.quote_id)
+        became = _to_quote(done, quote.thresholds)
+        _reconcile(quote, became)
+        quote.id, quote.number, quote.reference = became.id, became.number, became.reference
+        quote.saved = True
+        _write(session, done, quote, user_id)
         return
+    _reconcile(quote, _to_unsaved(row, quote.thresholds))
     row.customer_id = quote.customerId or None
     row.customer_name = quote.customer
     row.lines = quote.lines_state()
     row.fields = dict(quote.fields)
     row.updated_at = clock.now()
+    quote.changedAt = clock.iso(row.updated_at)
     # `savedAt` stays None. It means "when the server last wrote this quote's
     # row", and the chip that reads it says "Saved 10:42" — which is exactly
     # what an unsaved form must not claim.
@@ -339,7 +414,7 @@ def _to_quote(row: models.QuoteDraft, th: CommercialThresholds) -> Quote:
         organizationId=row.organization_id, connectionId=row.connection_id,
         customerId=row.customer_id or None, reference=row.reference or "",
         lines=[Line.from_state(state) for state in (row.lines or [])],
-        savedAt=clock.iso(row.updated_at),
+        savedAt=clock.iso(row.updated_at), changedAt=clock.iso(row.updated_at),
         ownerId=row.salesperson_id, fields=dict(row.fields or {}),
         saved=True,
         revisionOf=_pointer(row.source_erp_connection_id, row.source_erp_quote_ref))
@@ -437,6 +512,9 @@ def save_form(session: Session, org: str, form_id: str,
     Raises ``FormNotFound`` when the form is neither open nor already saved —
     the caller turns that into a 404.
     """
+    # Held first, so a price still being written to the form is on it before the
+    # form is copied, and a second Save waits here for the first to finish.
+    _for_update(session, models.QuoteFormDraft, form_id)
     already = _promoted(session, org, form_id)
     if already is not None:
         return _to_quote(already, load_for_org(session, org))
@@ -509,7 +587,7 @@ def _to_unsaved(row: models.QuoteFormDraft, th: CommercialThresholds) -> Quote:
         organizationId=row.organization_id, connectionId=row.connection_id,
         customerId=row.customer_id or None, reference="",
         lines=[Line.from_state(state) for state in (row.lines or [])],
-        savedAt=None, ownerId=row.owner_user_id,
+        savedAt=None, changedAt=clock.iso(row.updated_at), ownerId=row.owner_user_id,
         fields=dict(row.fields or {}), saved=False,
         revisionOf=_pointer(row.source_erp_connection_id, row.source_erp_quote_ref))
 

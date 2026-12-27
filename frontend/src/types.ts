@@ -522,6 +522,9 @@ export interface Quote {
    *  through before it is answered, so this is also "when it was last
    *  changed" — there is no separate save. */
   savedAt: string | null;
+  /** When its row last changed, saved quote or open form alike. What orders two
+   *  answers about one quote that arrived the other way round. */
+  changedAt?: string | null;
   /** Which system this quote is bound to, in that system's own words —
    *  `system` is the connector key, `systemLabel` its full name ("Zoho Books",
    *  "Dynamics 365 Business Central"), `systemShort` the same at the width a

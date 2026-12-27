@@ -1263,6 +1263,13 @@ no listing because it is not a quote. "New quote" from inside the builder opens
 another form; where the one already open is unsaved it is discarded first, with
 the same question Cancel asks. A blank form left untouched for a day is swept up
 the next time that person opens one — a form with anything in it never is.
+
+**Two changes at once.** A save compares the quote as the request read it with
+the quote as it stands (`quote_merge`), so changes to different lines — or to
+different facts about one line — are both kept, however long either took. Where
+both changed the same thing, or one moved a line to another product while the
+other priced it, the second is refused with a 409 naming the line, nothing of it
+is written, and the screen re-reads the quote.
 ---
 
 ## 8. The outcome and value loop

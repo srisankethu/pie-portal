@@ -319,14 +319,18 @@ else
     # queue. Here each session is a real connection — so this is the only place
     # the concurrency test in test_queue_operations is not skipped.
     #
-    # Only the messaging suites, not the whole backend: `docs/postgres.md` has
+    # Two people editing one quote, for the same reason: the save holds the row,
+    # and only a second connection can find out whether it does.
+    #
+    # Only these suites, not the whole backend: `docs/postgres.md` has
     # the loop for running everything on Postgres, and adding four minutes to
     # every gate run is how a gate stops being run.
-    run_sh "queue behaves on Postgres, concurrent claim included" \
+    run_sh "queue and quote edits behave on Postgres, concurrent ones included" \
       "cd backend && PIE_TEST_DATABASE_URL='$PG_URL' $PY -m pytest -q \
          tests/decision_platform/test_message_queue.py \
-         tests/decision_platform/test_queue_operations.py" \
-      "queue suites on Postgres"
+         tests/decision_platform/test_queue_operations.py \
+         tests/test_quote_concurrent_edits.py" \
+      "queue or quote-edit suites on Postgres"
   fi
 
   # ── 8. The documented backup, actually performed ───────────────────────────

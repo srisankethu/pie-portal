@@ -18,6 +18,8 @@ was missing, which looks exactly like the feature not working.
 from __future__ import annotations
 
 import logging
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any, Optional
@@ -26,7 +28,8 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from .. import approvals, clock, enquiry, quote_fields, quote_workspace, resolution
+from .. import (approvals, clock, enquiry, quote_fields, quote_merge, quote_workspace,
+                resolution)
 from ..authz import Principal, current_principal, is_demo_org
 from ..commercial import policy as policy_service, quote_service
 from ..commercial.insight import quote_book
@@ -152,8 +155,26 @@ def _saved(session: Session, principal: Principal, q: Quote) -> dict[str, Any]:
     on this desk or a colleague's — reads, so a mutation that answered
     without writing would be a change only the person who made it ever saw.
     """
-    quote_workspace.save(session, q, principal.user_id)
+    with _telling_a_clash():
+        quote_workspace.save(session, q, principal.user_id)
     return _view(session, principal, q)
+
+
+@contextmanager
+def _telling_a_clash() -> Iterator[None]:
+    """A change that met another one on the same spot, as a 409 somebody can act on.
+
+    The request is refused whole — the session rolls back — so what they are told
+    is true: nothing of theirs was saved, and the other change stands.
+    """
+    try:
+        yield
+    except quote_merge.EditConflict as e:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            f"{e} was changed at the same moment, in another window or by a "
+            f"colleague, so this change was not saved. Check it as it stands now "
+            f"and make the change again if it is still right.")
 
 
 @dataclass(frozen=True)
@@ -214,17 +235,21 @@ def books_for_quote(quote_id: str,
     never falls back to a book.
     """
     org = principal.organization_id
-    if settings.quote_books != "live":
-        # The stand-in or the refusing adapter, but the quote's own system's name on what it
-        # writes: a mock-mode send on a Business Central organization used to
-        # be recorded and announced as a Zoho estimate.
-        quote = _get_quote(session, quote_id, org, user_id=principal.user_id)
-        return QuoteBooks(zoho=select_zoho_service(),
-                          system=_quote_connector(session, org, quote))
-
     # `user_id` for the same reason the reads above pass it: where this id is an
     # unsaved form, only its own author has one.
-    quote = _get_quote(session, quote_id, org, user_id=principal.user_id)
+    return _books_of(session, org,
+                     _get_quote(session, quote_id, org, user_id=principal.user_id))
+
+
+def _books_of(session: Session, org: str, quote: Quote) -> QuoteBooks:
+    """``books_for_quote``, for a caller already holding the quote — including one
+    that has just changed whose it is and not yet saved it."""
+    if settings.quote_books != "live":
+        # The stand-in or the refusing adapter, but the quote's own system's
+        # name on what it writes: a mock-mode send on a Business Central
+        # organization used to be recorded and announced as a Zoho estimate.
+        return QuoteBooks(zoho=select_zoho_service(),
+                          system=_quote_connector(session, org, quote))
     if not quote.has_customer:
         # Not an error — a quote starts this way. But there is no set of books
         # to read a price from until somebody says whose quote it is, and the
@@ -478,7 +503,7 @@ def quote_from_erp(body: FromErpRequest,
         customer=customer, customer_id=source.customer_id,
         connection_id=company,
         source_erp={"connection_id": body.connection_id, "ref": body.ref})
-    books = books_for_quote(q.id, principal, session)
+    books = _books_of(session, org, q)
     lines = store.add_rfq(
         q, "", books.zoho,
         _customer_scope(session, principal, q.customer_ref),
@@ -673,8 +698,8 @@ def set_customer(quote_id: str, body: SetCustomerRequest,
 
     Same books binding as every other line mutation: the re-resolution reads
     live price and stock for the *new* customer's company, which is what
-    ``books_for_quote`` resolves from the customer — so the customer is
-    written first and the adapter is chosen after.
+    ``_books_of`` resolves from the customer — so the customer is set on the
+    quote first and the adapter is chosen after.
     """
     q = _get_editable(session, principal, quote_id)
     if not body.customer.strip() and not body.customer_id:
@@ -711,8 +736,7 @@ def set_customer(quote_id: str, body: SetCustomerRequest,
         raise HTTPException(status.HTTP_409_CONFLICT,
                             _customer_fenced_by(q, newest))
     q.customer, q.customerId = body.customer.strip(), body.customer_id or None
-    quote_workspace.save(session, q, principal.user_id)
-    books = books_for_quote(quote_id, principal, session)
+    books = _books_of(session, principal.organization_id, q)
     kept = store.set_customer(q, body.customer, body.customer_id, books.zoho,
                               _customer_scope(session, principal, q.customer_ref),
                               _bands(session, principal),
@@ -754,8 +778,9 @@ def set_owner(quote_id: str, body: SetOwnerRequest,
     q = _get_editable(session, principal, quote_id)
     _needs_saving(q, "be handed to somebody else")
     try:
-        name = quote_workspace.set_owner(session, principal.organization_id, q,
-                                         body.user_id, by_user_id=principal.user_id)
+        with _telling_a_clash():
+            name = quote_workspace.set_owner(session, principal.organization_id, q,
+                                             body.user_id, by_user_id=principal.user_id)
     except LookupError as e:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, str(e))
     out = _view(session, principal, q)

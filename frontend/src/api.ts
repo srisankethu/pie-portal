@@ -81,7 +81,9 @@ async function req<T>(path: string, opts: RequestInit = {}, token?: string): Pro
       if (e instanceof CompanyRequired) throw e;
       /* an unparseable body leaves the status text */
     }
-    throw new Error(detail);
+    // The code travels with the sentence, as it does from ``platform/api``: a
+    // 409 means the quote on screen is not the quote any more.
+    throw Object.assign(new Error(detail), { status: res.status });
   }
   return (await res.json()) as T;
 }

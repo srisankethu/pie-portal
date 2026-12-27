@@ -742,6 +742,14 @@ class Quote:
     #: holds no session to read it with. ``None`` for a quote built outside the
     #: workspace, which is judged under the deployment's defaults.
     thresholds: Optional[pricing.CommercialThresholds] = None
+    #: The quote as this request read it, so the save can tell this request's
+    #: changes from everybody else's (``quote_workspace.save``). ``None`` for a
+    #: quote that was built rather than read, which has nothing to compare with.
+    base: Optional[Dict[str, Any]] = field(default=None, repr=False, compare=False)
+    #: When its row last changed, for a quote and a form alike — ``savedAt`` is
+    #: the desk's word for the first of those only. Two answers about one quote
+    #: can arrive in the other order, and this says which is the later one.
+    changedAt: Optional[str] = None
 
     @property
     def customer_ref(self) -> str:
@@ -836,6 +844,7 @@ class Quote:
             # here, the person has the string to search for in Zoho.
             "reference": self.reference,
             "savedAt": self.savedAt,
+            "changedAt": self.changedAt,
             "ownerId": self.ownerId,
             "fields": dict(self.fields),
             "lines": line_dicts,

@@ -17,7 +17,7 @@ import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { SnackbarProvider } from "notistack";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import QuoteBuilder from "./QuoteBuilder";
+import QuoteBuilder, { laterAnswer } from "./QuoteBuilder";
 import type { PlatformSession, Role } from "./platform/types";
 import type { Line, Quote, QuoteFieldDefinition } from "./types";
 
@@ -26,6 +26,7 @@ const fieldDefinitions = vi.fn();
 const saveQuote = vi.fn();
 const discardQuoteForm = vi.fn();
 const createQuoteForm = vi.fn();
+const confirmReading = vi.fn();
 const navigate = vi.fn();
 
 vi.mock("./api", async () => {
@@ -38,6 +39,7 @@ vi.mock("./api", async () => {
       saveQuote: (...a: unknown[]) => saveQuote(...a),
       discardQuoteForm: (...a: unknown[]) => discardQuoteForm(...a),
       createQuoteForm: (...a: unknown[]) => createQuoteForm(...a),
+      confirmReading: (...a: unknown[]) => confirmReading(...a),
     },
   };
 });
@@ -68,6 +70,7 @@ afterEach(() => {
   saveQuote.mockReset();
   discardQuoteForm.mockReset();
   createQuoteForm.mockReset();
+  confirmReading.mockReset();
   navigate.mockReset();
   vi.unstubAllGlobals();
   // The economics toggle is remembered in `localStorage`, which jsdom keeps for
@@ -163,6 +166,48 @@ function mount(role: Role = "OWNER") {
     </MemoryRouter>,
   );
 }
+
+describe("two answers about one quote", () => {
+  const at = (changedAt: string | null, over: Partial<Quote> = {}) =>
+    quote({ changedAt, ...over });
+
+  it("shows the later one, whichever arrives last", () => {
+    const early = at("2026-09-02T08:00:00.100000+00:00");
+    const late = at("2026-09-02T08:00:00.900000+00:00");
+    expect(laterAnswer(early, late)).toBe(late);
+    expect(laterAnswer(late, early)).toBe(late);
+    // A read of the same row is not older than the write that made it.
+    expect(laterAnswer(late, at(late.changedAt!))).not.toBe(late);
+  });
+
+  it("reads an offset rather than comparing the text of it", () => {
+    const utc = at("2026-09-02T08:00:01+00:00");
+    const ist = at("2026-09-02T13:30:00+05:30");
+    expect(laterAnswer(utc, ist)).toBe(utc);
+  });
+
+  it("does not let another quote's answer onto this one", () => {
+    const here = at("2026-09-02T08:00:00Z");
+    expect(laterAnswer(here, at("2026-09-02T09:00:00Z", { id: "q2" }))).toBe(here);
+  });
+
+  it("shows the quote as it stands after a change that met another", async () => {
+    getQuote.mockResolvedValueOnce(quote({
+      saved: true, changedAt: "2026-09-02T08:00:00Z",
+      lines: [{ ...line(), proposed: true }], filterCounts: { ALL: 1 } }));
+    getQuote.mockResolvedValue(quote({
+      changedAt: "2026-09-02T08:00:05Z", customer: "Beta Works",
+      lines: [line()], filterCounts: { ALL: 1 } }));
+    fieldDefinitions.mockResolvedValue([]);
+    confirmReading.mockRejectedValue(Object.assign(
+      new Error("Line 1 was changed at the same moment"), { status: 409 }));
+    mount();
+
+    fireEvent.click(await screen.findByRole("button", { name: "That is right" }));
+    expect(await screen.findByText(/changed at the same moment/)).toBeInTheDocument();
+    expect(await screen.findByText(/Beta Works/)).toBeInTheDocument();
+  });
+});
 
 describe("opening a quote", () => {
   it("renders the draft once it arrives", async () => {

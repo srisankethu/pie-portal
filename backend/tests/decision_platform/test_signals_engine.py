@@ -19,6 +19,7 @@ from .signal_fixtures import (
     declining_customer,
     dormant_customer,
     margin_deterioration_product,
+    steady_customer,
 )
 
 ORG = "org_pie"
@@ -124,6 +125,22 @@ def test_signals_are_write_once_rerun_adds_new(session):
     session.commit()
     total = session.query(models.Signal).count()
     assert total == first["signals_emitted"] + second["signals_emitted"]
+
+
+def test_every_subject_is_found_withheld_or_cleared(session):
+    """The queue closes a card because its subject is *named* clear, so a
+    detector that let one fall through unsaid would leave that card open."""
+    from app.signals.aggregates import load_snapshot
+    from app.signals.engine import examine_all, thresholds_for_org
+
+    _load_all(session, ORG)
+    _insert(session, ORG, sales=steady_customer())
+    session.commit()
+    examined = examine_all(load_snapshot(session, ORG), thresholds_for_org(session, ORG))
+    assert len(examined) == 4
+    for name, c in examined.items():
+        assert c.considered == len(c.drafts) + len(c.withheld) + len(c.cleared), name
+    assert "c_steady" in run_detectors(session, ORG)["cleared"]["CUSTOMER_DECLINE"]
 
 
 def test_no_data_no_signals(session):

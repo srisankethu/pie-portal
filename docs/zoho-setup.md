@@ -409,7 +409,9 @@ curl -s -X POST localhost:8000/api/v1/internal/decisions/generate -H "Authorizat
 ```
 
 `sync → detectors/run → decisions/generate` is the normal operating cycle; each
-step is idempotent, so re-running is safe.
+step is idempotent, so re-running is safe. Run by hand like this, `generate`
+opens and refreshes decisions but closes none: only a sync hands it what the
+detectors judged clear.
 
 ---
 

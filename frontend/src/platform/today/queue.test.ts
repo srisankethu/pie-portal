@@ -38,11 +38,10 @@ function decision(over: Partial<DecisionDetail> = {}): DecisionDetail {
     interpretation: { status: "OK", title: "Priced below cost three times running",
                       recommendation: "Reprice to ₹545", explanation: "The rate card moved.",
                       caveat: null, should_surface: true, model: "m" },
-    confidence: {}, human_action: null, outcome: null, origin: "STATE",
+    confidence: {}, human_action: null, outcome: null, origin: "SIGNAL",
     impact: { financial: "184200", basis: "twelve months at the current run rate" },
     rationale: null,
-    actions: [{ key: "accept", label: "Reprice to ₹545" },
-              { key: "dismiss", label: "Dismiss" }],
+    actions: [],
     ranking: {}, state_evidence: {}, state: { keys: [], as_of: null },
     ...over,
   };
@@ -110,6 +109,32 @@ describe("this morning, in order", () => {
       decisions: [], unanswered: [],
     });
     expect(q).toHaveLength(0);
+  });
+});
+
+describe("what can be done with a decision", () => {
+  // The server's `actions` are what the situation permits, not how a person
+  // answers it, and are empty for every decision a model read. Buttons taken
+  // from that list were no buttons.
+  it("offers the four answers on a decision a model read", () => {
+    const [item] = buildQueue({ approvals: [], decisions: [decision()], unanswered: [] });
+    expect(item.actions.map((a) => a.key))
+      .toEqual(["accept", "modify", "escalate", "dismiss"]);
+  });
+
+  it("does not offer to accept a recommendation nobody made", () => {
+    const [item] = buildQueue({
+      approvals: [], unanswered: [],
+      decisions: [decision({
+        origin: "STATE",
+        actions: [{ key: "PUSH_TO_PAST_BUYERS", label: "Offer it to past buyers" }],
+        interpretation: { status: "NOT_APPLICABLE", title: null, recommendation: null,
+                          explanation: null, caveat: null, should_surface: true,
+                          model: null },
+      })],
+    });
+    expect(item.actions.map((a) => a.key)).toEqual(["modify", "escalate", "dismiss"]);
+    expect(item.actions[0].label).toBe("Record what you did");
   });
 });
 

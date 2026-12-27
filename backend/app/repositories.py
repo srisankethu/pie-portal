@@ -1639,6 +1639,21 @@ class DecisionRepository:
                       models.Decision.decision_id.desc())
         ).all())
 
+    def latest_for_subject(self, decision_type: str, subject_entity_id: str, *,
+                           origin: str) -> Optional[models.Decision]:
+        """The newest card about one situation, finished or not."""
+        return self.s.scalars(
+            select(models.Decision)
+            .where(
+                models.Decision.organization_id == self.org,
+                models.Decision.origin == origin,
+                models.Decision.decision_type == decision_type,
+                models.Decision.subject_entity_id == subject_entity_id,
+            )
+            .order_by(models.Decision.created_at.desc(),
+                      models.Decision.decision_id.desc())
+        ).first()
+
     def add(self, decision: models.Decision) -> models.Decision:
         assert decision.organization_id == self.org, "cross-org write blocked"
         self.s.add(decision)
@@ -1705,8 +1720,8 @@ class DecisionRepository:
     ) -> models.Decision:
         """Apply a human action and advance the lifecycle (human-driven transitions only).
 
-        Detector-driven transitions (RESOLVED / SUPERSEDED / EXPIRED) are out of
-        Phase 1 scope and are not performed here.
+        Detector-driven transitions (RESOLVED / SUPERSEDED / EXPIRED) are not
+        performed here; the two decision producers own those.
         """
         now = datetime.now(timezone.utc)
         entry = {

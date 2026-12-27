@@ -47,7 +47,8 @@ def examine(snapshot: Snapshot, th: SignalThresholds, as_of: date) -> Coverage:
 
         cost_delta = float((latest.unit_cost - prior.unit_cost) / prior.unit_cost)
         if cost_delta <= th.cost_increase_pct:
-            continue  # judged, and no material cost increase — a clear result
+            out.cleared.append(pid)  # judged, and no material cost increase
+            continue
 
         sales = snapshot.sales_for_product(pid)
         price_before = agg.avg_unit_price_range(sales, None, latest.date)
@@ -59,7 +60,8 @@ def examine(snapshot: Snapshot, th: SignalThresholds, as_of: date) -> Coverage:
         price_change = float((price_after - price_before) / price_before)
         # compressed = price rose materially less than cost
         if price_change >= cost_delta - th.cost_price_lag_points:
-            continue  # judged: price kept pace with cost — a clear result
+            out.cleared.append(pid)  # judged: price kept pace with cost
+            continue
 
         resulting_margin = (float((price_after - latest.unit_cost) / price_after)
                             if price_after > 0 else None)

@@ -43,7 +43,8 @@ def examine(snapshot: Snapshot, th: SignalThresholds, as_of: date) -> Coverage:
             out.withhold(cid, Withholding.CADENCE_NOT_ESTABLISHED)
             continue
         if not cadence.overdue:
-            continue  # judged, and ordering on time
+            out.cleared.append(cid)  # judged, and ordering on time
+            continue
 
         dates = cadence.order_dates
         last_order = dates[-1]

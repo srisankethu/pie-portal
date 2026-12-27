@@ -107,7 +107,8 @@ def run_detectors(session: Session, organization_id: str,
     th = thresholds if thresholds is not None else thresholds_for_org(
         session, organization_id)
     snapshot = load_snapshot(session, organization_id)
-    drafts = compute_drafts(snapshot, th, as_of)
+    examined = examine_all(snapshot, th, as_of)
+    drafts = [d for coverage in examined.values() for d in coverage.drafts]
 
     repo = SignalRepository(session, organization_id)
     counts: dict[str, int] = {}
@@ -126,4 +127,8 @@ def run_detectors(session: Session, organization_id: str,
         "signals_emitted": len(drafts),
         "by_type": counts,
         "signal_ids": ids,
+        # What each detector looked at and found nothing wrong with. The queue
+        # closes cards on this and on nothing weaker: a detector that did not
+        # run, and a subject it withheld for thin evidence, are both absent.
+        "cleared": {name: list(c.cleared) for name, c in examined.items()},
     }

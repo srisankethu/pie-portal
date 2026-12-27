@@ -2,7 +2,7 @@
 injection containment, organization isolation, and endpoint RBAC."""
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import date, timedelta
 
 import pytest
 from fastapi import FastAPI
@@ -254,6 +254,96 @@ def test_a_dismissed_card_stays_dismissed_and_the_situation_returns_once(session
         DecisionService(session, ORG, provider=MockProvider("ok")).generate()
         session.commit()
     assert session.query(models.Decision).filter_by(**situation).count() == 2
+
+
+def _card(session, dtype: str, subject: str) -> models.Decision:
+    return session.query(models.Decision).filter_by(
+        decision_type=dtype, subject_entity_id=subject).one()
+
+
+def _orders_again(session, customer: str) -> None:
+    """The customer places enough to be neither declining nor late."""
+    for n in range(4):
+        session.add(models.SalesTxn(
+            organization_id=ORG, external_ref=f"back-{customer}-{n}",
+            customer_id=customer, product_id="p1", date=date(2026, 7, 1) - timedelta(days=n),
+            qty=200, unit_price=100, line_revenue=20000,
+            source_ref={"system": "zoho", "record_type": "invoice",
+                        "record_id": f"back-{customer}-{n}", "line_id": "l1"}))
+    session.commit()
+
+
+def _cycle(session) -> dict:
+    """The two calls ``execute_analysis`` makes, handed over as it hands them."""
+    detected = run_detectors(session, ORG)
+    report = DecisionService(session, ORG, provider=MockProvider("ok")).generate(detected)
+    session.commit()
+    return report
+
+
+def test_a_card_closes_when_its_customer_starts_buying_again(session):
+    """A salesperson was told to chase a customer who ordered yesterday: the
+    signal table is append-only, so the newest signal goes on saying "quiet"
+    after the detector has looked again and found nothing."""
+    _seed_readmodel(session)
+    _cycle(session)
+    quiet = _card(session, "CUSTOMER_DORMANCY", "c_dormant")
+    assert quiet.status == "OPEN"
+
+    _orders_again(session, "c_dormant")
+    report = _cycle(session)
+    assert report["resolved"] >= 1
+    assert quiet.status == "RESOLVED"
+
+    # And the old signal does not open it, or a copy of it, on a later run —
+    # including one whose detectors did not report.
+    _cycle(session)
+    DecisionService(session, ORG, provider=MockProvider("ok")).generate()
+    session.commit()
+    assert _card(session, "CUSTOMER_DORMANCY", "c_dormant").status == "RESOLVED"
+
+
+def test_a_cleared_card_reopens_when_the_situation_returns(session):
+    """Closed by the platform, not by a person — so there is no answer to keep
+    and nothing to stop the same card coming back the same week."""
+    _seed_readmodel(session)
+    _cycle(session)
+    _orders_again(session, "c_dormant")
+    _cycle(session)
+    assert _card(session, "CUSTOMER_DORMANCY", "c_dormant").status == "RESOLVED"
+
+    session.query(models.SalesTxn).filter(
+        models.SalesTxn.external_ref.like("back-%")).delete()
+    session.commit()
+    _cycle(session)
+    assert _card(session, "CUSTOMER_DORMANCY", "c_dormant").status == "OPEN"
+
+
+def test_a_card_is_never_closed_on_silence(session):
+    """Not reported is not the same as judged clear. A detector that did not
+    run, one that withheld the subject, and an escalation still in front of an
+    approver each leave the card where it is."""
+    _seed_readmodel(session)
+    _cycle(session)
+    quiet = _card(session, "CUSTOMER_DORMANCY", "c_dormant")
+
+    # Too little history left to say what this customer's rhythm is.
+    kept = session.query(models.SalesTxn).filter_by(customer_id="c_dormant").first()
+    session.query(models.SalesTxn).filter(
+        models.SalesTxn.customer_id == "c_dormant",
+        models.SalesTxn.external_ref != kept.external_ref).delete()
+    session.commit()
+    _cycle(session)
+    assert quiet.status == "OPEN"
+
+    _orders_again(session, "c_dormant")
+    DecisionService(session, ORG, provider=MockProvider("ok")).generate()   # no run
+    assert quiet.status == "OPEN"
+
+    quiet.status = "ESCALATED"
+    session.commit()
+    _cycle(session)
+    assert quiet.status == "ESCALATED"
 
 
 def test_a_re_detected_situation_costs_nothing_to_leave_alone(session):

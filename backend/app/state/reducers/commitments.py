@@ -49,6 +49,23 @@ _RECEIVED = {"received"}
 NOT_A_PROMISE = {"draft", "void", "cancelled", "canceled", "rejected"}
 
 
+_PAISE = Decimal("0.01")
+
+
+def _share_to_come(pending: Optional[Decimal],
+                   ordered: Optional[Decimal]) -> Optional[Decimal]:
+    """How much of an open purchase order has still to arrive, 0 to 1.
+
+    By quantity, because the header is all this reads: on an order mixing cheap
+    and dear lines it is approximate. ``None`` when either quantity is missing —
+    the order then counts at its full value and is counted as doing so, rather
+    than being pro-rated against a number nobody recorded.
+    """
+    if pending is None or ordered is None or ordered <= 0:
+        return None
+    return min(pending / ordered, Decimal(1))
+
+
 class CommitmentsReducer:
     state = COMMITMENTS
     handles = frozenset({ev.SALES_ORDER_PLACED, ev.PURCHASE_ORDER_PLACED,
@@ -107,11 +124,15 @@ class CommitmentsReducer:
             pending is None and received not in _RECEIVED)
         if still_coming:
             total = as_decimal(payload.get("total")) or Decimal(0)
+            share = _share_to_come(pending, as_decimal(payload.get("ordered_qty")))
             changes += [
                 (ADD, "open_purchase_orders", 1),
-                (ADD, "open_purchase_value", total),
+                (ADD, "open_purchase_value",
+                 total if share is None else (total * share).quantize(_PAISE)),
                 (MIN, "oldest_open_purchase_on", event.occurred_on),
             ]
+            if share is None:
+                changes.append((ADD, "purchase_orders_at_full_value", 1))
             if pending is not None:
                 changes.append((ADD, "pending_qty", pending))
         return (Delta(COMMITMENTS, vendor_id, tuple(changes)),)

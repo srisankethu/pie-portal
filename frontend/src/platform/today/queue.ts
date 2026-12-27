@@ -224,14 +224,27 @@ function factRows(facts: Fact[]): QueueRow[] {
     }));
 }
 
-/** A decision's own action vocabulary, as verbs.
+/** What a person can answer an open decision with.
  *
- *  The server publishes `actions` per decision; the four keys below are the
- *  ones `ACTION_META` in `PlatformApp` knows how to record, and a key it does
- *  not know is dropped rather than rendered as a button that does nothing. */
-const DECISION_ACTION_TONE: Record<string, QueueAction["tone"]> = {
-  accept: "primary", modify: "ghost", escalate: "ghost", dismiss: "danger",
-};
+ *  The keys are the ones `ACTION_META` in `PlatformApp` records, and the words
+ *  are the ones on the decision's own page. Not `d.actions`: that is what the
+ *  *situation* permits — "push to past buyers" — which the platform lists and
+ *  never picks from, and which is empty for every decision a model read.
+ *
+ *  Accepting needs something to accept, so it is offered only where a
+ *  recommendation came back. */
+function decisionActions(d: DecisionDetail): QueueAction[] {
+  const recommended = d.interpretation?.status === "OK";
+  return [
+    ...(recommended
+      ? [{ key: "accept", label: "Accept the recommendation", tone: "primary" } as const]
+      : []),
+    { key: "modify", tone: "ghost",
+      label: d.origin === "STATE" ? "Record what you did" : "Do something different" },
+    { key: "escalate", label: "Escalate to management", tone: "ghost" },
+    { key: "dismiss", label: "Dismiss with reason", tone: "danger" },
+  ];
+}
 
 export function decisionItem(d: DecisionDetail): QueueItem {
   const label = TYPE_LABEL[d.decision_type] ?? d.decision_type;
@@ -264,9 +277,7 @@ export function decisionItem(d: DecisionDetail): QueueItem {
       { label: "The whole decision, with its trail", to: pathFor("detail", d.decision_id) },
       { label: "The evidence behind it", to: PATH.evidence },
     ],
-    actions: (d.actions ?? [])
-      .filter((a) => a.key in DECISION_ACTION_TONE)
-      .map((a) => ({ key: a.key, label: a.label, tone: DECISION_ACTION_TONE[a.key] })),
+    actions: decisionActions(d),
   };
 }
 

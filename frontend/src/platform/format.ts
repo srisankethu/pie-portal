@@ -86,6 +86,7 @@ export const STATE_FIELD_LABEL: Record<string, string> = {
   open_purchase_value: "Committed, unreceived",
   oldest_open_purchase_on: "Oldest order placed",
   pending_qty: "Still to arrive",
+  purchase_orders_at_full_value: "Counted at full order value",
   overdue_balance: "Past due",
   overdue_bills: "Bills past due",
   unpaid_bills: "Bills unpaid",

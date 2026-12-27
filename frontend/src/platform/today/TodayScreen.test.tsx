@@ -64,10 +64,11 @@ const DECISION: DecisionDetail = {
   interpretation: { status: "OK", title: "Quoted below cost three times running",
                     recommendation: "Reprice to ₹545", explanation: "The rate card moved on 12 August.",
                     caveat: null, should_surface: true, model: "m" },
-  confidence: {}, human_action: null, outcome: null, origin: "STATE",
+  confidence: {}, human_action: null, outcome: null, origin: "SIGNAL",
   impact: { financial: "184200", basis: "twelve months at the current run rate" },
   rationale: null,
-  actions: [{ key: "accept", label: "Reprice to ₹545" }],
+  // What the server sends for every decision a model read.
+  actions: [],
   ranking: {}, state_evidence: {}, state: { keys: [], as_of: null },
 };
 
@@ -89,7 +90,8 @@ function show(over: Partial<Parameters<typeof TodayScreen>[0]> = {}) {
   // these tests are about *what was passed* — whether a message came with an
   // undo — and spreading them through a props object widens the mock away.
   const flash = vi.fn<(message: string, undo?: () => void) => void>();
-  const onDecisionAction = vi.fn<(id: string, actionKey: string) => void>();
+  const onDecisionAction = vi.fn<(id: string, actionKey: string) => Promise<boolean>>()
+    .mockResolvedValue(true);
   render(
     <QueryClientProvider client={client}>
       <ThemeProvider theme={createTheme()}>
@@ -101,7 +103,7 @@ function show(over: Partial<Parameters<typeof TodayScreen>[0]> = {}) {
             error={null}
             onReload={vi.fn()}
             onDecisionAction={onDecisionAction}
-            onUndoDecision={vi.fn()}
+            onUndoDecision={vi.fn().mockResolvedValue(true)}
             flash={flash}
             {...over}
           />
@@ -215,14 +217,40 @@ describe("Today", () => {
     expect(flash.mock.calls[0][1]).toBeUndefined();
 
     // The decision: `reopen` exists, so one is.
-    fireEvent.click(await screen.findByRole("button", { name: /Reprice to ₹545/ }));
+    fireEvent.click(await screen.findByRole("button", { name: /Accept the recommendation/ }));
     await waitFor(() => expect(onDecisionAction).toHaveBeenCalledWith("d1", "accept"));
-    expect(typeof flash.mock.calls[1][1]).toBe("function");
+    await waitFor(() => expect(typeof flash.mock.calls[1]?.[1]).toBe("function"));
 
     // And the done list says which is which, in words rather than a dead button.
     expect(await screen.findByText("Done for today")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Undo" })).toBeInTheDocument();
     expect(screen.getAllByText("recorded").length).toBe(1);
+  });
+
+  it("keeps a decision in the queue until it has actually been recorded", async () => {
+    // Dismissing asks why, in a dialog the shell owns. Cancelling it is not an
+    // answer, and an item crossed off for one that never reached the server is
+    // work nobody will come back to.
+    vi.spyOn(papi, "listApprovals").mockResolvedValue(
+      { requests: [], pending_for_me: 0 } as never);
+    const onDecisionAction = vi.fn<(id: string, actionKey: string) => Promise<boolean>>()
+      .mockResolvedValue(false);
+    const { flash } = show({ onDecisionAction });
+
+    fireEvent.click(await screen.findByRole("button", { name: "Dismiss with reason" }));
+    await waitFor(() => expect(onDecisionAction).toHaveBeenCalledWith("d1", "dismiss"));
+    expect(screen.getByRole("heading", { name: /Quoted below cost/ })).toBeInTheDocument();
+    expect(flash).not.toHaveBeenCalled();
+  });
+
+  it("puts a decision back to work when it is undone", async () => {
+    vi.spyOn(papi, "listApprovals").mockResolvedValue(
+      { requests: [], pending_for_me: 0 } as never);
+    show();
+    fireEvent.click(await screen.findByRole("button", { name: /Accept the recommendation/ }));
+    fireEvent.click(await screen.findByRole("button", { name: "Undo" }));
+    expect(await screen.findByRole("heading", { name: /Quoted below cost/ }))
+      .toBeInTheDocument();
   });
 
   it("narrows the morning to one type, and starts at the top of what is left", async () => {
@@ -256,7 +284,7 @@ describe("Today", () => {
 
     fireEvent.mouseDown(screen.getByRole("combobox", { name: /Type/ }));
     fireEvent.click(await screen.findByRole("option", { name: /Cost pass-through.*1/ }));
-    fireEvent.click(await screen.findByRole("button", { name: /Reprice to ₹545/ }));
+    fireEvent.click(await screen.findByRole("button", { name: /Accept the recommendation/ }));
 
     expect(await screen.findByText(/Nothing of this type is left this morning/))
       .toBeInTheDocument();

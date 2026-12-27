@@ -92,11 +92,13 @@ export default function TodayScreen({
   error: string | null;
   onReload: () => void;
   /** Record a decision action. The shell owns the vocabulary and the modal
-   *  where an action needs a reason written down. */
-  onDecisionAction: (id: string, actionKey: string) => void;
+   *  where an action needs a reason written down. Resolves to whether it was
+   *  recorded: a modal can be cancelled and a request refused, and neither is
+   *  an answer. */
+  onDecisionAction: (id: string, actionKey: string) => Promise<boolean>;
   /** Put a decision back in the queue — the one action here the server can
-   *  genuinely reverse. */
-  onUndoDecision: (id: string) => void;
+   *  genuinely reverse. Resolves to whether it did. */
+  onUndoDecision: (id: string) => Promise<boolean>;
   flash: (message: string, undo?: () => void) => void;
 }) {
   const approvals = useInsight(
@@ -110,6 +112,9 @@ export default function TodayScreen({
   const [cursor, setCursor] = useState(0);
   const [asking, setAsking] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  /** A decision is with the shell. A ref rather than `busy`, which disables the
+   *  buttons: a cancelled modal hands focus back to the one that opened it. */
+  const recording = useRef(false);
   /** Which type of thing is being worked. Empty is every type, which is the
    *  morning as the server ranked it and is what this opens on. */
   const [type, setType] = useState("");
@@ -215,9 +220,19 @@ export default function TodayScreen({
     if (item.kind === "decision") {
       // The shell records it — including the modal where the action has to say
       // why — so the note rule lives in one place. Undo is the server's
-      // `reopen`, offered because it exists.
-      onDecisionAction(id, action.key);
-      settle(item, action.label.toLowerCase(), () => onUndoDecision(id));
+      // `reopen`, offered because it exists, and the item comes back with it.
+      if (recording.current) return;
+      recording.current = true;
+      try {
+        if (!await onDecisionAction(id, action.key)) return;
+      } finally {
+        recording.current = false;
+      }
+      settle(item, action.label.toLowerCase(), () => {
+        void onUndoDecision(id).then((back) => {
+          if (back) setSettled(({ [item.id]: _undone, ...rest }) => rest);
+        });
+      });
       return;
     }
 

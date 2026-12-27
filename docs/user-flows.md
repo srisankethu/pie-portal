@@ -671,6 +671,19 @@ RESTRICTED types excluded.
    `POST /api/v1/decisions/{decision_id}/action {ACT|OVERRIDE|DISMISS|ESCALATE}`.
 6. A snackbar offers **Undo for 9 seconds** → `REOPEN` (itself audited).
 
+The same four answers are on every decision in Today's queue, which crosses an
+item off only once the server has recorded one: cancelling the note, or a
+refusal, leaves it where it was.
+
+**What a sync does to a card.** It refreshes a live one and leaves its status
+alone, so VIEWED stays read and ESCALATED stays with its approver. A situation
+that is over — the customer ordered, the balance was paid — closes its card as
+RESOLVED, except an ESCALATED one, which waits for its answer. If it returns,
+the RESOLVED card reopens. A card somebody answered is never reopened by a
+sync: the return is a new card, and so is a balance or order at least twice the
+size it was when they answered. A detector that could not judge a subject, or
+did not run, closes nothing.
+
 **Branches.** Filters match nothing → empty state with "clear a chip" · id not
 in the loaded view → "may have been closed, or belong to somebody else's
 queue" · server-side detail build failed → a distinct "detail could not be

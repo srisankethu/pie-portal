@@ -14,7 +14,7 @@ Two conventions throughout. Value is expressed against `R` — annual won
 revenue — with a worked figure at `R = ₹5 Cr` so the shape is visible;
 substitute the real number. Policy anchors are the defaults in
 `commercial/config.py`: target margin 24%, soft floor 15%, hard floor 12%,
-sales discretion band ±3pp, materiality floor ₹10,000.
+materiality floor ₹10,000.
 
 ---
 
@@ -167,7 +167,7 @@ a setting rather than a code change.
 **Value.** Without it every loss is reported as price, and it usually is not.
 The cost is not the misreporting, it is the response: a business that believes
 it loses on price discounts. If mis-attribution drives systematic use of the
-bottom of the ±3pp discretion band on the ~25% of quotes where price was never
+bottom of a ±3pp band on the ~25% of quotes where price was never
 the issue:
 
 `0.03 × 0.25 × R` = **₹3.75L a year at R = ₹5 Cr**, recurring, and compounding
@@ -356,7 +356,7 @@ makes discounting look ineffective.
 > account". That is the propensity variable, and without it the curve is not
 > estimable at any sample size.
 >
-> Randomising within the discretion band would genuinely break the bias. At
+> Randomising within a few points of the recommended price would genuinely break the bias. At
 > 30–60 quotes a month it would cost more in lost orders than the information
 > is worth. **Don't.**
 

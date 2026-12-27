@@ -1,7 +1,7 @@
 """Management-side pricing policy, applied to a Quote Builder line.
 
-The *policy* — target margins by tool family, the hard minimum, the soft floor,
-the salesperson's discretionary band — is no longer defined here. It lives in
+The *policy* — target margins by tool family, the hard minimum, the soft
+floor — is no longer defined here. It lives in
 ``app.commercial.config.CommercialThresholds`` alongside every other commercial
 threshold, so there is exactly one place to change it and exactly one version
 hash covering it. This module is the thin application of that policy to a line.
@@ -39,8 +39,6 @@ def __getattr__(name: str):
         return th.target_margin_default
     if name == "FAMILY_TARGET":
         return dict(th.target_margin_by_family)
-    if name == "SALES_BAND":
-        return th.sales_discretion_band
     if name == "MIN_MARGIN":
         return th.min_margin
     if name == "MARGIN_FLOOR":
@@ -145,11 +143,3 @@ def compute_economics(
     below = margin is not None and margin < th.margin_floor
     return Economics(cost=cost, list_price=list_price, recommended=rec,
                      quoted=quoted, margin=margin, below_floor=below)
-
-
-def within_authority(requested: Optional[float], recommended: Optional[float],
-                     th: Optional[CommercialThresholds] = None) -> bool:
-    """Is a salesperson's requested price within their discretionary band?"""
-    if requested is None or recommended is None:
-        return False
-    return requested >= recommended * (1 - (th or _th()).sales_discretion_band)

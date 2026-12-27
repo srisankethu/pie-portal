@@ -87,20 +87,16 @@ class Carrying:
     annual_pct: float
     dead_days: int
     slow_days: int
-    #: Has the carrying rate been published — in a policy document, a training
-    #: deck, an email, anywhere a salesperson could read it?
+    #: Is what a line costs to keep each month kept to readers who can already
+    #: see cost?
     #:
     #: This is the guard for the disclosure hazard documented on ``to_dict``.
     #: ``monthly = quantity x cost x rate / 12``, and the quantity is on the
-    #: row, so the rate is the *only* thing standing between a salesperson and
-    #: every purchase cost in the catalogue. While it is secret the monthly
-    #: drain is safe to show; the moment it is not, the column has to come off
-    #: that screen.
-    #:
-    #: It was a paragraph of prose asking somebody to remember. It is now a
-    #: setting the code reads, so remembering is not required — flip it and the
-    #: column disappears for every role that cannot already see cost.
-    rate_is_published: bool = False
+    #: row, so anyone who learns the rate has every purchase cost in the
+    #: catalogue. Withheld unless an owner chooses otherwise, and withheld by
+    #: default *here* too, so a caller that forgets to pass the setting shows
+    #: less rather than more.
+    drain_withheld: bool = True
 
     @property
     def monthly_pct(self) -> float:
@@ -110,9 +106,9 @@ class Carrying:
         """May this reader see what a line costs to keep each month?
 
         Always, for a reader who can already see cost — they can compute it
-        anyway. For anyone else, only while the rate is unpublished.
+        anyway. For anyone else, only where an owner has chosen to show it.
         """
-        return with_cost or not self.rate_is_published
+        return with_cost or not self.drain_withheld
 
 
 @dataclass
@@ -345,31 +341,26 @@ class StockLine:
         THE ONE THING TO BE CAREFUL ABOUT ON THIS SCREEN
         ────────────────────────────────────────────────────────────────────
 
-        A salesperson gets ``monthly_holding_cost`` and does **not** get
-        ``inventory_value``, ``purchase_rate`` or the carrying rate. That is a
-        deliberate, and slightly uncomfortable, decision:
+        A salesperson does not get ``inventory_value``, ``purchase_rate`` or
+        the carrying rate, and since the owner's decision of December 2026 does
+        not get ``monthly_holding_cost`` either:
 
             monthly = quantity x cost x rate / 12
 
         so anyone holding the drain, the quantity *and the rate* recovers the
-        purchase cost exactly. The quantity is on this row and has to be. The
-        protection is therefore the rate alone — and unlike the floor markup,
+        purchase cost exactly. The quantity is on this row and has to be. That
+        left the rate as the only protection — and unlike the floor markup,
         which varies by family and takes many observations to unpick, the
         carrying rate is one organization-wide constant. Disclosed once, every
         cost in the catalogue is computable, permanently.
 
-        It is kept out of every operations payload and out of the Settings
-        screen for any role below owner. And the remaining hazard — that the
-        rate is published somewhere this code cannot see — is now a *setting*
-        rather than a paragraph asking somebody to remember:
-        ``Carrying.rate_is_published``. Turn it on and this column comes off
-        the salesperson's screen automatically, along with the two figures
-        derived from it, and the screen says why instead of going quietly
-        blank.
-
-        The alternative was to withhold the drain from a salesperson always,
-        and that number is the entire point of the screen — so the coupling is
-        enforced rather than the feature removed.
+        ``Carrying.drain_withheld`` is the owner's switch for it, on unless they
+        turn it off. It governs the figure *and everything that says the same
+        thing*: ``priority``, which is the drain under another name, the two KPI
+        cards summed from it, the filter that picks the costliest tenth, and the
+        order the rows arrive in. The first of those was missed for as long as
+        the switch existed — the column went and its value stayed on every row.
+        The screen says why the figure is absent instead of going quietly blank.
 
         ``days_of_cover`` sits beside that boundary and does **not** move it,
         which is worth stating because the paragraph above is the reason to check
@@ -409,18 +400,18 @@ class StockLine:
             # Age, health and what it costs to keep — operational, and the
             # three things a decision about clearing stock is made from.
             "health": band,
-            "priority": self.priority(as_of, c),
             "action": self.recommended_action(as_of, c),
             "action_label": ACTIONS[self.recommended_action(as_of, c)],
             # Who has bought it before. The answer to "who do I call about
             # this", which is what turns a dead-stock row into a phone call.
             "buyers": list(self.buyers[:6]),
         }
-        # Absent, not zeroed, when the rate has been published and this reader
-        # cannot already see cost: a zero would read as "this costs nothing to
-        # keep", which is the opposite of true.
+        # Absent, not zeroed, for a reader it is withheld from: a zero would
+        # read as "this costs nothing to keep", which is the opposite of true.
         if c.drain_visible_to(with_cost=with_cost):
             out["monthly_holding_cost"] = self.monthly_holding_cost(c)
+            # The same figure, under the name the ranking uses.
+            out["priority"] = self.priority(as_of, c)
         if with_cost:
             out["purchase_rate"] = self.purchase_rate
             out["inventory_value"] = self.inventory_value()
@@ -450,11 +441,10 @@ def lines_from_state(states: dict[str, dict[str, Any]], *,
 
     ``with_cost`` gates ``last_purchased`` and nothing else. The purchase rate
     is always set, because what a line costs to *keep* each month is derived
-    from it and that figure is on every role's screen — it is the number this
-    screen exists for. What leaves is ``to_dict``'s decision, as it already was;
-    withholding the rate here instead silently zeroed a salesperson's monthly
-    cash drain, which a test that only checked the field was present did not
-    notice and a browser did.
+    from it and an owner may choose to show that to every role. What leaves is
+    ``to_dict``'s decision, as it already was; withholding the rate here instead
+    silently zeroed a salesperson's monthly cash drain, which a test that only
+    checked the field was present did not notice and a browser did.
     """
     rows: list[StockLine] = []
     for product_id, value in states.items():
@@ -523,9 +513,12 @@ def build(lines: Iterable[StockLine], as_of: date, c: Carrying, *,
           with_cost: bool) -> dict:
     """The shelf, grouped by the jobs it implies."""
     rows = [r for r in lines]
+    show_drain = c.drain_visible_to(with_cost=with_cost)
+    filters = [f for f in FILTERS
+               if show_drain or f["field"] != "monthly_holding_cost"]
     if not rows:
         return {"as_of": as_of.isoformat(), "groups": [], "counts": {},
-                "items": [], "kpis": [], "filters": FILTERS,
+                "items": [], "kpis": [], "filters": filters,
                 "unavailable": _unavailable()}
 
     oversold = [r for r in rows if r.oversold]
@@ -631,8 +624,20 @@ def build(lines: Iterable[StockLine], as_of: date, c: Carrying, *,
     # costs to keep. Unpriced lines sort last rather than as zero — a line
     # nobody has costed is unknown, not free.
     on_shelf = [r for r in rows if r.on_hand > 0]
-    on_shelf.sort(key=lambda r: (r.monthly_holding_cost(c) is None,
-                                 -(r.monthly_holding_cost(c) or 0.0)))
+    if show_drain:
+        on_shelf.sort(key=lambda r: (r.monthly_holding_cost(c) is None,
+                                     -(r.monthly_holding_cost(c) or 0.0)))
+    else:
+        # Longest without a sale first. Not the ranking above with the figure
+        # taken off it: with the quantity on every row, that order still says
+        # which of two lines cost us more. A line that has never sold counts
+        # from the day it was first seen, which is how long it has had to.
+        def unsold(r: StockLine) -> int:
+            days = (r.opportunity_days(as_of) if r.last_sold is None
+                    else r.idle_days(as_of))
+            return days or 0
+
+        on_shelf.sort(key=lambda r: (-unsold(r), r.label))
     items = [r.to_dict(as_of, c, with_cost=with_cost) for r in on_shelf]
     # Counted over the shelf, not the book, for the reason the drill-through
     # contract demands: pressing the card narrows *this grid*, and the grid is
@@ -647,13 +652,13 @@ def build(lines: Iterable[StockLine], as_of: date, c: Carrying, *,
         "items": items,
         "kpis": _kpis(on_shelf, as_of, c, with_cost=with_cost,
                       no_policy=shelf_no_policy),
-        "filters": FILTERS,
+        "filters": filters,
         "idle_after_days": c.slow_days,
         "dead_after_days": c.dead_days,
         "slow_after_days": c.slow_days,
         "unavailable": _unavailable(
             len(no_policy), len(rows),
-            drain_withheld=not c.drain_visible_to(with_cost=with_cost),
+            drain_withheld=not show_drain,
             too_new=len(unknown),
             # Counted over the shelf rather than the whole book: a line with no
             # stock has no cover to report either way, and including it would
@@ -721,9 +726,8 @@ def _kpis(rows: list[StockLine], as_of: date, c: Carrying, *,
     # end where it reads as a separate subject.
     cards: list[dict] = []
     # The headline card is the drain, and it goes only to a reader allowed to
-    # see it. Once the carrying rate is published, the drain plus the quantity
-    # on each row recovers the purchase cost — so the card comes off with the
-    # column rather than staying as a total nobody can break down.
+    # see it — so the card comes off with the column rather than staying as a
+    # total nobody can break down.
     if c.drain_visible_to(with_cost=with_cost):
         cards.append(
             {"key": "MONTHLY_DRAIN", "label": "Costing us every month",
@@ -824,13 +828,9 @@ def _unavailable(no_policy: int = 0, total: int = 0, *,
             # an owner sees it. Filing it under "not answerable" is how a
             # working permission rule gets "fixed".
             "kind": absence.WITHHELD,
-            "reason": ("What a line costs to keep is quantity x cost x the "
-                       "carrying rate / 12. The quantity is on every row, so "
-                       "once the carrying rate is public the drain gives away "
-                       "the purchase cost of everything in the catalogue. The "
-                       "rate has been marked published, so this column is off "
-                       "for roles that cannot already see cost. An owner can "
-                       "still see it."),
+            "reason": ("What a line costs to keep each month is worked out from "
+                       "what it cost to buy, so it is management information. "
+                       "A manager or an owner sees it on this screen."),
         })
     # Restated, not deleted, and narrowed to the half that is still true — the
     # same treatment ``supplier_and_brand`` below got, for the same reason. What

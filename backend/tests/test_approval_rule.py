@@ -8,6 +8,7 @@ passed its own tests while they did not.
 """
 from __future__ import annotations
 
+import dataclasses
 from datetime import date, timedelta
 from decimal import Decimal
 
@@ -629,18 +630,34 @@ def test_the_window_names_nothing_where_the_owner_asks_for_no_approvals(client):
 
 
 # ── settings that say what they do ───────────────────────────────────────────
-def test_the_sales_discretion_setting_does_not_claim_an_effect_it_has_not_got(client):
-    """Its help said widening it raised fewer approvals. Nothing reads it, so an
-    owner narrowing it was told a control had tightened that had not moved."""
-    qid = _quote(client, _line(price=125.0))
-    for band in (0.0, 0.5):
-        r = client.patch("/api/v1/admin/margin-policy", headers=_hdr(client, OWNER),
-                         json={"sales_discretion_band": band})
-        assert r.status_code == 200, r.text
-        assert _gate(client, qid)["can_submit"], band
-    _, said = commercial_policy.FIELD_HELP["sales_discretion_band"]
-    assert "nothing checks it" in said
-    assert "fewer approvals" not in said
+def test_the_sales_discretion_setting_is_gone(client):
+    """Nothing ever read it, so an owner narrowing it was told a control had
+    tightened that had not moved. An organization that had saved one keeps
+    working, on one version of its policy and not two."""
+    s = client.Maker()
+    try:
+        s.merge(models.CommercialPolicy(
+            organization_id=ORG,
+            overrides={"sales_discretion_band": 0.5, "min_margin": 0.11}))
+        s.commit()
+        loaded = commercial_policy.load_for_org(s, ORG)
+        assert loaded.min_margin == 0.11
+        assert loaded.version == dataclasses.replace(
+            CommercialThresholds.from_env(), min_margin=0.11).version
+        # The next edit saves the policy that is then in force.
+        saved = commercial_policy.save_for_org(s, ORG, {"margin_floor": 0.16}, "u")
+        s.commit()
+        assert saved.version == commercial_policy.load_for_org(s, ORG).version
+        assert (saved.min_margin, saved.margin_floor) == (0.11, 0.16)
+    finally:
+        s.close()
+
+    fields = client.get("/api/v1/admin/policy", headers=_hdr(client, OWNER))
+    assert fields.status_code == 200, fields.text
+    assert "discretion" not in fields.text
+    r = client.patch("/api/v1/admin/margin-policy", headers=_hdr(client, OWNER),
+                     json={"sales_discretion_band": 0.02})
+    assert r.status_code == 400, "a setting that is not there is not a success"
 
 
 # ── a discount is a discount ─────────────────────────────────────────────────

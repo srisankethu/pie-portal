@@ -311,9 +311,10 @@ the granted credit period is recoverable per invoice.
    line, so "which lines change label" is replayable against real past
    resolutions.
 
-5. **`carrying_rate_is_published`.** One boolean that removes a column and two
-   KPI cards from the salesperson stock screen. Not a numeric backtest, but
-   replay is how you show what a salesperson stops seeing before flipping it.
+5. **`carrying_rate_is_published`.** One boolean that keeps a column and two
+   KPI cards off the salesperson stock screen — on by default since December
+   2026. Not a numeric backtest, but replay is how you show what a salesperson
+   starts seeing before turning it off.
 
 6. **The Outcome Tracker**, which `docs/architecture.md` calls "the most valuable
    next increment." Replay does not build it, but it de-risks the design: it says

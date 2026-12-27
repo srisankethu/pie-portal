@@ -1579,7 +1579,6 @@ export interface ThresholdView {
   target_margin_by_family: Record<string, number>;
   min_margin: number;
   margin_floor: number;
-  sales_discretion_band: number;
   quantity_band_edges: number[];
   min_quote_exception_impact: number;
   recent_days: number;
@@ -1654,7 +1653,6 @@ export interface MarginPolicyPatch {
   target_margin_by_family?: Record<string, number>;
   min_margin?: number;
   margin_floor?: number;
-  sales_discretion_band?: number;
   quantity_band_edges?: number[];
   min_quote_exception_impact?: number;
   min_material_gap?: number;

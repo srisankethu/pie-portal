@@ -2424,16 +2424,14 @@ def stock_position(item_group: Optional[groups.ResolvedGroup] =
     carrying = stock.Carrying(annual_pct=th.carrying_cost_annual_pct,
                               dead_days=th.dead_stock_days,
                               slow_days=th.slow_stock_days,
-                              rate_is_published=th.carrying_rate_is_published)
+                              drain_withheld=th.carrying_rate_is_published)
     result = stock.build(lines, as_of, carrying, with_cost=with_cost)
     if not with_cost:
         result["unavailable"].append({
             "series": "inventory_value_and_carrying_rate",
             "kind": absence.WITHHELD,
             "reason": ("What the stock cost and what rate it is carried at are "
-                       "management information. What it costs you to keep it "
-                       "each month is not — that is the number this screen is "
-                       "for, and it is on every row."),
+                       "management information."),
         })
         # And what each line *returns* on that cash, which is the other question
         # about the same shelf. Named here rather than only on the endpoint that
@@ -4904,7 +4902,7 @@ def _state_scenario(session: Session, org: str, th, body: "SimulationRequest",
     carrying = stock.Carrying(annual_pct=th.carrying_cost_annual_pct,
                               dead_days=th.dead_stock_days,
                               slow_days=th.slow_stock_days,
-                              rate_is_published=th.carrying_rate_is_published)
+                              drain_withheld=th.carrying_rate_is_published)
 
     if body.scenario == simulate.INVENTORY_CHANGE:
         states = state_engine.load(session, org, INVENTORY, on)
@@ -5229,7 +5227,7 @@ def daily(moved_from: Optional[date] = Query(None),
             stock.Carrying(annual_pct=th.carrying_cost_annual_pct,
                            dead_days=th.dead_stock_days,
                            slow_days=th.slow_stock_days,
-                           rate_is_published=th.carrying_rate_is_published),
+                           drain_withheld=th.carrying_rate_is_published),
             with_cost=True)
 
     vendors = {v.vendor_id: v for v in session.scalars(

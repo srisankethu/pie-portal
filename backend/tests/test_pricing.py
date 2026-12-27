@@ -28,12 +28,6 @@ def test_below_floor_flag():
     assert econ2.below_floor is False
 
 
-def test_within_authority_band():
-    assert pricing.within_authority(requested=97, recommended=100) is True   # -3%
-    assert pricing.within_authority(requested=90, recommended=100) is False  # -10%
-    assert pricing.within_authority(requested=None, recommended=100) is False
-
-
 def test_unpriceable_line():
     assert pricing.recommend_price(None, None) is None
     econ = pricing.compute_economics(cost=None, list_price=None, quoted=None, family=None)

@@ -545,7 +545,7 @@ def test_every_policy_value_survives_the_round_trip_the_signature_covers():
         policy.save_for_org(
             s, ORG,
             {"target_margin_default": 0.31, "quantity_band_edges": [1, 10, 100],
-             "sales_discretion_band": 0.05},
+             "margin_floor": 0.16},
             user_id="u")
         s.commit()
         assert audit.verify(s, ORG)["ok"] is True, (

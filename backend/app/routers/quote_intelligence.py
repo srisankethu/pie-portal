@@ -837,7 +837,6 @@ def thresholds(principal: Principal = Depends(current_principal),
             "target_margin_by_family": dict(th.target_margin_by_family),
             "min_margin": th.min_margin,
             "margin_floor": th.margin_floor,
-            "sales_discretion_band": th.sales_discretion_band,
             "min_quote_exception_impact": th.min_quote_exception_impact,
         })
     return out

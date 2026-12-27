@@ -1973,14 +1973,18 @@ def test_priority_is_the_drain_itself_not_an_invented_score():
     assert line.priority(date(2026, 8, 5), CARRYING) == line.monthly_holding_cost(CARRYING)
 
 
-def test_a_salesperson_gets_the_drain_and_not_the_value_behind_it():
-    """The uncomfortable line on this screen, pinned. The drain is what makes
-    dead stock actionable, so it stays; everything it is computed *from* goes."""
-    row = _shelf().to_dict(date(2026, 8, 5), CARRYING, with_cost=False)
+def test_a_salesperson_gets_the_drain_only_where_an_owner_shows_it():
+    """Withheld unless the owner turns that off, and everything it is computed
+    *from* goes either way."""
+    shown = _stock.Carrying(annual_pct=0.18, dead_days=365, slow_days=180,
+                            drain_withheld=False)
+    for carrying, there in ((CARRYING, False), (shown, True)):
+        row = _shelf().to_dict(date(2026, 8, 5), carrying, with_cost=False)
+        assert ("monthly_holding_cost" in row, "priority" in row) == (there, there)
+        for banned in ("purchase_rate", "inventory_value", "stock_value",
+                       "annual_holding_cost", "last_purchased"):
+            assert banned not in row, banned
     assert row["monthly_holding_cost"] == 600.0
-    for banned in ("purchase_rate", "inventory_value", "stock_value",
-                   "annual_holding_cost", "last_purchased"):
-        assert banned not in row, banned
 
     owner = _shelf().to_dict(date(2026, 8, 5), CARRYING, with_cost=True)
     assert owner["inventory_value"] == 40_000.0

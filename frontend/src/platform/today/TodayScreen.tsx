@@ -71,6 +71,15 @@ interface Settled {
  *  half cannot be reached at all. */
 const RAIL_MAX = "calc(100vh - 88px)";
 
+/** Where a keystroke belongs to the thing being typed into or chosen from. A
+ *  dialog is on the list because everything behind it is out of reach. */
+const TAKES_EVERY_KEY = "input, textarea, select, [contenteditable='true'], "
+  + "[role='combobox'], [role='listbox'], [role='menu'], [role='dialog']";
+
+/** What `Enter` presses by itself, so a shortcut must not press something else. */
+const PRESSED_BY_ENTER = "button, a[href], summary, [role='button'], [role='link'], "
+  + "[role='tab'], [role='switch'], [role='checkbox']";
+
 export default function TodayScreen({
   session, decisions, loading, error, onReload, onDecisionAction, onUndoDecision, flash,
 }: {
@@ -257,15 +266,24 @@ export default function TodayScreen({
       ?.scrollIntoView?.({ block: "nearest" });
   }, [current?.id]);
 
-  // J/K/Enter/U, and only while this screen is the one being read. A key that
+  // J/K/Enter, and only while this screen is the one being read. A key that
   // acts is not bound while focus is in a field, and `Enter` takes the first
   // action because that is the one the item is named after — *Approve*,
   // *Accept and act*, *Won*.
+  //
+  // **A shortcut yields to whatever has focus.** `Enter` on a button is that
+  // button being pressed, and this listener is on the window: it took the key,
+  // stopped the press, and ran the first action instead. So somebody who tabbed
+  // to *Refuse* and pressed Enter approved the price — recorded, and with no
+  // way to take it back.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      const tag = (e.target as HTMLElement | null)?.tagName;
-      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
-      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.altKey) return;
+      const at = e.target instanceof Element ? e.target : null;
+      if (at?.closest(TAKES_EVERY_KEY)) return;
+      // A key held down repeats, and the queue advances under it: one long
+      // press would answer the next item, and the one after that.
+      if (e.key === "Enter" && (e.repeat || at?.closest(PRESSED_BY_ENTER))) return;
       const k = e.key.toLowerCase();
       if (k === "j") { e.preventDefault(); move(1); }
       else if (k === "k") { e.preventDefault(); move(-1); }

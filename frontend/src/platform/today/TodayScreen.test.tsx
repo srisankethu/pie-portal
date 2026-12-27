@@ -112,6 +112,15 @@ function show(over: Partial<Parameters<typeof TodayScreen>[0]> = {}) {
   return { flash, onDecisionAction };
 }
 
+/** Enter, as a browser does it: the key goes down, and only if nobody stopped it
+ *  does the thing holding focus get pressed. jsdom does the first half alone, so
+ *  a bare `keyDown` cannot tell a shortcut that stole the press from one that
+ *  let it through. */
+function pressEnterOn(el: HTMLElement) {
+  el.focus();
+  if (fireEvent.keyDown(el, { key: "Enter" })) fireEvent.click(el);
+}
+
 describe("Today", () => {
   beforeEach(() => {
     vi.restoreAllMocks();
@@ -160,6 +169,40 @@ describe("Today", () => {
 
     fireEvent.keyDown(window, { key: "k" });
     expect(await screen.findByRole("heading", { name: /TNMG160404 at ₹298/ })).toBeInTheDocument();
+  });
+
+  // Tab to Refuse, press Enter, and the price was approved: the listener is on
+  // the window, took the key before the button saw it, and ran the first action.
+  it("lets Enter press the button that has focus, and nothing else", async () => {
+    const decide = vi.spyOn(papi, "decideApproval").mockResolvedValue({} as never);
+    show();
+    const refuse = await screen.findByRole("button", { name: /^Refuse/ });
+    pressEnterOn(refuse);
+
+    await waitFor(() => expect(decide).toHaveBeenCalled());
+    expect(decide.mock.calls.map((c) => c[2])).toEqual(["REJECTED"]);
+  });
+
+  it("does not answer the item while a choice is being made in the type filter", async () => {
+    const decide = vi.spyOn(papi, "decideApproval").mockResolvedValue({} as never);
+    const { onDecisionAction } = show();
+    pressEnterOn(await screen.findByRole("combobox", { name: /Type/ }));   // opens it
+    pressEnterOn(await screen.findAllByRole("option").then((all) => all[1]));
+    expect(decide).not.toHaveBeenCalled();
+    expect(onDecisionAction).not.toHaveBeenCalled();
+  });
+
+  it("still takes the first action on Enter with nothing focused, once per press", async () => {
+    const decide = vi.spyOn(papi, "decideApproval").mockResolvedValue({} as never);
+    const { onDecisionAction } = show();
+    await screen.findByRole("heading", { name: /TNMG160404 at ₹298/ });
+
+    fireEvent.keyDown(document.body, { key: "Enter" });
+    await waitFor(() => expect(decide).toHaveBeenCalledWith("t", "ap1", "APPROVED"));
+    await screen.findByRole("heading", { name: /Quoted below cost/ });
+    // Still held down: the queue has moved on underneath it.
+    fireEvent.keyDown(document.body, { key: "Enter", repeat: true });
+    expect(onDecisionAction).not.toHaveBeenCalled();
   });
 
   it("offers undo only where the server can take it back", async () => {

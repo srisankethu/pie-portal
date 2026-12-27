@@ -545,6 +545,21 @@ def test_every_persisted_event_names_its_policy_and_its_evidence(session, trial)
             f"{row.event_type} was persisted naming no evidence")
 
 
+def test_a_company_that_does_not_trade_in_rupees_sees_its_own_currency(
+        session, trial):
+    """Every amount was labelled INR whatever the company's books are in."""
+    session.get(models.Organization, ORG).currency = "USD"
+    _protected_line(session, quote_id="q_usd")
+    _alternative_line(session, quote_id="q_usd_alt")
+    _run_and_record(session)
+
+    rows = _ledger_rows(session)
+    assert rows and {row.currency for row in rows} == {"USD"}
+    assert ev.value_summary(session, ORG)["currency"] == "USD"
+    assert ev.value_rollup(session, ORG, months=4)["currency"] == "USD"
+    assert ev.list_events(session, ORG)["currency"] == "USD"
+
+
 @pytest.mark.parametrize("broken,why", [
     ({"evidence_refs": []}, "no evidence"),
     ({"thresholds_version": ""}, "no thresholds_version"),

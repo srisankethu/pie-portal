@@ -49,8 +49,9 @@ from .. import clock
 from ..domain import models
 from ..domain.enums import ValueClass, ValueEventType
 
-#: The books are INR. Stored per row rather than assumed, so a total that would
-#: mix currencies can be made to refuse instead of silently adding them.
+#: For a draft that names none. The detectors name the company's own. Stored per
+#: row rather than assumed, so a total that would mix currencies can be made to
+#: refuse instead of silently adding them.
 DEFAULT_CURRENCY = "INR"
 
 

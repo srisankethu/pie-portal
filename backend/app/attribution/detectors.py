@@ -567,6 +567,7 @@ class MarginProtectedDetector(Detector):
                 occurred_at=(classification.occurred_at
                              or clock.aware(flagged.created_at) or clock.now()),
                 thresholds_version=flagged.thresholds_version or th.version,
+                currency=th.currency,
                 notes={"quote_outcome_status": outcome.status.value if outcome else None},
             ))
 
@@ -714,6 +715,7 @@ class DiscountLeakagePreventedDetector(Detector):
                 occurred_at=(classification.occurred_at
                              or clock.aware(final.created_at) or clock.now()),
                 thresholds_version=final.thresholds_version or th.version,
+                currency=th.currency,
                 notes={"quote_outcome_status": outcome.status.value if outcome else None,
                        "snapshot_count": len(snapshots)},
             ))
@@ -815,6 +817,7 @@ class EquivalentSavingDetector(Detector):
                 occurred_at=(classification.occurred_at
                              or clock.aware(final.created_at) or clock.now()),
                 thresholds_version=final.thresholds_version or th.version,
+                currency=th.currency,
                 notes={"quote_outcome_status": outcome.status.value if outcome else None},
             ))
 

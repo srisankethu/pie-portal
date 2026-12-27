@@ -408,7 +408,7 @@ def list_events(session: Session, org: str, *,
         # Named even when it is ``None``, so a client reads "unbounded" from the
         # payload rather than from the key being absent.
         "readable_until": clock.iso(readable_until) if readable_until else None,
-        "currency": "INR",
+        "currency": load_for_org(session, org).currency,
         "page_is_not_a_total": (
             "These are ledger rows, not a rollup. Summing them adds POTENTIAL "
             "to ATTRIBUTED — two statements about the same line — and would "
@@ -811,7 +811,7 @@ def value_summary(session: Session, org: str, *,
             "statements and must never be added together."),
         "by_event_type": by_type,
         "productivity": _productivity(session, org, started, until),
-        "currency": "INR",
+        "currency": load_for_org(session, org).currency,
         "evidence_gaps": gaps,
     }
 
@@ -990,7 +990,7 @@ def value_rollup(session: Session, org: str, *,
         "platform_cost": platform_cost,
         "roi": ratio,
         "roi_is_unknown": ratio is None,
-        "currency": "INR",
+        "currency": load_for_org(session, org).currency,
         "evidence_gaps": gaps,
     }
 

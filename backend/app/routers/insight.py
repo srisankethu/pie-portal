@@ -17,7 +17,8 @@ honest 403.
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass, field
+from collections import defaultdict
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from typing import Any, Iterable, Optional
@@ -1410,15 +1411,14 @@ def _line_value(row: models.QuoteDecision) -> Decimal:
     return Decimal(row.quantity or 0) * Decimal(row.quoted_unit_price)
 
 
-def _decided_quotes(outcomes: list[models.QuoteOutcome],
+def _decided_quotes(decided: list[quote_service.OutcomeOfRecord],
                     lines_by_quote: dict[str, list[models.QuoteDecision]],
                     customer_names: dict[str, str],
                     principal_of: dict[str, str],
                     line_of: dict[str, str],
-                    records: dict[str, quote_service.OutcomeOfRecord],
                     erp_values: Optional[dict[str, Decimal]] = None,
                     ) -> list[outcomes_view.DecidedQuote]:
-    """Outcome rows and their priced lines, as the grain the view computes on.
+    """Decided quotes and their priced lines, as the grain the view computes on.
 
     A quote with no snapshot behind it is skipped rather than counted at zero.
     That is a quote somebody marked won or lost without ever recording what it
@@ -1432,16 +1432,19 @@ def _decided_quotes(outcomes: list[models.QuoteOutcome],
     wallet's lost asks still value from snapshots alone; that asymmetry is
     recorded in the plan rather than papered over here.)
 
-    Which way a quote went, when, and why come off the outcome of record
-    (``records``), never off the row alone: a row still reading SENT whose
-    document the ERP marked accepted is a win here, source ERP.
+    Which way a quote went, when, and why come off the outcome of record, never
+    off the row alone: a row still reading SENT whose document the ERP marked
+    accepted is a win here, source ERP. A quote raised and decided in the ERP
+    has no row at all, and its document names the customer instead.
     """
     out = []
-    for row in outcomes:
-        rec = records[row.quote_outcome_id]
+    for rec in decided:
         if rec.decided_on is None:
             continue
-        lines = lines_by_quote.get(row.quote_id) or []
+        row = rec.human
+        party = row if row is not None else rec.erp
+        quote_id = row.quote_id if row is not None else None
+        lines = lines_by_quote.get(quote_id or "") or []
         if lines:
             value = sum((_line_value(ln) for ln in lines), Decimal("0"))
             # Only a fully-costed quote carries a profit. See ``DecidedQuote``.
@@ -1454,10 +1457,10 @@ def _decided_quotes(outcomes: list[models.QuoteOutcome],
             continue
         won = rec.status is QuoteOutcomeStatus.WON
         out.append(outcomes_view.DecidedQuote(
-            quote_id=row.quote_id,
+            quote_id=quote_id,
             # Readable: the ERP's own number for a quote it raised, which is
             # what a person can search for in their own book.
-            reference=(row.quote_id
+            reference=(quote_id
                        or (rec.erp.number or rec.erp.external_ref if rec.erp else None)
                        or row.quote_document_ref
                        or row.quote_outcome_id),
@@ -1467,13 +1470,13 @@ def _decided_quotes(outcomes: list[models.QuoteOutcome],
             # the null ``quote_id`` caused, one level up. The company qualifies
             # it, exactly as it qualifies every other pointer on this branch,
             # and ``quote_outcome_id`` is the last resort so it cannot be blank.
-            row_id=(row.quote_id
-                    or (f"{row.quote_document_connection_id or rec.erp.connection_id}:"
-                        f"{rec.erp.external_ref}" if rec.erp else None)
+            row_id=(quote_id
+                    or (f"{rec.erp.connection_id}:{rec.erp.external_ref}"
+                        if rec.erp else None)
                     or row.quote_outcome_id),
-            customer_id=row.customer_id or "",
-            customer_label=(customer_names.get(row.customer_id or "")
-                            or row.customer_ref or "Unattributed"),
+            customer_id=party.customer_id or "",
+            customer_label=(customer_names.get(party.customer_id or "")
+                            or party.customer_ref or "Unattributed"),
             won=won,
             ever_sent=rec.ever_sent,
             loss_reason=("" if won
@@ -1499,7 +1502,7 @@ def _decided_quotes(outcomes: list[models.QuoteOutcome],
     return out
 
 
-def _priced_lines(outcomes: list[models.QuoteOutcome],
+def _priced_lines(decided: list[quote_service.OutcomeOfRecord],
                   lines_by_quote: dict[str, list[models.QuoteDecision]],
                   product_names: dict[str, str],
                   paid_before: dict[tuple[str, str], Decimal],
@@ -1511,10 +1514,18 @@ def _priced_lines(outcomes: list[models.QuoteOutcome],
     observed per line. Folding both into one loader would put the line grain in
     front of the win rate, which is the mistake the module docstring exists to
     prevent.
+
+    Won or lost is the outcome of record, as it is one function up. The row's
+    own status still reads SENT on a quote the customer accepted in the ERP, and
+    reading it filed those winning prices among the losing ones. A quote with no
+    row here has no priced snapshot either, so it adds no line.
     """
     out = []
-    for row in outcomes:
-        won = row.status == "WON"
+    for rec in decided:
+        row = rec.human
+        if row is None:
+            continue
+        won = rec.status is QuoteOutcomeStatus.WON
         for line in lines_by_quote.get(row.quote_id) or []:
             if not line.product_id or line.quoted_unit_price is None:
                 continue
@@ -1562,15 +1573,16 @@ class _QuoteEvidence:
     snapshot: Any
     th: Any
     as_of: date
-    decided: list[models.QuoteOutcome]
+    #: The outcome of record for every decided quote — the one answer
+    #: ``quote_service.decide`` gives, which is what sorts a quote into this or
+    #: into ``awaiting``. Quotes only the ERP holds are in here too.
+    decided: list[quote_service.OutcomeOfRecord]
     awaiting: list[models.QuoteOutcome]
     lines_by_quote: dict[str, list[models.QuoteDecision]]
     principal_names: dict[str, str]
     quotes: list[outcomes_view.DecidedQuote]
-    #: The outcome of record per row, keyed by ``quote_outcome_id`` — the one
-    #: answer ``quote_service.decide`` gives, which is what sorts a row into
-    #: ``decided`` or ``awaiting`` above.
-    records: dict[str, quote_service.OutcomeOfRecord] = field(default_factory=dict)
+    #: The accounts the ERP's own quotes were narrowed to, ``None`` for the book.
+    erp_customer_ids: Optional[frozenset[str]] = None
 
 
 def _records_of(session: Session, org: str,
@@ -1599,6 +1611,9 @@ def _erp_line_values(session: Session, org: str,
     refs = {d.external_ref for d in docs}
     if not refs:
         return {}
+    by_key: dict[tuple[str, Optional[str]], list[str]] = defaultdict(list)
+    for d in docs:
+        by_key[(d.external_ref, d.connection_id)].append(d.quote_document_id)
     out: dict[str, Decimal] = {}
     for ref, connection_id, amount in session.execute(
             select(models.ErpQuoteLine.quote_ref, models.ErpQuoteLine.connection_id,
@@ -1608,9 +1623,8 @@ def _erp_line_values(session: Session, org: str,
                    models.ErpQuoteLine.amount.is_not(None))
             .group_by(models.ErpQuoteLine.quote_ref,
                       models.ErpQuoteLine.connection_id)):
-        for d in docs:
-            if d.external_ref == ref and d.connection_id == connection_id:
-                out[d.quote_document_id] = Decimal(str(amount))
+        for quote_document_id in by_key.get((ref, connection_id), ()):
+            out[quote_document_id] = Decimal(str(amount))
     return out
 
 
@@ -1623,24 +1637,32 @@ def _quote_evidence(session: Session, principal: Principal,
     # "awaiting an answer" on this screen and won on the ERP tab.
     rows = _scoped_outcomes(session, org, principal, _DECIDED + _AWAITING, group)
     records = _records_of(session, org, rows)
-    decided = [r for r in rows if records[r.quote_outcome_id].decided]
     awaiting = [r for r in rows if not records[r.quote_outcome_id].decided]
-    lines_by_quote = _latest_lines(
-        session, org, [o.quote_id for o in decided + awaiting])
+    lines_by_quote = _latest_lines(session, org, [r.quote_id for r in rows])
+    # And the quotes raised and decided in the ERP, which have no row to read.
+    # Narrowed as ``_scoped_outcomes`` narrows: the reader's accounts, then the
+    # group, each only ever removing.
+    scope = _assigned_customer_ids(session, principal)
+    if group is not None:
+        members = frozenset(group.entity_ids)
+        scope = members if scope is None else scope & members
+    decided = [records[r.quote_outcome_id] for r in rows
+               if records[r.quote_outcome_id].decided]
+    decided += quote_book_view.decided_only_in_the_erp(session, org,
+                                                       customer_ids=scope)
     principal_names, principal_of, line_of = _quote_facets(session, org, th)
     # The ERP's priced lines, for the decided quotes this platform never
     # snapshotted — one query, only for the rows that need it.
     erp_values = _erp_line_values(session, org, [
-        records[r.quote_outcome_id].erp for r in decided
-        if records[r.quote_outcome_id].erp is not None
-        and not lines_by_quote.get(r.quote_id or "")])
+        rec.erp for rec in decided if rec.erp is not None
+        and not (rec.human and lines_by_quote.get(rec.human.quote_id or ""))])
     return _QuoteEvidence(
         org=org, snapshot=snapshot, th=th, as_of=clock.today(th.timezone),
         decided=decided, awaiting=awaiting, lines_by_quote=lines_by_quote,
         principal_names=principal_names,
         quotes=_decided_quotes(decided, lines_by_quote, snapshot.customer_names,
-                               principal_of, line_of, records, erp_values),
-        records=records)
+                               principal_of, line_of, erp_values),
+        erp_customer_ids=scope)
 
 
 @router.get("/quote-outcomes")
@@ -1718,6 +1740,13 @@ def quote_outcomes(months: int = Query(12, ge=1, le=36),
     #: recorded why. Real decisions, counted — and named, because a loss with
     #: no reason is one the loss mix cannot learn from.
     result["erp_decided_quotes"] = sum(1 for q in quotes if q.source == "ERP")
+    #: Quotes in the books nobody has said the end of — the Unanswered list, in
+    #: this reader's scope. In neither count above, and named because the books
+    #: record a win far more readily than a loss: a rate with none of these
+    #: beside it reads as complete when it is not.
+    result["unanswered_in_books"] = len(unrecorded_view.build(
+        session, org, as_of=as_of, customer_names=snapshot.customer_names,
+        customer_ids=ev.erp_customer_ids))
     return _envelope(
         result, th=th, group=group_scope.ref(group),
         empty_reason=(None if quotes else

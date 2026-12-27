@@ -1384,7 +1384,12 @@ workspace list's WON/LOST readiness:
 Derived on every read, never written back: the sync still never opens
 `quote_outcomes`, a re-sync cannot change a recorded reason, and nothing invents
 a reason the ERP does not hold. Won & lost names the ERP-decided count beside
-the unpriced one ("N decided in the books, reason not recorded"). Before this
+the unpriced one ("N decided in the books, reason not recorded"). It counts every
+quote the ERP decided, including one raised there that nobody here ever touched
+(`quote_book.decided_only_in_the_erp`), and says how many of the books' quotes
+have no answer either way, because the books record a win far more readily than a
+loss. The price comparison under it and the value ledger read the same outcome of
+record; the ledger's rows move on the next sync, which re-runs detection. Before this
 each reader computed its own answer from the human table alone, which is how a
 quote the customer had accepted in Zoho stayed "awaiting an answer" on one
 screen while the ERP tab counted it won.

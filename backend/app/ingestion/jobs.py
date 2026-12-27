@@ -1298,7 +1298,6 @@ def _run_attribution(session: Session, org: str) -> dict:
     """
     from ..attribution import detectors, ledger
     from ..attribution import evaluator as attribution_evaluator
-    from ..domain.enums import ValueClass
 
     out: dict = {}
     try:
@@ -1310,9 +1309,8 @@ def _run_attribution(session: Session, org: str) -> dict:
         # the customer declined. Only correct because the run above is unscoped;
         # doing this after a windowed run would retire live rows outside it.
         retired = ledger.supersede_closed_opportunities(
-            session, org,
-            [d.event_key for d in drafts
-             if d.value_class is ValueClass.POTENTIAL])
+            session, org, [d.event_key for d in drafts],
+            detectors.facts_read(results))
         out = {"events_recorded": created,
                "opportunities_closed": retired,
                "gaps": detectors.skip_summary(results)}

@@ -1256,6 +1256,83 @@ def test_a_potential_opportunity_does_not_survive_the_quote_being_lost(session, 
         "a lost quote left a live POTENTIAL row still claiming the opportunity")
 
 
+def _answered_in_the_erp(s, quote_id: str, outcome: str | None, *,
+                         days_ago: int = 1) -> models.QuoteDoc:
+    """The quote went out as an ERP document and the ERP holds the answer.
+    Nobody here recorded one, so the person's row still reads SENT."""
+    quote_service.record_document(
+        s, ORG, quote_id=quote_id, external_system="zoho", number=f"EST-{quote_id}",
+        document_id=f"est-{quote_id}", connection_id="cx1", line_count=1,
+        fingerprint=f"f-{quote_id}")
+    quote_service.set_outcome(
+        s, ORG, quote_id=quote_id, status=QuoteOutcomeStatus.SENT,
+        quote_document_ref=f"est-{quote_id}", quote_document_connection_id="cx1")
+    decided = clock.today() - timedelta(days=days_ago)
+    doc = models.QuoteDoc(
+        organization_id=ORG, connector="zoho", connection_id="cx1",
+        external_ref=f"est-{quote_id}", number=f"EST-{quote_id}", customer_ref="A",
+        date=decided - timedelta(days=5), source_status="accepted",
+        outcome=outcome or "UNRECORDED", decided_on=decided if outcome else None)
+    s.add(doc)
+    s.flush()
+    return doc
+
+
+def _live_classes(s, *, org: str = ORG) -> list[tuple[str, Decimal]]:
+    """The ledger after the run a sync makes, as (class, amount) still live."""
+    from app.ingestion.jobs import _run_attribution
+
+    assert "failed" not in _run_attribution(s, org)
+    return [(r.value_class, r.amount) for r in _ledger_rows(s)
+            if r.superseded_at is None]
+
+
+def test_a_quote_accepted_in_the_books_is_earned_and_a_declined_one_is_closed(
+        session, trial):
+    """The ledger read the person's row alone, so a win in the ERP stayed
+    "still available" for ever and so did a loss."""
+    for quote_id, outcome in (("q_yes", "WON"), ("q_no", "LOST"), ("q_open", None)):
+        _protected_line(session, quote_id=quote_id)
+        _answered_in_the_erp(session, quote_id, outcome)
+
+    assert sorted(_live_classes(session)) == [
+        (ValueClass.ATTRIBUTED.value, Decimal("3000")),
+        (ValueClass.POTENTIAL.value, Decimal("3000"))]
+
+
+def test_an_acceptance_on_the_day_of_the_flag_does_not_claim_the_order(
+        session, trial):
+    """The ERP gives a day and no time, so the flag cannot be shown to have come
+    first. REALIZED, as for every other order nobody can demonstrate."""
+    _protected_line(session, quote_id="q_same", created_days_ago=0)
+    _answered_in_the_erp(session, "q_same", "WON", days_ago=0)
+    assert _live_classes(session) == [(ValueClass.REALIZED.value, Decimal("3000"))]
+
+
+@pytest.mark.parametrize("then", ["DECLINED", "PERSON_SAYS_LOST", "PERSON_SAYS_WON"])
+def test_an_answer_the_books_take_back_leaves_one_reading_of_the_line(
+        session, trial, then):
+    """The ERP's word is not final the way a person's is. Whatever replaces it,
+    one price movement has at most one live row."""
+    _protected_line(session, quote_id="q", created_days_ago=1)
+    doc = _answered_in_the_erp(session, "q", "WON", days_ago=2)
+    assert _live_classes(session) == [(ValueClass.REALIZED.value, Decimal("3000"))]
+
+    if then == "DECLINED":
+        doc.outcome = "LOST"
+    elif then == "PERSON_SAYS_LOST":
+        quote_service.set_outcome(session, ORG, quote_id="q",
+                                  status=QuoteOutcomeStatus.LOST,
+                                  loss_reason=QuoteLossReason.PRICE)
+    else:
+        quote_service.set_outcome(session, ORG, quote_id="q",
+                                  status=QuoteOutcomeStatus.WON)
+    session.flush()
+    assert _live_classes(session) == (
+        [(ValueClass.ATTRIBUTED.value, Decimal("3000"))]
+        if then == "PERSON_SAYS_WON" else [])
+
+
 def test_the_attributed_total_for_a_line_never_exceeds_its_real_movement(session, trial):
     """The property the auditor asked for, swept over reprice sequences.
 

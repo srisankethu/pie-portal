@@ -670,6 +670,100 @@ def test_an_erp_raised_quote_a_person_marked_sent_follows_the_erp_too(client):
     assert window["quotes_won"] == 7 and window["decided_quotes_ever_sent"] == 12
 
 
+def _erp_only(s, ref: str, *, customer: str, outcome: str,
+              amount: str = "1000", connection_id: str = "cx1") -> None:
+    """A quote raised in the ERP and never touched here: no draft, no row a
+    person wrote, one priced line."""
+    decided = (datetime.now(timezone.utc) - timedelta(days=2)).date()
+    s.add(models.QuoteDoc(
+        organization_id=ORG, connector="zoho", connection_id=connection_id,
+        external_ref=ref, number=f"EST-{ref}", customer_id=customer,
+        customer_ref="Acme Engineering", date=decided - timedelta(days=5),
+        source_status={"WON": "invoiced", "LOST": "declined"}.get(outcome, "sent"),
+        outcome=outcome, decided_on=decided if outcome != "UNRECORDED" else None,
+        total=Decimal("1180")))
+    s.add(models.ErpQuoteLine(
+        organization_id=ORG, connector="zoho", connection_id=connection_id,
+        external_ref=f"{ref}:1", quote_ref=ref, line_number=1, item_code="X",
+        qty=Decimal("10"), rate=Decimal(amount) / 10, amount=Decimal(amount)))
+
+
+def test_quotes_won_in_the_books_are_in_the_win_rate_beside_the_losses(client):
+    """Recording a loss used to lower the win rate and a win in the books never
+    raised it, because only rows written here were read. The rate now covers
+    both, on this screen, on the ERP tab and in the trial report."""
+    from app.attribution import evaluator
+
+    with client.Maker() as s:
+        for i in range(20):
+            _erp_only(s, f"won-{i}", customer="c1", outcome="WON")
+        _erp_only(s, "gone", customer="c1", outcome="LOST")
+        _erp_only(s, "silent", customer="c1", outcome="UNRECORDED")
+        _erp_only(s, "theirs", customer="c2", outcome="WON")
+        _erp_raised_and_recorded(s, "said-lost", customer="c1", lost_to="Iscar")
+        s.commit()
+
+    body = client.get("/api/v1/insight/quote-outcomes",
+                      headers=_hdr(client, OWNER)).json()
+    # 6 won, 5 lost in the base book; 21 won, 2 lost in the ERP's.
+    assert (body["won"], body["lost"], body["decided"]) == (27, 7, 34)
+    assert body["win_rate"] == pytest.approx(27 / 34, abs=1e-4)
+    assert body["erp_decided_quotes"] == 22
+    # Priced from the ERP's own lines, before tax.
+    assert next(q for q in body["quotes"]
+                if q["reference"] == "EST-won-0")["value"] == 1000
+    # The one nobody has answered is said, and is in neither count.
+    assert body["unanswered_in_books"] == 1
+    ids = [q["row_id"] for q in body["quotes"]]
+    assert len(set(ids)) == len(ids)
+
+    # A salesperson's copy is their accounts, as it was.
+    mine = client.get("/api/v1/insight/quote-outcomes",
+                      headers=_hdr(client, SALES)).json()
+    assert (mine["won"], mine["lost"]) == (26, 6)
+    assert "EST-theirs" not in {q["reference"] for q in mine["quotes"]}
+
+    with client.Maker() as s:
+        window = evaluator._quote_outcomes(
+            s, ORG, datetime.now(timezone.utc) - timedelta(days=30),
+            datetime.now(timezone.utc) + timedelta(days=1))
+    assert (window["quotes_won"], window["quotes_lost"]) == (27, 7)
+
+
+def test_one_deal_counts_once_however_many_records_it_has(client):
+    """A sent quote is a row here and a document in the books, and an amended
+    one is two documents. Each is one deal."""
+    from app.commercial import quote_service
+
+    with client.Maker() as s:
+        _sent_and_read_back(s, "e1", customer="c1", erp_outcome="LOST")
+        # The customer declined that document and took revision 2 of the quote.
+        quote_service.record_document(
+            s, ORG, quote_id="e1", external_system="zoho", number="EST-e1-r2",
+            document_id="est-e1-r2", line_count=1, fingerprint="f-e1-r2")
+        _erp_only(s, "est-e1-r2", customer="c1", outcome="WON")
+        s.commit()
+    body = client.get("/api/v1/insight/quote-outcomes",
+                      headers=_hdr(client, OWNER)).json()
+    assert (body["won"], body["lost"], body["decided"]) == (7, 5, 12)
+
+
+def test_a_price_the_customer_accepted_in_the_books_is_a_winning_price(client):
+    """The panel read the person's row, which still says SENT, and filed every
+    such price among the losses: here it answered that the losing price was 90,
+    below the winning one."""
+    with client.Maker() as s:
+        for i in range(8):
+            _sent_and_read_back(s, f"p{i}", customer="c1", erp_outcome="WON",
+                                price="90")
+        s.commit()
+    [comparison] = client.get("/api/v1/insight/quote-pricing",
+                              headers=_hdr(client, MANAGER)).json()["comparisons"]
+    assert (comparison["won_observations"], comparison["lost_observations"]) == (14, 5)
+    assert comparison["won_median_price"] == 90
+    assert comparison["lost_median_price"] == 112
+
+
 def test_an_erp_decision_without_a_date_is_not_a_decision(client):
     """The line ``classify_outcome`` already draws, held here too: a decided
     quote with no date is not usable as evidence, so the quote stays open."""

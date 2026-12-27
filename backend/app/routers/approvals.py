@@ -188,8 +188,8 @@ def request_quote_line_approval(
 
     blocking = [e for e in intel.exceptions if e.requires_approval]
     title = blocking[0].title if blocking else "Price approval"
-    price = float(econ.quoted_unit_price) if econ and econ.quoted_unit_price else 0.0
-    summary = (f"{ask.product_ref} · {float(intel.qty):g} units at ₹{price:,.0f} "
+    price = th.rate(econ.quoted_unit_price if econ else None, unknown="no rate")
+    summary = (f"{ask.product_ref} · {float(intel.qty):g} units at {price} "
                f"for {quote.customer or 'no customer yet'}")
 
     row = approvals.raise_request(

@@ -1,7 +1,7 @@
 // Presentation formatting only — NO business logic / calculations (those live in
 // the backend). These map already-computed values to human-readable strings.
 import type { Fact } from "./types";
-import { money } from "../money";
+import { exactMoney, money } from "../money";
 
 /** What a role is called on screen.
  *
@@ -210,7 +210,8 @@ export function factValue(label: string, value: Fact["value"]): string {
     // percentage: only ratios/margins/*_pct — never a plain money "change"
     if (l.includes("pct") || l.includes("margin") || l.includes("ratio"))
       return (value * 100).toFixed(1) + "%";
-    if (l.includes("price") || l.includes("cost") || l.includes("revenue") || l.includes("stake") || l.includes("change"))
+    if (l.includes("price") || l.includes("cost")) return exactMoney(value);
+    if (l.includes("revenue") || l.includes("stake") || l.includes("change"))
       return money(value);
     if (l.includes("days") || l.includes("count") || l.includes("orders") || l.includes("interval"))
       return String(Math.round(value));

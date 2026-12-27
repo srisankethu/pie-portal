@@ -28,7 +28,7 @@ import { useSnackbar } from "notistack";
 import { useMemo, useState } from "react";
 
 import { intelligence } from "../../intelligence";
-import { money } from "../../money";
+import { exactMoney, money } from "../../money";
 import { formatDate } from "../../when";
 import type { QuoteLossReason, QuoteOutcomeStatus } from "../../types";
 import { abilityFor } from "../ability";
@@ -446,8 +446,8 @@ function PricingPanel({ session }: { session: PlatformSession }) {
   const columns = useMemo<ColDef<ComparisonRow>[]>(() => [
     text<ComparisonRow>("product_label", "Item", { minWidth: 220 }),
     text<ComparisonRow>("quantity_band", "Quantity band", { flex: 0.5, minWidth: 140 }),
-    numeric<ComparisonRow>("won_median_price", "Wins at", money, { width: 130 }),
-    numeric<ComparisonRow>("lost_median_price", "Lost at", money, { width: 130 }),
+    numeric<ComparisonRow>("won_median_price", "Wins at", exactMoney, { width: 130 }),
+    numeric<ComparisonRow>("lost_median_price", "Lost at", exactMoney, { width: 130 }),
     {
       ...numeric<ComparisonRow>("gap_pct", "Gap", (v) => `${(v * 100).toFixed(1)}%`,
                                 { width: 140 }),

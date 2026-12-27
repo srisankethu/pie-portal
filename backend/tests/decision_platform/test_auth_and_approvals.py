@@ -566,6 +566,12 @@ def test_the_request_carries_economics_to_the_approver_and_not_to_the_requester(
     assert sales["summary"] and sales["status"] == "PENDING"
 
 
+def test_the_request_names_the_rate_to_the_paisa_it_was_quoted_at(client):
+    rid = _raise(client, SALES, 135.45).json()["approval_request_id"]
+    body = client.get(f"/api/v1/approvals/{rid}", headers=_hdr(client, SALES)).json()
+    assert "₹135.45" in body["summary"]
+
+
 def test_a_salesperson_cannot_walk_the_price_to_recover_cost(client):
     """The approvals surface must not become the NEGATIVE_MARGIN oracle again.
 

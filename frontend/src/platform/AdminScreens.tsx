@@ -40,7 +40,7 @@ import { policyProblems } from "./policySchema";
 import { Bp, Labelled } from "./ui";
 import { ErpFieldsSection } from "./ErpFieldsSection";
 import { QuoteFieldsSection } from "./QuoteFieldsSection";
-import { money, moneySymbol } from "../money";
+import { exactMoney, money, moneySymbol } from "../money";
 import { pct } from "./format";
 
 /**
@@ -118,14 +118,14 @@ function ApprovalCard({
           whole subject for a salesperson, including on their own request. */}
       {req.subject && req.kind === "QUOTE_LINE_PRICE" && (
         <dl className="ap-econ">
-          <div><dt>Quoted</dt><dd>{money(s.quoted_unit_price)}</dd></div>
+          <div><dt>Quoted</dt><dd>{exactMoney(s.quoted_unit_price)}</dd></div>
           <div>
             <dt>
               <Labelled tip="Purchase cost after landed costs and supplier discounts — what this piece actually cost to put on the shelf, not the list price of the item.">
                 Effective cost
               </Labelled>
             </dt>
-            <dd>{money(s.unit_cost)}</dd>
+            <dd>{exactMoney(s.unit_cost)}</dd>
           </div>
           <div>
             <dt>

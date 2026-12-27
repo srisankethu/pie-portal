@@ -39,6 +39,7 @@ from datetime import datetime, timezone
 from typing import Optional
 
 from cryptography.fernet import Fernet, InvalidToken
+from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -274,8 +275,11 @@ def decrypt_for(session: Session, organization_id: str, ciphertext: str) -> str:
 
 
 def is_destroyed(session: Session, organization_id: str) -> bool:
-    row = _row(session, organization_id)
-    return row is not None and row.destroyed_at is not None
+    """Asked of the table, never of a row this session already holds: a pull runs
+    for an hour on one session, and the key is destroyed from another."""
+    return session.scalar(
+        select(models.TenantKey.destroyed_at)
+        .where(models.TenantKey.organization_id == organization_id)) is not None
 
 
 def destroy(session: Session, organization_id: str, *, reason: str,

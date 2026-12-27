@@ -671,6 +671,7 @@ def execute_sync(session: Session, run: models.SyncRun, *,
 
     def phase(name: str) -> None:
         """Record what is happening, prove the job is alive, and end the write.
+        A company erased while its pull was running stops here.
 
         ``commit``, not ``flush``, and the difference is the whole point twice
         over.
@@ -702,9 +703,9 @@ def execute_sync(session: Session, run: models.SyncRun, *,
         # rather than waiting for it to be over to find out.
         persist_log(session, run)
         session.commit()
+        refuse_if_erased(session, org)
 
     run.status = "RUNNING"
-    phase("Starting")
 
     demo_removed: dict[str, int] = {}
     analysis_notes: dict = {}
@@ -718,6 +719,7 @@ def execute_sync(session: Session, run: models.SyncRun, *,
     services: list[SyncService] = []
 
     try:
+        phase("Starting")
         ensure_org_and_users(session)
 
         if settings.ZOHO_SOURCE == "api":
@@ -1577,6 +1579,20 @@ def _active_for_start(session: Session, organization_id: str,
                       connection_id=None, any_connection=False)
 
 
+class OrganizationErased(RuntimeError):
+    """This company was erased. Its books are not read again."""
+
+
+def refuse_if_erased(session: Session, organization_id: str) -> None:
+    from ..trust import keys
+
+    if keys.is_destroyed(session, organization_id):
+        raise OrganizationErased(
+            "This company's data was erased, so its books are not synced any "
+            "more. Reading them again would bring back the names the erasure "
+            "removed.")
+
+
 def start_sync(session: Session, organization_id: str, *,
                since: Optional[date] = None,
                full: bool = False, connection_id: Optional[str] = None,
@@ -1593,6 +1609,7 @@ def start_sync(session: Session, organization_id: str, *,
     asynchronous path testable without a sleep-and-hope loop, and lets a
     scripted caller (a cron, a CLI) block on the work it just asked for.
     """
+    refuse_if_erased(session, organization_id)
     with _start_lock:
         existing = _active_for_start(session, organization_id, connection_id)
         if existing is not None:

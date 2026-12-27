@@ -1040,3 +1040,73 @@ def test_a_salesperson_cannot_read_a_run_log(client):
     r = client.get(f"/api/v1/data/sync-runs/{run_id}/log",
                    headers=_hdr(client, SALES))
     assert r.status_code == 403
+
+
+# ── after an erasure ────────────────────────────────────────────────────────
+def _erase(client) -> None:
+    from app.trust import erasure
+
+    s = client.Maker()
+    erasure.erase(s, ORG, reason="We are leaving the service", actor_user_id="usr_owner")
+    s.commit()
+    s.close()
+
+
+def test_an_erased_company_is_not_pulled_again(client, monkeypatch):
+    """The pull reads customer names back in, in plaintext, under a receipt that
+    says they were destroyed."""
+    from app.ingestion import scheduler
+
+    monkeypatch.setattr(settings, "ZOHO_SOURCE", "api")
+    seen = _pulled_connections(client, monkeypatch)
+    _connect(client, ("conn_sls", "SLS Engineers", True))
+    _erase(client)
+
+    r = client.post("/api/v1/data/sync", headers=_hdr(client), json={})
+    assert r.status_code == 409
+    assert "erased" in r.json()["detail"]
+
+    s = client.Maker()
+    assert s.get(models.ZohoConnection, "conn_sls").enabled is False
+    assert scheduler.tick(s) == 0, "the schedule must leave it alone too"
+    assert s.query(models.SyncRun).count() == 0
+    s.close()
+    assert seen == []
+
+
+def test_switching_a_connection_back_on_does_not_restart_the_pull(client, monkeypatch):
+    from app.ingestion import scheduler
+
+    monkeypatch.setattr(settings, "ZOHO_SOURCE", "api")
+    monkeypatch.setattr(jobs, "thread_dispatch", client.inline)
+    _erase(client)
+    _connect(client, ("conn_new", "SLS Engineers", True))
+
+    assert client.post("/api/v1/data/sync", headers=_hdr(client),
+                       json={"connection_id": "conn_new"}).status_code == 409
+    s = client.Maker()
+    assert scheduler.tick(s) == 0, "and it must not stop the pass for the others"
+    s.close()
+
+
+def test_a_pull_already_running_stops_when_the_company_is_erased(client, monkeypatch):
+    class ErasedMidway(Empty):
+        def list_users(self):
+            raise AssertionError("the pull went on after the erasure")
+
+        def list_contacts(self):
+            _erase(client)
+            return []
+
+        list_invoices = list_bills = lambda self, skip=None: self.list_users()
+
+    monkeypatch.setattr("app.ingestion.sync.get_source",
+                        lambda session, org, since=None, **kw: ErasedMidway())
+    monkeypatch.setattr(jobs, "thread_dispatch", client.inline)
+    client.post("/api/v1/data/sync", headers=_hdr(client))
+
+    s = client.Maker()
+    run = s.query(models.SyncRun).one()
+    assert run.status == "FAILED"
+    assert run.error.startswith("OrganizationErased"), run.error
+    s.close()

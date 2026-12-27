@@ -170,7 +170,12 @@ def tick(session: Session) -> int:
     started = 0
     org_ids = session.scalars(
         select(models.ZohoConnection.organization_id)
-        .where(models.ZohoConnection.enabled.is_(True))
+        .where(models.ZohoConnection.enabled.is_(True),
+               # An erased company is refused by `start_sync`; asking would
+               # raise here and end the pass for every tenant after it.
+               models.ZohoConnection.organization_id.not_in(
+                   select(models.TenantKey.organization_id)
+                   .where(models.TenantKey.destroyed_at.is_not(None))))
         .distinct()).all()
     if not org_ids:
         return 0

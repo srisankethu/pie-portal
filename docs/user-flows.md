@@ -1732,7 +1732,9 @@ in the console):
   too) and what survives in plaintext; stage 2 requires typing the org id
   exactly plus a ≥10-char reason. `POST /api/v1/trust/erasure` destroys the
   key and returns a **signed receipt** (re-verified on every later read)
-  attesting both halves. Idempotent — a second call returns the existing
+  attesting both halves. It also switches the connections to the books off: no
+  sync starts again, by hand or on the schedule, and one already running stops
+  at its next step, because a pull would read the names back in. Idempotent — a second call returns the existing
   status; an id mismatch → 400 with nothing changed. A receipt whose
   `key_destroyed` is false renders "that is a defect — report it."
 
@@ -2034,7 +2036,7 @@ shims, are mounted but are not flows and are not listed here.
 | DELETE | `/api/v1/data/credentials/{credential_id}` | owner | Remove a sign-in nothing is connected through; 409 while any connection still uses it, 403 unless this org owns it |
 | GET | `/api/v1/data/status` | signed-in | Connection state headline, auto_sync, last_sync run dict, per-company coverage, live sync state, read-model counts, can_sync/can_manage_connection. A salesperson's unresolved lines carry no quantity, value or supplier name |
 | GET | `/api/v1/data/sync` | signed-in | Sync state for polling: active run(s), busy_connections, last, last_successful_at, can_start |
-| POST | `/api/v1/data/sync` | manager/owner | Queue a pull (since/full/connection_id) → 202; returns the existing job instead of erroring on overlap; 503 if sync_runs schema is behind |
+| POST | `/api/v1/data/sync` | manager/owner | Queue a pull (since/full/connection_id) → 202; returns the existing job instead of erroring on overlap; 503 if sync_runs schema is behind, 409 once the company has been erased |
 | GET | `/api/v1/data/sync-runs/{sync_run_id}/log` | manager/owner | The run's own log page (after_seq cursor, problems_only filter, next_seq, note explaining an empty log) |
 | GET | `/api/v1/data/sync-runs/{sync_run_id}/log.txt` | manager/owner | Whole log as a downloadable text file with header (status, error) |
 | GET | `/api/v1/data/sync-runs/{sync_run_id}/skipped` | manager/owner | Every skipped row of one run (org-scoped; 404 across tenants) with completeness note |

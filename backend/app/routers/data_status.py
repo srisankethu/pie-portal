@@ -1677,9 +1677,12 @@ def run_sync(
             f"pull cannot record its own progress. Run `{FIX}` against it and try "
             f"again. Nothing already synced is affected.")
 
-    run, started = jobs.start_sync(
-        session, org, since=since, full=req.full,
-        connection_id=req.connection_id, triggered_by=principal.user_id)
+    try:
+        run, started = jobs.start_sync(
+            session, org, since=since, full=req.full,
+            connection_id=req.connection_id, triggered_by=principal.user_id)
+    except jobs.OrganizationErased as e:
+        raise HTTPException(status.HTTP_409_CONFLICT, str(e)) from e
 
     return {
         **_sync_state(session, org),

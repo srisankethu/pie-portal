@@ -589,9 +589,16 @@ function ErasurePanel({
             Everything that was never encrypted: plaintext display-name columns,
             tax identifiers, and every transactional figure.
           </Typography>
+          <Typography component="dt" variant="body2" sx={{ fontWeight: 600 }}>
+            Stops
+          </Typography>
+          <Typography component="dd" variant="body2" sx={{ m: 0 }}>
+            Syncing. The connections to your books are switched off, and they
+            are not read again.
+          </Typography>
         </Box>
         <Typography variant="body2" sx={{ mt: 1 }}>
-          The signed receipt lists both halves exactly.
+          The signed receipt lists the first two exactly.
         </Typography>
       </Alert>
 

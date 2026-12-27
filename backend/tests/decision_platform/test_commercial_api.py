@@ -15,6 +15,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy.orm import sessionmaker
 
 import dbsupport
+from app import clock
 from app.commercial.compute import recompute
 from app.db import get_session
 from app.domain import models
@@ -651,6 +652,32 @@ def test_the_directory_carries_trade_so_it_can_be_chosen_from(client):
     assert c1["last_order"], "c1 has invoices in the fixture"
     assert c1["orders_12m"] >= 1
     assert c1["revenue_12m"] > 0
+
+
+def test_orders_are_invoices_and_a_post_dated_one_is_not_in_the_last_year(client):
+    """Three invoices of eight lines are three orders. A fourth dated two years
+    out is neither one of them nor the last time this account ordered."""
+    s = client.Maker()
+    s.add(models.Customer(customer_id="c-lines", organization_id=ORG,
+                          external_id="c-lines", name="Eight lines each"))
+    today = clock.today()
+    for n, day in enumerate([today - timedelta(days=60), today - timedelta(days=30),
+                             today, today + timedelta(days=730)]):
+        for line in range(8):
+            s.add(models.SalesTxn(
+                organization_id=ORG, customer_id="c-lines", product_id="p1",
+                external_ref=f"zoho-inv{n}:{line}", date=day, qty=Decimal(1),
+                unit_price=Decimal(100), line_revenue=Decimal(100),
+                source_ref={"system": "zoho", "record_type": "invoice",
+                            "record_id": f"zoho-inv{n}", "line_id": str(line)}))
+    s.commit()
+    s.close()
+
+    body = client.get("/api/v1/accounts", headers=_hdr(client, "m.rao@pie.example")).json()
+    row = next(a for a in body if a["customer_id"] == "c-lines")
+    assert row["orders_12m"] == 3
+    assert row["revenue_12m"] == 2400
+    assert row["last_order"] == today.isoformat()
 
 
 def test_an_account_that_has_never_ordered_says_so_rather_than_showing_zero(client):

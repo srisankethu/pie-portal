@@ -18,12 +18,13 @@ the row-to-dataclass half is ``quote_workspace``'s, and ``to_state`` /
 """
 from __future__ import annotations
 
+import csv
 import itertools
 import math
 import re
 import uuid
 from dataclasses import asdict, dataclass, field, fields
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, NamedTuple, Optional
 
 from . import clock, pricing
 from .identity.matchers import normalize_sku
@@ -97,7 +98,7 @@ def sales_tax_label() -> str:
 #: second use is why the list is deliberately short: a word here that also occurs
 #: inside a tool description would flag good lines, and a flag that is usually
 #: wrong is one people learn to click through.
-_UNIT_WORDS = r"(?:nos?|no\.|pcs?|pieces?|units?|ea|each|qty|quantity)"
+_UNIT_WORDS = r"(?:no['’]s|nos?|no\.|numbers|pcs?|pieces?|units?|ea|each|qty|quantity)"
 
 #: The two unit words that are *only* ever quantity keywords.
 #:
@@ -118,14 +119,29 @@ _QTY_KEYWORD = r"(?:qty|quantity)"
 #: 6,717 corpus rows match in that position.
 _UNIT_STRONG = r"(?:nos|pcs|pieces|units|each|qty|quantity)"
 
-#: A list marker a person typed to number their enquiry — "1." or "2)".
+#: Words that count packages. How many pieces are in one is not on the line, so
+#: a number against one is a quantity stated and not readable: "2 boxes" is not
+#: two inserts. 0 of the 6,717 corpus rows carry one after a number.
+#:
+#: A dozen is the exception, because it is twelve and nothing else: `_DOZEN`
+#: rewrites "2 dozen" to "24 nos" before anything is read. What is left for the
+#: word here is "half dozen" and "1/2 doz".
+_PACK_WORDS = (r"(?:box(?:es)?|pkts?|packs?|packets?|sets?|pairs?|cartons?|ctns?"
+               r"|doz(?:en)?s?)")
+_PACK_QTY = re.compile(r"(?<![\w./,])(?:\d{1,6}(?:[./]\d+)?[\s-]*|(?:half|an?)\s+)"
+                       rf"{_PACK_WORDS}(?!\w)|\bdoz(?:en)?\b", re.IGNORECASE)
+_DOZEN = re.compile(rf"(?<![\w.,/-])(\d{{1,3}})\s*doz(?:en)?s?\b\.?"
+                    rf"(?:\s*{_UNIT_WORDS}(?![A-Za-z]))?", re.IGNORECASE)
+
+#: A list marker a person typed to number their enquiry — "1." or "2)" — or the
+#: bullet they typed instead.
 #:
 #: Stripped before anything reads a quantity, and it must never be read *as* one:
 #: the review's own example is `1. CNMG 120408-MP insert - 100 nos`, where taking
 #: the marker as the quantity would quote one of a hundred and look deliberate.
 #: The leading-quantity rule below cannot make that mistake because it requires a
 #: unit word, which a list marker never has.
-_LIST_MARKER = re.compile(r"^\(?\d{1,2}[.)]\s+")
+_LIST_MARKER = re.compile(r"^(?:[-*•·–—]\s+)?(?:\(?\d{1,2}[.)]\s+)?")
 
 #: How many digits a bare, space-separated trailing number may have and still be
 #: read as a quantity.
@@ -147,9 +163,75 @@ _LIST_MARKER = re.compile(r"^\(?\d{1,2}[.)]\s+")
 #: it — `DNMG 150608 - 250000 nos` is still a quarter-million pieces.
 _BARE_QTY_DIGITS = 4
 
+#: A whole number written with digit-group commas, Western or Indian: `1,500`,
+#: `1,00,000`. The last group always has three digits, which is what keeps the
+#: catalogue's European decimals — `R0,5`, `4,45` — out of it.
+_GROUPED = r"\d{1,3}(?:,\d{2,3})*,\d{3}(?!\d)"
+
+#: A number that may be a quantity: grouped, plain, or `10.00`, which is how a
+#: spreadsheet formats ten. Six digits at most, however explicit the separator:
+#: seven is an item number, and `2001174, 2045826` was read as two million of the
+#: first item.
+_COUNT = rf"(?:{_GROUPED}|\d{{1,6}}(?:\.0{{1,2}})?)"
+
+#: The unit word after a number. The closing lookahead is load-bearing: without it
+#: the alternation matches a *prefix* of the next token, so `2001174 nos` read
+#: `no` as the unit and left `s` as the product code — a quantity of two million
+#: of a code one character long, out of a line naming one part. And `qty` is a
+#: unit only where no number follows it, or `CNMG 432 qty 10` is 432 pieces.
+_UNIT = rf"[\s-]*(?!{_QTY_KEYWORD}[\s.:-]*\d){_UNIT_WORDS}(?![A-Za-z])"
+
+#: A number with a unit word against it — the strongest evidence a line carries,
+#: so where there is one no other number is read as the quantity. `10 nos @ 450`,
+#: `10 nos GST 18` and `10 nos for Unit 2` were orders for 450, 18 and 2, because
+#: the bare-trailing-number rule ran over a line that had already said ten.
+#:
+#: The separator is captured because it decides how long the number may be
+#: (`_BARE_QTY_DIGITS`). A comma is one unless it sits inside a short number,
+#: where it is grouping or a decimal: `1,500 nos` is not 500 and `R0,5 nos` is
+#: not five.
+_STATED_QTY = re.compile(
+    r"(?P<sep>^|(?:(?<!\d),|(?<=\d{4}),|[(\t:=/–—-]|\bx)\s*|\s+)"
+    rf"(?P<key>{_QTY_KEYWORD}[\s.:-]*)?(?P<qty>{_COUNT}){_UNIT}\.?", re.IGNORECASE)
+
+#: Two numbers joined into one quantity: `10-20 nos`, `10 x 5 nos`, `10+5 nos`.
+#: Which of them was meant, or what they come to, is the customer's to say.
+_JOINED_QTY = re.compile(
+    rf"(?<![\w.,/-])(?P<a>{_COUNT})(?P<op>\s*(?:[-–—/+x*&]|\b(?:to|or|and)\b)\s*)"
+    rf"(?P<b>{_COUNT}){_UNIT}", re.IGNORECASE)
+
+#: An item number standing on its own: seven digits or more, which no quantity,
+#: size or ISO designation has.
+_ITEM_NUMBER = re.compile(r"(?<![\w.,/-])\d{7,10}(?![\w/]|[.,-]\d)")
+_ENDS_THE_CODE = re.compile(rf"(?:\d{{7,10}}|\b{_QTY_KEYWORD})[\s.:–—-]*$", re.IGNORECASE)
+
+#: One with another number straight after it — `2001174 10 450`, `2001174 10 pis`
+#: — which is not in the code and has to be explained. A size does that for
+#: itself, and so does a catalogue number printed in groups, `44 315 525`.
+_ITEM_THEN_NUMBER = re.compile(
+    r"(?<![\w.,/-])\d{7,10}[\s,:;–—-]+(?!\d{2,3}(?:\s\d{3}){2})(\d[\d.,/+x*–-]*)(?!\S)"
+    r"(?!\s*(?:mm|cm|inch|in|deg|x|d|fl|teeth|series)[a-z]*\b)", re.IGNORECASE)
+
+#: The tax classification of the goods. An invoice column rather than part of a
+#: request, and by its shape alone an item number or a very large order.
+#: Chapter 82 is tools, 8466 their holders, 68 abrasives.
+_HSN = re.compile(r"82\d\d|8466|680[45]|(?:68|73|81|82|84|85|90)\d{4}(?:\d\d)?")
+_HSN_CLAUSE = re.compile(r"\(?\bHSN(?:\s?/\s?SAC)?(?:\s?code)?[\s.:#-]{0,3}\d{4,8}\b\)?",
+                         re.IGNORECASE)
+
+#: A rate or a tax written after the quantity: `@ 450/-`, `Rs 450`, `GST 18%`.
+#: Taken off the item, never off the reason a person is asked to look.
+_RATE_CLAUSE = re.compile(r"(?:@\s*(?:rs\.?|inr|₹)?|₹|\b(?:rs\.?|inr|mrp|rate|price|gst)\b)"
+                          r"[\s.:@]*\d[\d,.]*(?:\s*/-|\s*%)?", re.IGNORECASE)
+
+#: Words that own the bare number after them, so that it is not a count.
+_OWNS_NUMBER = frozenset("@ rs rs. inr ₹ mrp rate price gst po no no. rev unit plant "
+                         "dia page of".split())
+
 #: Tried in order, strongest evidence first, and the bare-number rule last
 #: because it is the only one that guesses. Each names its quantity `qty` and the
-#: rest of the line `code`.
+#: rest of the line `code`. A number with a unit word against it never gets here:
+#: `_STATED_QTY` has answered.
 _QTY_PATTERNS = (
     # "<code>, 100"  ·  "<code>, x100" — a comma is a deliberate separator.
     # The comma is a separator when it is followed by whitespace, or when what
@@ -160,48 +242,468 @@ _QTY_PATTERNS = (
     # product that is not the one asked for, and one that collides with a
     # genuine `R0`. 790 catalogue rows carry a decimal comma; this rule was
     # truncating every one that ended in it.
-    re.compile(r"^(?P<code>.*?)\s*,(?:\s+|(?<=\D,))\s*x?\s*(?P<qty>\d+)\s*$",
+    re.compile(rf"^(?P<code>.*?)\s*,(?:\s+|(?<=\D,))\s*x?\s*(?P<qty>{_COUNT})\s*$",
                re.IGNORECASE),
     # "<code> x100"  ·  "<code>x100"
-    re.compile(r"^(?P<code>.*?)\s*\bx\s*(?P<qty>\d+)\s*$", re.IGNORECASE),
-    # "<code> - 100 nos"  ·  "<code> qty 100 nos" — an explicit separator or the
-    # keyword is somebody saying "a quantity starts here", so it is unbounded.
-    re.compile(rf"^(?P<code>.*?)(?:[,\t:\u2013\u2014-]\s*|[\s,\t:\u2013\u2014-]+(?:qty|quantity)[\s.:-]*)"
-               rf"(?P<qty>\d+)\s*{_UNIT_WORDS}(?![A-Za-z])\s*[.]?$",
-               re.IGNORECASE),
-    # "<code> 100 pcs" — the same shape with nothing but whitespace between the
-    # code and the number, so `_BARE_QTY_DIGITS` still applies. The unit word
-    # cannot lift that bound: it sits after the number and says nothing about
-    # which digits were meant, which is how `DNMG 150608 nos` was read as
-    # 150,608 of a code called `DNMG`.
-    re.compile(rf"^(?P<code>.*?)[\s\t]+(?P<qty>\d{{1,{_BARE_QTY_DIGITS}}})"
-               rf"\s*{_UNIT_WORDS}(?![A-Za-z])\s*[.]?$",
-               re.IGNORECASE),
+    re.compile(rf"^(?P<code>.*?)\s*\bx\s*(?P<qty>{_COUNT})\s*$", re.IGNORECASE),
     # "<code> qty 100" — the keyword standing in for the unit word.
     re.compile(r"^(?P<code>.*?)[\s,\t:\u2013\u2014-]+(?:qty|quantity)[\s.:-]*"
-               r"(?P<qty>\d+)\s*[.]?$", re.IGNORECASE),
-    # "100 nos <code>"  ·  "100 nos of <code>" — leading, and it needs a unit
-    # word to be told apart from a code that starts with digits.
-    #
-    # The lookahead is load-bearing: without it the alternation matches a
-    # *prefix* of the next token, so `2001174 nos` read `no` as the unit and
-    # left `s` as the product code — a quantity of two million of a code one
-    # character long, out of a line naming one part.
-    re.compile(rf"^(?P<qty>\d+)\s*{_UNIT_WORDS}(?![A-Za-z])[\s.:]*(?:of\s+)?(?P<code>.+)$",
+               rf"(?P<qty>{_COUNT})\s*[.]?$", re.IGNORECASE),
+    # "qty 25 <code>"  ·  "qty: 25 of <code>"
+    re.compile(rf"^(?:qty|quantity)[\s.:-]*(?P<qty>{_COUNT})(?![\d.,-])"
+               r"[\s.:–—-]*(?:of\s+)?(?P<code>.+)$", re.IGNORECASE),
+    # "10 x <code>"  ·  "5 off <code>" — leading, and what follows must be a code:
+    # a letter, or an item number's worth of digits. `10 x 25 x 75` is a size.
+    re.compile(r"^(?P<qty>\d{1,4})\s*(?:x|off)\s+(?P<code>(?:[A-Za-z]|\d{5}).*)$",
                re.IGNORECASE),
-    # "qty 25 <code>"  ·  "qty: 25 nos <code>"
-    re.compile(rf"^(?:qty|quantity)[\s.:-]*(?P<qty>\d+)\s*(?:{_UNIT_WORDS})?"
-               rf"[\s.:]*(?:of\s+)?(?P<code>.+)$", re.IGNORECASE),
+    # "<item number> 1,500"  ·  "<item number>:10" — an item number is the one
+    # code that says where it ends, so less has to separate it from its count.
+    re.compile(rf"^(?P<code>.*(?<![\w.,/-])\d{{7,10}})(?:\s+[–—-]?|\s*:)\s*"
+               rf"(?P<qty>{_GROUPED}|\d{{1,{_BARE_QTY_DIGITS}}})\s*$"),
     # "<code>  100" — bare, and bounded. Last on purpose.
     re.compile(rf"^(?P<code>.*?)[\s\t]+(?P<qty>\d{{1,{_BARE_QTY_DIGITS}}})\s*$"),
 )
+_TIMES_QTY, _BARE_QTY = _QTY_PATTERNS[1], _QTY_PATTERNS[-1]
+
+#: A bare number in front of the item: `10 2001174`, `50 CNMG 120408`. A number
+#: that sizes the word after it — `20 MM BUTTON INSERT` — is not one.
+_LEADING_QTY = re.compile(
+    r"^(?P<qty>\d{1,4})(?P<dash>\s*[-–—])?\s+(?P<code>\d{7,10}"
+    r"|(?!(?:mm|cm|inch|in|deg|fl|teeth|series)[a-z]*\b)[A-Za-z].*\d.*)$", re.IGNORECASE)
+
+#: What a column of a pasted table holds, by its heading. First match wins, so
+#: "Unit price" is a price and "Qty (nos)" is the quantity. ``skip`` is what a
+#: quotation does not read from the customer: a rate, a tax, a classification.
+_COLUMN_ROLES = tuple((role, re.compile(rx, re.IGNORECASE)) for role, rx in (
+    ("qty", r"\b(?:qty|qnty|quantity)\b"),
+    ("skip", r"\b(?:hsn|sac|rate|price|amount|amt|value|total|mrp|disc\w*|gst|igst|tax"
+             r"|date|deliver\w*)\b"),
+    ("unit", r"^(?:uom|units?|u/m|per)\b"),
+    ("serial", r"^(?:s[rl]?[.\s/]*no\b|s[rl]\b|#|no\b|line\b|pos\b)"),
+    ("item", r"\b(?:item|material|part|code|mm|cat\w*|sku|product|desc\w*|particulars?"
+             r"|spec\w*|size|tool)\b"),
+))
+
+
+class _Reading(NamedTuple):
+    """What one line of an enquiry was read as."""
+
+    code: str
+    qty: int = 1
+    #: Why a person has to check it. Non-empty is what flags the line.
+    doubt: str = ""
+    #: True when ``qty`` is a bare number that stood in front of the item, which
+    #: may number the line instead. ``_settle_leads`` decides that against the
+    #: lines around it.
+    leads: bool = False
+
+
+def _unread(code: str, why: str = "") -> _Reading:
+    """A quantity was meant and could not be read. One, and flagged."""
+    return _Reading(code, 1, "quantity not read from this line — assumed 1. "
+                    f"{why}{' ' if why else ''}Check it against what the customer wrote.")
+
+
+def _unsure(code: str, qty: int, why: str, leads: bool = False) -> _Reading:
+    """A quantity was read, and something else on the line argues with it."""
+    return _Reading(code, qty, f"quantity {qty} — {why}. "
+                    "Check it against what the customer wrote.", leads)
+
+
+def _count(text: str) -> Optional[int]:
+    """The quantity ``text`` writes — `10`, `1,500`, `10.00` — or None.
+
+    Zero is not one, and reading it costs the code. `END MILL W4N1 12x12x26x83
+    R2,0` is a 2.0 mm corner radius written with a European decimal comma; the
+    comma rule read `,0` as an order of zero, clamped it to one, and handed on
+    `…R2` — a *different product*, and one that collides with a genuine `R2`.
+    Twenty catalogue rows are written that way.
+
+    It also silently discarded a real quantity: because a pattern had matched,
+    `250000 nos ENDMILL … Rad 1,0` never reached the rule that reads the 250000,
+    so a quarter-million piece line travelled as one. None lets it.
+    """
+    if not re.fullmatch(_COUNT, text):
+        return None
+    return int(text.replace(",", "").partition(".")[0]) or None
+
+
+def _tidy(code: str) -> str:
+    """The code without the punctuation that joined it to its quantity, or the
+    line's own number in front of an item number."""
+    code = re.sub(r"^\d{1,4}\s+(?=\d{7,10}(?!\S))", "", code)
+    code = re.sub(r"[\s,:=–—/(-]+$", "", code)
+    code = re.sub(rf"[\s,:–—-]*\b{_UNIT_WORDS}[\s.]*$", "", code, flags=re.IGNORECASE)
+    return re.sub(r"\s{2,}", " ", code).strip()
+
+
+def _without(body: str, m: "re.Match[str]") -> str:
+    """``body`` less a quantity nobody can read, so the item in it can still be
+    found — unless that takes the only number with it, which may be its size."""
+    rest = f"{_tidy(body[:m.start()])} {body[m.end():].strip()}".strip()
+    return rest if re.search(r"\d", rest) else body
+
+
+def _read_line(body: str) -> _Reading:
+    """One line of prose: the item, the quantity, and whether to trust it."""
+    body = _DOZEN.sub(lambda m: f"{int(m[1]) * 12} nos", body.replace("×", "x"))
+    body = _HSN_CLAUSE.sub("", body).strip()
+
+    # What no single number on the line answers. Each of these used to come back
+    # as whichever number a pattern reached first, unflagged: 5 for "10 x 5 nos",
+    # 20 for "10-20 nos", 1 for "2 boxes", and one line for two items.
+    if pack := _PACK_QTY.search(body):
+        return _unread(_without(body, pack), f"It says “{pack[0]}”, and not how many "
+                                             "pieces that is.")
+    for m in _JOINED_QTY.finditer(body):
+        lo, hi, op = _count(m["a"]), _count(m["b"]), m["op"]
+        # A dash is a range where it runs upward and the first number is not the
+        # end of the code: `CNMG 432 - 500 nos` is five hundred. An `x` is a
+        # multiplication only of a number small enough to be a pack.
+        if "." in m["a"] or (op.strip() in "xX" and len(m["a"]) > 3):
+            continue
+        if op.strip() in "-–—" and not (lo and hi and lo < hi and (
+                op.strip() == op or _ENDS_THE_CODE.search(body[:m.start()]))):
+            continue
+        return _unread(_without(body, m), f"It says “{m[0].strip()}”.")
+    if len({n for n in _ITEM_NUMBER.findall(body) if not _HSN.fullmatch(n)}) > 1:
+        return _unread(body, "It names more than one item number.")
+
+    stated = [m for m in _STATED_QTY.finditer(body) if _count(m["qty"]) and not (
+        # Bare whitespace does not say where the code ended: `_BARE_QTY_DIGITS`.
+        m["sep"].isspace() and not m["key"] and re.fullmatch(r"\d{5,}", m["qty"]))]
+    if len(stated) > 1:
+        return _unread(body, "It states more than one quantity.")
+    if stated:
+        m = stated[0]
+        qty, before = _count(m["qty"]), _tidy(body[:m.start()])
+        after = body[m.end():].strip()
+        if after and not before:          # "100 nos <code>"  ·  "100 nos of <code>"
+            read = _Reading(re.sub(r"^[\s.:]*(?:of\s+)?", "", after, flags=re.IGNORECASE), qty)
+        elif not after.strip(",;."):      # "<code> - 100 nos"
+            read = _Reading(before, qty)
+        elif not any(ch.isalnum() for ch in after):       # "(100 nos)"  ·  "100 nos?"
+            read = _unsure(before, qty, f"written as “{body[m.start():].strip()}”")
+        else:
+            # The quantity is not in doubt; what follows it is. `urgent` is a
+            # courtesy, `with 0.4 radius` is the order, and nothing here can tell
+            # them apart — so the words stay with the item and a person looks.
+            rest = _RATE_CLAUSE.sub("", after).strip(" \t,+-")
+            read = _unsure(f"{before} {rest}".strip(), qty,
+                           f"the line also says “{after}”")
+        if any(ch.isalnum() for ch in read.code):
+            loose = _ITEM_THEN_NUMBER.search(read.code)
+            return _unsure(read.code, qty, f"{loose[1]} is on the line too") if loose else read
+
+    for pattern in _QTY_PATTERNS:
+        m = pattern.match(body)
+        qty = _count(m["qty"]) if m and any(ch.isalnum() for ch in m["code"]) else None
+        if not qty:
+            continue
+        code, last = _tidy(m["code"]), m["code"].split()[-1].lower()
+        # The two shapes where the number may be the item's own. `10 x 10 x 25 x
+        # 75` and `drill 8.5 x 100` are sizes until somebody says otherwise, and
+        # so is the only number in `End mill dia 12`; `x100`, closed up, is how a
+        # count is written. Four digits on their own are as likely a grade: `CNMG
+        # 120408-PM 4325` is one insert in grade 4325.
+        if (pattern is _TIMES_QTY and body[m.start("qty") - 1].isspace()
+                and re.fullmatch(r"\d{1,3}|\d+[.,]\d+", last)):
+            return _unread(body, f"{m['qty']} could be a size or the quantity.")
+        if pattern is _BARE_QTY and (
+                last in _OWNS_NUMBER or not re.search(r"\d", code)
+                or re.fullmatch(r"\d{1,4}|\d+[.,]\d+", last)
+                or (len(m["qty"]) == _BARE_QTY_DIGITS and not _ITEM_NUMBER.search(code))):
+            return _unread(body, f"{m['qty']} could be something other than the quantity.")
+        if loose := _ITEM_THEN_NUMBER.search(code):
+            return _unread(body, f"Both {loose[1]} and {m['qty']} are on it.")
+        return _Reading(code, qty)
+
+    if m := _LEADING_QTY.match(body):
+        code, qty = m["code"], int(m["qty"])
+        if qty and code.isdigit() and not m["dash"]:
+            return _Reading(code, qty, leads=True)
+        if qty:
+            return _unsure(code, qty, "the number in front could be the line's or the item's",
+                           leads=True)
+
+    if loose := _ITEM_THEN_NUMBER.search(body):
+        return _unread(body, f"{loose[1]} is on it and was not understood.")
+    # No quantity found. A unit word left in the line says one was
+    # meant — but only where it is *doing the work of a unit*, and the
+    # test for that is adjacency to a number, not position in the line.
+    #
+    # `\d\s*{unit}\b` — the unit sits against a number, anywhere in the
+    # line: `- 100 nos urgent`, `(100 nos)`, `100 nos TN2000`, and
+    # `2001174nos` with no space at all. The last of those is why the
+    # digit is inside the pattern rather than a `\b` in front of it: a
+    # `\b` needs a boundary before the word and there is none between a
+    # digit and a letter, so that shape used to default silently to 1.
+    #
+    # The separator between number and unit is `[\s.-]*`, not a space:
+    # `100-nos` is how plenty of people write it, and a hyphen there
+    # cost the flag entirely.
+    #
+    # `\b{strong}[\s.-]*\d` — the unit can also come *first*:
+    # `- nos 100 required`. Only the long forms are allowed to, because
+    # that position is precisely where `WMT PC 805M` sits, so bare `pc`,
+    # `no` and `ea` are excluded from this arm and only this one.
+    #
+    # `\b{unit}\W*$` — or the unit stands at the end with no number at
+    # all: `insert, nos`. A marker with nothing to attach to is exactly
+    # the case a human has to read. The trailing run is `\W*` rather
+    # than an enumerated punctuation class, because the enumeration kept
+    # being wrong by one character — `(nos)`, `nos?`, `nos —` and
+    # WhatsApp's `*nos*` each defeated a list that did not name them,
+    # and `\W*` cannot swallow a digit, so it stays specific.
+    #
+    # `\bqty|quantity\b` — and the explicit keyword counts wherever it
+    # appears, because unlike `nos` or `pc` it is never a grade token or
+    # an English word in a description: it occurs in 0 of the 6,717
+    # corpus rows. `CNMG 120408-MP - qty to be confirmed` is the
+    # customer saying the number is not settled, which is the strongest
+    # evidence there is that a person must supply it — and adjacency
+    # alone would miss it, since there is no digit to be adjacent to.
+    #
+    # What neither arm matches is a unit word that is merely *present*,
+    # which the previous rule (a bare search) treated as evidence. It
+    # read the grade token in `WMT PC 805M MOULDED INSERTS` as `pcs` and
+    # the English in `DOV-LOK PCD MINI TIP INSERT NO WIPER` as a count —
+    # ten real catalogue rows blocked for a unit that was not one, and a
+    # flag that fires on ordinary descriptions is one people learn to
+    # click through.
+    #
+    # Measured, not reasoned about: over all 6,717 corpus rows in three
+    # shapes this flags none where the bare search flagged ten, and it
+    # holds every quantity-bearing shape an adversarial pass could
+    # construct. An earlier attempt anchored to the end of the line
+    # alone; it cleared the false flags and lost the flag on `- 100 nos
+    # urgent`, which is a hundred pieces quoted as one, in silence.
+    if re.search(rf"(?:\b{_QTY_KEYWORD}\b"
+                 rf"|\d[\s.-]*{_UNIT_WORDS}\b"
+                 rf"|\b{_UNIT_STRONG}[\s.-]*\d"
+                 rf"|\b{_UNIT_WORDS}\W*$)", body, re.IGNORECASE):
+        return _unread(body)
+    return _Reading(re.sub(r"\s{2,}", " ", body.rstrip(",").strip()))
+
+
+def _cells(line: str, sep: str) -> List[str]:
+    """``line``'s columns split on ``sep``, or [] where that gives fewer than two."""
+    if sep not in line or len(line) > 2000:
+        return []
+    try:
+        cells = (next(csv.reader([line], delimiter=sep)) if sep in ",;"
+                 else line.strip("\r\n").split(sep))
+    except csv.Error:
+        return []
+    cells = [c.strip().strip('"').strip() for c in cells]
+    return cells if sum(map(bool, cells)) > 1 else []
+
+
+def _column_roles(cells: List[str], prose: bool = False) -> List[str]:
+    """What each column holds, where ``cells`` is a header row; otherwise [].
+
+    A header names columns, so it carries no digits, and it has to name an item
+    or a quantity and one other thing known here. A heading nobody listed is read
+    as part of the item: "Remarks" can hold half the requirement.
+    """
+    if any(len(c) > 40 or re.search(r"\d", c) for c in cells):
+        return []
+    roles = [next((role for role, rx in _COLUMN_ROLES if rx.search(c)), "text") for c in cells]
+    known = [r for r in roles if r != "text"]
+    if not {"qty", "item"} & set(known) or len(known) < 2 or roles.count("qty") > 1:
+        return []
+    # "Please quote price, quantity and delivery" is a sentence: words set off by
+    # a comma and a space are headings only where every one of them is.
+    return [] if prose and (len(known) < len(roles)
+                            or any(len(c.split()) > 2 for c in cells)) else roles
+
+
+def _read_under_header(cells: List[str], roles: List[str]) -> Optional[_Reading]:
+    """One row read by its table's header, or None where the header does not fit it."""
+    # A quantity of seven digits or more is an item or a tariff number, so the
+    # columns are not the ones the header names.
+    if any(cells[len(roles):]) or any(
+            (role == "serial" and len(c) > 6)
+            or (role in ("qty", "unit") and re.fullmatch(r"\d{7,}", c))
+            for c, role in zip(cells, roles)):
+        return None
+    text = [c for c, role in zip(cells, roles) if c and role in ("item", "text")]
+    # SAP numbers its lines `00010` in a column headed "Item", beside the material.
+    if len(text) > 1 and re.fullmatch(r"0*\d{1,4}", text[0]):
+        text = text[1:]
+    if not text:
+        return None
+    code = " ".join(text)
+    stated = " ".join(c for want in ("qty", "unit") for c, role in zip(cells, roles)
+                      if c and role == want)
+    if "qty" not in roles or not stated:
+        return _unread(code, "The table gives no quantity for it.")
+    m = re.fullmatch(rf"({_COUNT})(?:[\s-]*{_UNIT_WORDS}\.?)*",
+                     _DOZEN.sub(lambda m: f"{int(m[1]) * 12} nos", stated), re.IGNORECASE)
+    qty = _count(m[1]) if m else None
+    return (_Reading(code, qty) if qty
+            else _unread(code, f"The quantity column says “{stated}”."))
+
+
+def _kind(cell: str) -> str:
+    """What one cell of a row with no header can be."""
+    for kind, rx in (
+            ("blank", r"[-–—?.]*|tb[acd]|n\.?/?a\.?|nil"),
+            ("stated", rf"{_COUNT}[\s-]*{_UNIT_WORDS}\.?"),
+            ("pack", rf"(?:{_COUNT}[\s-]*)?{_PACK_WORDS}\.?"),
+            ("unit", rf"{_UNIT_WORDS}\.?"),
+            ("hsn", _HSN.pattern),
+            ("item", r"\d{7,10}"),
+            ("number", rf"{_GROUPED}|\d{{1,6}}"),
+            # A price, a percentage or a date: the customer's own columns.
+            ("money", r"(?:@|₹|rs\.?|inr)\s*[\d,.]+(?:/-)?|[\d,]+\.\d\d|[\d,.]+\s*(?:/-|%)"
+                      r"|\d{1,2}([-/.])\d{1,2}\1\d{2,4}")):
+        if re.fullmatch(rx, cell, re.IGNORECASE):
+            return kind
+    return "text"
+
+
+def _read_table_row(cells: List[str]) -> Optional[_Reading]:
+    """One row of a table with no header, or None where no cell names an item.
+
+    The rule used to be "the last number on the line", which in the order a
+    purchase system writes — item, quantity, rate, amount — is the rate or the
+    amount: `2001174⇥10⇥450` was an order for 450, EXACT and ready to send.
+
+    The number against a unit is the quantity wherever it sits. Without one it is
+    the first whole number after the item, because that is the order; and where a
+    second one follows, the line is flagged, because `item, rate, quantity` is
+    written too and nothing in the row says which this is. A rate that keeps its
+    decimals (`450.00`) says so itself.
+    """
+    row: List[str] = []
+    for c in cells:                       # "10 | Nos" is one fact in two cells
+        if row and _kind(c) in ("unit", "pack") and re.fullmatch(_COUNT, row[-1]):
+            row[-1] += f" {c}"
+        else:
+            row.append(c)
+    row = [_DOZEN.sub(lambda m: f"{int(m[1]) * 12} nos", c) for c in row]
+    kinds = [_kind(c) for c in row]
+    if "item" not in kinds:
+        # `120408 | 10` is a shorter code, or a tariff number that is the only one.
+        # `CNMG | 120408 | TN2000` is an ISO size in a column of its own.
+        numeric = "text" not in kinds
+        for i, c in enumerate(row):
+            code = numeric and kinds[i] in ("number", "hsn") and re.fullmatch(r"\d{5,}", c)
+            size = (i and kinds[i] == "number" and re.fullmatch(r"\d{6}", c)
+                    and kinds[i - 1] == "text" and not re.search(r"\d", row[i - 1]))
+            if code or size:
+                kinds[i] = "text"
+                break
+    named = [i for i, k in enumerate(kinds) if k in ("item", "text")]
+    if not named:
+        return None
+    first = kinds.index("item") if "item" in kinds else named[0]
+    stated = [i for i, k in enumerate(kinds) if k == "stated" and _STATED_QTY.match(row[i])]
+    if any(kinds[i] == "text" and _STATED_QTY.search(row[i]) for i in named):
+        # `CNMG 120408 - 10 nos | 450`: the prose holds the quantity, and the
+        # numbers beside it are the customer's.
+        return _read_line(" ".join(row[i] for i in named))
+    numbers = [i for i, k in enumerate(kinds) if k == "number" and _count(row[i])]
+    leading, after = [i for i in numbers if i < first], [i for i in numbers if i > first]
+    at = stated[0] if stated else after[0] if after else len(row)
+    # `8.5` beside a description is its size. After the quantity, or beside an item
+    # number, it is a rate written without its last decimal.
+    named = [i for i in named if not (re.fullmatch(r"\d+[.,]\d+", row[i])
+                                      and (kinds[first] == "item" or i > at))]
+    # A number before the quantity with words after it is a column of sizes.
+    sizes = [i for i in range(first + 1, min(at, named[-1])) if i not in named
+             and kinds[i] in ("number", "money")]
+    code = " ".join(row[i] for i in sorted(named + sizes))
+
+    if kinds.count("item") > 1:
+        return _unread(" ".join(row), "It names more than one item number.")
+    if "pack" in kinds:
+        return _unread(code, f"It says “{row[kinds.index('pack')]}”, and not how many "
+                             "pieces that is.")
+    if len(stated) > 1:
+        return _unread(code, "It states more than one quantity.")
+    if stated:
+        qty = _count(_STATED_QTY.match(row[at])["qty"])
+        spare = [row[i] for i in after if i < at and i not in sizes]
+        return _unsure(code, qty, f"{spare[0]} is on the line too") if spare else _Reading(code, qty)
+    if after:
+        if not any(ch.isdigit() for i in named for ch in row[i]) and (
+                len(after) > 1 or "money" in kinds[first:at]):
+            # `Drill | 10 | 75 | 5`: the text gives no size, so any of them may.
+            return _unread(" ".join(row), "The numbers beside it may be sizes.")
+        qty = _count(row[at])
+        if "blank" in kinds[first:at]:
+            # `2001174 | | 450`: the quantity's own column may be the empty one.
+            return _unread(code, f"{row[at]} may be the quantity, but the column before "
+                                 "it is empty.")
+        if len(after) > 1:
+            return _unsure(code, qty, f"{row[after[1]]} could be the quantity instead")
+        if re.fullmatch(r"\d{5,}", row[at]):
+            return _unsure(code, qty, "that is a long number to stand on its own")
+        return _Reading(code, qty)
+    if leading:
+        qty = _count(row[leading[-1]])
+        if len(leading) > 1:
+            return _unsure(code, qty, f"{row[leading[0]]} is on the line too")
+        return _Reading(code, qty, leads=True)
+    if whole := [c for i, c in enumerate(row) if i not in sizes and _count(c)
+                 and kinds[i] in ("money", "hsn")]:
+        return _unread(code, f"{whole[0]} may be the quantity, and may be another column.")
+    # `2001174 | TBC` says there is a quantity to come; an empty cell says nothing.
+    said = "unit" in kinds or any(k == "blank" and row[i] for i, k in enumerate(kinds))
+    return _unread(code) if said else _Reading(code)
+
+
+def _table_cells(body: str) -> List[str]:
+    """``body``'s cells where it is a table row on its own evidence, else [].
+
+    A tab or a pipe is a column boundary and nothing else. A comma or a semicolon
+    is ordinary punctuation, so it is one only where nothing follows it with a
+    space and an item number stands alone between two of them.
+    """
+    for sep in "\t|":
+        if cells := _cells(body, sep):
+            return cells
+    for sep in ";,":
+        cells = [] if re.search(rf"{sep}\s", body) else _cells(body, sep)
+        if any(re.fullmatch(r"\d{7,10}", c) for c in cells):
+            return cells
+    return []
+
+
+def _settle_leads(reads: List[_Reading], numbers: List[Optional[int]]) -> List[_Reading]:
+    """Tell a quantity in front of the item from the line's own number.
+
+    `10 2001174` is ten of an item. `1 2001174` above `2 2561455` above `3
+    2045826` is a numbered list, and nothing on any one of those lines says so —
+    only the count running down them does. A run from one with nothing else to
+    read is a list of bare codes, one each. Any other run could be either.
+
+    ``numbers`` is the number each line starts with, whatever it was read as, so
+    a line with a blank quantity is not read as ordering its own line number.
+    """
+    out, start = list(reads), 0
+    for i in range(1, len(reads) + 1):
+        if i < len(reads) and None not in (numbers[i], numbers[i - 1]) \
+                and numbers[i] == numbers[i - 1] + 1:
+            continue
+        run, begun = reads[start:i], numbers[start]
+        plain = begun == 1 and len(run) > 2 and all(r.leads for r in run)
+        for j in range(start, i) if len(run) > 1 else ():
+            if reads[j].leads:
+                out[j] = _Reading(reads[j].code) if plain else _unread(
+                    reads[j].code, f"{numbers[j]} could be the line's number or the quantity.")
+        start = i
+    return out
 
 
 def _split_rfq(text: str) -> List[Dict[str, Any]]:
     """Split pasted RFQ text into (raw, code, qty) rows.
 
     Accepts ``code, qty`` / ``code  qty`` / ``code xNN`` / ``code - NN nos`` /
-    ``NN nos code`` / bare ``code``.
+    ``NN nos code`` / bare ``code``, and a table's rows, with its header or
+    without one. Every non-empty line comes back as a row, a header included.
 
     **A quantity that was stated and not read is flagged, never defaulted.** The
     original rule matched only a trailing bare number, so every one of these came
@@ -214,6 +716,14 @@ def _split_rfq(text: str) -> List[Dict[str, Any]]:
     Priced end to end that is a quotation out by a factor of a hundred, and it
     also picks the wrong quantity band, which is what decides the margin floor a
     manager signs against. Three of the five shapes a reviewer tried failed.
+
+    **Nor is one read past a number that argues with it.** The rule that replaced
+    that one still took the last number on the line, so the rate column of a
+    pasted table became the quantity, `1,500 nos` became 500, and `10-20 nos`
+    became 20 — each on a line reading EXACT and ready to send. A number is read
+    as the quantity where the line says it is one; where another could be, the
+    likelier is proposed and the line is flagged, and where neither is likelier
+    it is one and flagged.
 
     A bare code still means one, because pasting a column of codes is a
     documented and common way to use this screen and flagging all of it would
@@ -229,102 +739,37 @@ def _split_rfq(text: str) -> List[Dict[str, Any]]:
     line at a time. ``Line.reading``'s docstring named "a quantity implied" as an
     example from the beginning; this is the path that finally produces one.
     """
-    rows: List[Dict[str, Any]] = []
-    for raw in (text or "").splitlines():
-        raw = raw.strip()
+    raws: List[str] = []
+    reads: List[_Reading] = []
+    header: List[str] = []                # the roles of the table's columns
+    header_sep = ""
+    for line in (text or "").splitlines():
+        raw = line.strip()
         if not raw:
             continue
+        raws.append(raw)
 
-        body = _LIST_MARKER.sub("", raw).strip()
-        code, qty, read = body, 1, ""
-
-        for pattern in _QTY_PATTERNS:
-            m = pattern.match(body)
-            if m and any(ch.isalnum() for ch in m.group("code")):
-                # Zero is not a quantity, and reading one costs the code.
-                # `END MILL W4N1 12x12x26x83 R2,0` is a 2.0 mm corner radius
-                # written with a European decimal comma; the comma rule read
-                # `,0` as an order of zero, clamped it to one, and handed on
-                # `…R2` — a *different product*, and one that collides with a
-                # genuine `R2`. Twenty catalogue rows are written that way.
-                #
-                # It also silently discarded a real quantity: because a pattern
-                # had matched, `250000 nos ENDMILL … Rad 1,0` never reached the
-                # leading-quantity rule or the flag below, so a quarter-million
-                # piece line travelled as one. Falling through instead lets the
-                # right rule have it.
-                if int(m.group("qty")) == 0:
-                    continue
-                code = m.group("code").strip().rstrip(",").strip()
-                code = re.sub(r"\s*x$", "", code, flags=re.IGNORECASE).strip()
-                code = re.sub(rf"[\s,:–—-]*{_UNIT_WORDS}[\s.]*$", "", code,
-                              flags=re.IGNORECASE).strip()
-                qty = int(m.group("qty"))
+        for sep in "\t|;,":
+            if roles := _column_roles(_cells(line, sep), bool(re.search(r"[;,]\s", line))):
+                header, header_sep = roles, sep
+                reads.append(_Reading(raw, 1, "the headings of a table, not an item. "
+                                              "Remove this line"))
                 break
         else:
-            code = body.rstrip(",").strip()
-            # No quantity found. A unit word left in the line says one was
-            # meant — but only where it is *doing the work of a unit*, and the
-            # test for that is adjacency to a number, not position in the line.
-            #
-            # `\d\s*{unit}\b` — the unit sits against a number, anywhere in the
-            # line: `- 100 nos urgent`, `(100 nos)`, `100 nos TN2000`, and
-            # `2001174nos` with no space at all. The last of those is why the
-            # digit is inside the pattern rather than a `\b` in front of it: a
-            # `\b` needs a boundary before the word and there is none between a
-            # digit and a letter, so that shape used to default silently to 1.
-            #
-            # The separator between number and unit is `[\s.-]*`, not a space:
-            # `100-nos` is how plenty of people write it, and a hyphen there
-            # cost the flag entirely.
-            #
-            # `\b{strong}[\s.-]*\d` — the unit can also come *first*:
-            # `- nos 100 required`. Only the long forms are allowed to, because
-            # that position is precisely where `WMT PC 805M` sits, so bare `pc`,
-            # `no` and `ea` are excluded from this arm and only this one.
-            #
-            # `\b{unit}\W*$` — or the unit stands at the end with no number at
-            # all: `insert, nos`. A marker with nothing to attach to is exactly
-            # the case a human has to read. The trailing run is `\W*` rather
-            # than an enumerated punctuation class, because the enumeration kept
-            # being wrong by one character — `(nos)`, `nos?`, `nos —` and
-            # WhatsApp's `*nos*` each defeated a list that did not name them,
-            # and `\W*` cannot swallow a digit, so it stays specific.
-            #
-            # `\bqty|quantity\b` — and the explicit keyword counts wherever it
-            # appears, because unlike `nos` or `pc` it is never a grade token or
-            # an English word in a description: it occurs in 0 of the 6,717
-            # corpus rows. `CNMG 120408-MP - qty to be confirmed` is the
-            # customer saying the number is not settled, which is the strongest
-            # evidence there is that a person must supply it — and adjacency
-            # alone would miss it, since there is no digit to be adjacent to.
-            #
-            # What neither arm matches is a unit word that is merely *present*,
-            # which the previous rule (a bare search) treated as evidence. It
-            # read the grade token in `WMT PC 805M MOULDED INSERTS` as `pcs` and
-            # the English in `DOV-LOK PCD MINI TIP INSERT NO WIPER` as a count —
-            # ten real catalogue rows blocked for a unit that was not one, and a
-            # flag that fires on ordinary descriptions is one people learn to
-            # click through.
-            #
-            # Measured, not reasoned about: over all 6,717 corpus rows in three
-            # shapes this flags none where the bare search flagged ten, and it
-            # holds every quantity-bearing shape an adversarial pass could
-            # construct. An earlier attempt anchored to the end of the line
-            # alone; it cleared the false flags and lost the flag on `- 100 nos
-            # urgent`, which is a hundred pieces quoted as one, in silence.
-            if re.search(rf"(?:\b{_QTY_KEYWORD}\b"
-                         rf"|\d[\s.-]*{_UNIT_WORDS}\b"
-                         rf"|\b{_UNIT_STRONG}[\s.-]*\d"
-                         rf"|\b{_UNIT_WORDS}\W*$)", code, re.IGNORECASE):
-                read = ("quantity not read from this line — assumed 1. "
-                        "Check it against what the customer wrote.")
+            body = _LIST_MARKER.sub("", raw).strip() or raw
+            cells = _cells(line, header_sep) if header else []
+            read = _read_under_header(cells, header) if cells else None
+            if read is None and (cells := _table_cells(body)):
+                read = _read_table_row(cells)
+            reads.append(read or _read_line(body))
 
-        code = re.sub(r"\s{2,}", " ", code)
-        row: Dict[str, Any] = {"raw": raw, "code": code, "qty": max(1, qty)}
-        if read:
+    numbers = [int(m[1]) if (m := re.match(r"(\d{1,4})[\s|;,]", raw)) else None for raw in raws]
+    rows: List[Dict[str, Any]] = []
+    for raw, read in zip(raws, _settle_leads(reads, numbers)):
+        row: Dict[str, Any] = {"raw": raw, "code": read.code, "qty": read.qty}
+        if read.doubt:
             row["proposed"] = True
-            row["reading"] = read
+            row["reading"] = read.doubt
         rows.append(row)
     return rows
 

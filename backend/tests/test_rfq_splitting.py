@@ -331,3 +331,245 @@ def test_blank_lines_are_dropped_and_nothing_else_is():
     rows = _split_rfq("Please quote for the following:\n\nCNMG 120408-MP, 10\n")
     assert len(rows) == 2
     assert rows[0]["code"] == "Please quote for the following:"
+
+
+# ── a row copied out of a spreadsheet ────────────────────────────────────────
+#
+# The rule was "the last number on the line", and in the order every purchase
+# system writes — item, quantity, rate, amount — the last number is money.
+# `2001174⇥10⇥450` was an order for four hundred and fifty, EXACT, and ready to
+# send.
+
+@pytest.mark.parametrize("line,code,qty", [
+    ("2001174\t5\t450.00", "2001174", 5),
+    ("3\t2001174\t10\t450.00", "2001174", 10),
+    ("2001174\t10\tNos\t450\t4500", "2001174", 10),
+    ("5\t2001174\t10\tNos\t450", "2001174", 10),
+    ("2001174\t82090090\t10", "2001174", 10),
+    ("2001174\t10\t82090090", "2001174", 10),
+    ("2001174\t1,500\t450.00", "2001174", 1500),
+    ("2001174\t10\t450.5", "2001174", 10),
+    ("2001174\t10\t@450\t18%", "2001174", 10),
+    ("Drill\t8.5\t10\t450.5", "Drill 8.5", 10),
+    ("1\t2001174\tCNMG 120408-49 - TN2000\t10\t450.00",
+     "2001174 CNMG 120408-49 - TN2000", 10),
+    ("CNMG\t120408\tTN2000\t10", "CNMG 120408 TN2000", 10),
+    ("| 2001174 | 10 |", "2001174", 10),
+    ("2001174;10", "2001174", 10),
+    ("1,2001174,CNMG 120408-49 TN2000,10,Nos,450", "2001174 CNMG 120408-49 TN2000", 10),
+])
+def test_a_table_row_is_read_by_its_columns(line, code, qty):
+    row = _one(line)
+    assert (row["code"], row["qty"]) == (code, qty)
+    assert not row.get("proposed"), "nothing on this row argues with the quantity"
+
+
+@pytest.mark.parametrize("line", ["2001174\t10\t450", "2001174\t10\t450\t4500",
+                                  "3\t2001174\t10\t450", "2001174\t82090090\t10\t450"])
+def test_a_rate_beside_the_quantity_is_never_the_quantity(line):
+    """Ten, and flagged: `item, rate, quantity` is written too, and with both of
+    them whole numbers nothing in the row says which this is."""
+    row = _one(line)
+    assert (row["code"], row["qty"]) == ("2001174", 10)
+    assert row.get("proposed") is True and "450" in row["reading"]
+
+
+@pytest.mark.parametrize("line", [
+    "2001174\t\t450", "2001174\t-\t450", "2001174\tTBC\t450", "2001174\t8209",
+    "2001174\t10.00\t450.00", "Drill\t10\t75\t5", "Drill\t8.50\t10",
+])
+def test_a_row_whose_quantity_cannot_be_told_is_one_and_flagged(line):
+    row = _one(line)
+    assert row["qty"] == 1
+    assert row.get("proposed") is True, f"{line!r} was read as if it were settled"
+
+
+def test_a_header_row_says_which_column_is_the_quantity():
+    """With the columns named there is nothing to infer, whatever their order —
+    and the heading itself stays a line, because nothing here drops one."""
+    heading, first, second, blank = _split_rfq(
+        "Sr No\tItem\tRate\tQty\tAmount\n"
+        "1\t2001174\t450\t10\t4500\n"
+        "2\t2561455\t500\t1,500\t750000\n"
+        "3\t2045826\t500\t\t\n")
+    assert heading.get("proposed") is True
+    assert [(r["code"], r["qty"], r.get("proposed")) for r in (first, second)] == [
+        ("2001174", 10, None), ("2561455", 1500, None)]
+    assert (blank["code"], blank["qty"], blank.get("proposed")) == ("2045826", 1, True)
+
+
+def test_a_sap_item_column_numbers_the_line_and_is_not_the_item():
+    row = _split_rfq(
+        "Item\tMaterial\tDescription\tHSN\tOrder Qty\tUOM\tNet Price\n"
+        "00010\t2001174\tCNMG 120408-49 - TN2000\t82090090\t10\tNOS\t450.00\n")[1]
+    assert (row["code"], row["qty"]) == ("2001174 CNMG 120408-49 - TN2000", 10)
+    assert not row.get("proposed")
+
+
+def test_a_header_is_not_applied_to_a_row_it_does_not_describe():
+    """Its item number would land under "Sr No" and its quantity under "Item"."""
+    row = _split_rfq("Sr No\tItem\tQty\tRate\n2001174\t10\t450\n")[1]
+    assert (row["code"], row["qty"], row.get("proposed")) == ("2001174", 10, True)
+    # A tariff column the heading forgot. `8250` has a tariff number's shape too,
+    # and under "Qty" it is an order.
+    misplaced, large = _split_rfq("Sr No\tItem\tQty\tRate\n1\t2001174\t82090090\t10\n"
+                                  "2\t2561455\t8250\t450\n")[1:]
+    assert (misplaced["qty"], misplaced.get("proposed")) == (10, None)
+    assert (large["qty"], large.get("proposed")) == (8250, None)
+
+
+def test_a_sentence_with_commas_is_not_a_header():
+    rows = _split_rfq("Please quote price, quantity and part code, thanks\n"
+                      "CNMG 120408, TN2000, 10 nos\n")
+    assert (rows[1]["code"], rows[1]["qty"]) == ("CNMG 120408, TN2000", 10)
+
+
+# ── digit groups ─────────────────────────────────────────────────────────────
+
+@pytest.mark.parametrize("line,qty", [
+    ("2001174 - 1,500 nos", 1500),
+    ("2001174 1,500 nos", 1500),
+    ("1,500 nos 2001174", 1500),
+    ("2001174 qty 1,500", 1500),
+    ("qty 1,500 2001174", 1500),
+    ("2001174, 1,500", 1500),
+    ("2001174 1,00,000 nos", 100000),
+    ("2001174 - 1,00,000", 100000),
+])
+def test_a_grouped_number_is_one_number(line, qty):
+    """`1,500 nos` was 500 of a code ending in 1: the comma that groups a number
+    was read as the comma that separates one."""
+    row = _one(line)
+    assert (row["code"], row["qty"]) == ("2001174", qty)
+    assert not row.get("proposed")
+
+
+# ── a number in front of the item ────────────────────────────────────────────
+
+@pytest.mark.parametrize("line", ["10 2001174", "10\t2001174", "10 x 2001174", "10 off 2001174",
+                                  "10\tNos\t2001174"])
+def test_a_quantity_may_come_first(line):
+    row = _one(line)
+    assert (row["code"], row["qty"]) == ("2001174", 10)
+    assert not row.get("proposed")
+
+
+@pytest.mark.parametrize("sep", [" ", "\t"])
+def test_a_column_counting_one_two_three_numbers_the_lines(sep):
+    rows = _split_rfq(f"1{sep}2001174\n2{sep}2561455\n3{sep}2045826\n")
+    assert [(r["code"], r["qty"]) for r in rows] == [
+        ("2001174", 1), ("2561455", 1), ("2045826", 1)]
+    assert not any(r.get("proposed") for r in rows)
+
+
+def test_a_line_number_is_not_ordered_when_the_quantity_is_missing():
+    """Three lines of a numbered list and the third has no quantity. It is not an
+    order for three."""
+    rows = _split_rfq("1\t2001174\t10\n2\t2561455\t20\n3\t2045826\n")
+    assert [r["qty"] for r in rows] == [10, 20, 1]
+    assert [bool(r.get("proposed")) for r in rows] == [False, False, True]
+
+
+def test_two_consecutive_numbers_could_be_either():
+    rows = _split_rfq("10 2001174\n11 2561455\n")
+    assert all(r["qty"] == 1 and r.get("proposed") for r in rows)
+
+
+def test_the_serial_number_beside_a_stated_quantity_is_not_part_of_the_item():
+    row = _one("5 2001174 10 nos")
+    assert (row["code"], row["qty"]) == ("2001174", 10)
+
+
+# ── the number against the unit is the quantity ──────────────────────────────
+
+@pytest.mark.parametrize("line,code", [
+    ("2001174 - 10 nos @ 450", "2001174"),
+    ("2001174 10 nos Rs. 450/-", "2001174"),
+    ("2001174 10 nos GST 18%", "2001174"),
+    ("2001174 10 nos MRP 890", "2001174"),
+    ("2001174 10 nos for Unit 2", "2001174 for Unit 2"),
+    ("2001174 10 nos Plant 3", "2001174 Plant 3"),
+    ("2001174 10 nos 450", "2001174 450"),
+])
+def test_a_later_number_does_not_replace_a_stated_quantity(line, code):
+    """These were orders for 450, 450, 18, 890, 2, 3 and 450. Flagged, because
+    what follows a quantity can be the requirement — but at the ten it says."""
+    row = _one(line)
+    assert (row["code"], row["qty"]) == (code, 10)
+    assert row.get("proposed") is True
+
+
+# ── a quantity stated, and not one this can read ─────────────────────────────
+
+@pytest.mark.parametrize("line", [
+    "2001174 10-20 nos", "2001174 10 to 20 nos", "2001174 10/20 nos", "2001174 10+2 nos",
+    "2001174 10 x 5 nos", "2001174 2 boxes", "2001174 - 1 box", "2001174 5 sets",
+    "2001174 3 pkts", "2001174 half dozen", "2001174 1.5 dozen",
+])
+def test_a_range_a_product_and_a_pack_are_flagged_not_guessed(line):
+    """`10 x 5 nos` was five, `10-20 nos` twenty, `2 boxes` one."""
+    row = _one(line)
+    assert (row["code"], row["qty"]) == ("2001174", 1)
+    assert row.get("proposed") is True
+    assert "quantity" in row["reading"]
+
+
+@pytest.mark.parametrize("line", [
+    "2001174 10 450", "2001174 10 + 2 free", "2001174 10 pis", "2001174 10.00",
+    "2001174 rev 2", "2001174 pack of 10", "CNMG 120408-PM 4325",
+    "2001174, 2561455, 2045826", "2001174 - 10 nos, 2561455 - 20 nos",
+])
+def test_a_number_nobody_can_explain_is_flagged(line):
+    row = _one(line)
+    assert row["qty"] == 1
+    assert row.get("proposed") is True, f"{line!r} was read as if it were settled"
+
+
+@pytest.mark.parametrize("line,qty", [("2001174 1 dozen", 12), ("2001174 - 2 doz", 24)])
+def test_a_dozen_is_twelve(line, qty):
+    row = _one(line)
+    assert (row["code"], row["qty"]) == ("2001174", qty)
+    assert not row.get("proposed")
+
+
+# ── dimensions ───────────────────────────────────────────────────────────────
+
+@pytest.mark.parametrize("line", ["End mill 10 x 10 x 25 x 75", "drill 8.5 x 100", "Drill 8",
+                                  "End mill dia 12", "CNMG 12 04 08"])
+def test_the_last_dimension_is_not_the_quantity(line):
+    """Seventy-five end mills of `10 x 10 x 25`: the size lost and the order made
+    up out of it. Whole, one, and flagged."""
+    row = _one(line)
+    assert (row["code"], row["qty"]) == (line, 1)
+    assert row.get("proposed") is True
+
+
+@pytest.mark.parametrize("line,code,qty", [
+    ("End mill 10 x 10 x 25 x 75 - 5 nos", "End mill 10 x 10 x 25 x 75", 5),
+    ("drill 8.5 x 100 - 5 nos", "drill 8.5 x 100", 5),
+    ("End mill 10x10x25x75 x5", "End mill 10x10x25x75", 5),
+    ("Tap M10 x 1.5 - 5 nos", "Tap M10 x 1.5", 5),
+    ("Drill 8 - 5 nos", "Drill 8", 5),
+    ("CNMG 432 - 500 nos", "CNMG 432", 500),
+    ("M6 SET SCREW 10 nos", "M6 SET SCREW", 10),
+])
+def test_a_stated_quantity_leaves_the_dimensions_alone(line, code, qty):
+    row = _one(line)
+    assert (row["code"], row["qty"]) == (code, qty)
+    assert not row.get("proposed")
+
+
+# ── shapes that worked before the table reader, and one typed character ──────
+
+@pytest.mark.parametrize("line", [
+    "2001174 - 10 nos", "2001174 x10", "2001174 x 10", "2001174, 10", "2001174 Qty-10",
+    "2001174 10pcs", "10 nos 2001174", "1. 2001174 - 10 nos", "2) 2001174 10",
+    "1\t2001174\t10", "82090090\t2001174\t10", "2001174 - 10", "2001174\t10", "2001174-10 nos",
+    # …and these, which carried a bullet, a slash or an apostrophe into the code.
+    "- 2001174 - 10 nos", "• 2001174 x 10", "2001174 / 10 nos", "2001174 10 no's",
+    "2001174 - 10 nos,",
+])
+def test_ten_of_an_item_number(line):
+    row = _one(line)
+    assert (row["code"], row["qty"]) == ("2001174", 10)
+    assert not row.get("proposed")

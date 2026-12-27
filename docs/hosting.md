@@ -535,6 +535,13 @@ move.
 `compose.yaml` fired. Compose names the variable; the generator command for it
 is beside it in `deploy/production.env.example`.
 
+**A setting in `.env.production` seems to do nothing.** Only the names listed in
+`compose.yaml` reach the containers. Every one in
+`deploy/production.env.example` is listed. One you took from
+[operations.md](operations.md) may not be: add it to the `x-backend-env` block,
+then `make deploy-up`. `docker compose --env-file .env.production config` prints
+what each container will receive, secrets included.
+
 **`AUTH_SECRET is …, which a production environment does not start with`.** The
 value is empty, printed in this repository or under 32 characters. An
 installation that ran on one before an upgrade stops here too:

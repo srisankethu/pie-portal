@@ -30,7 +30,9 @@ RUN python -m pip install --no-cache-dir -r backend/requirements.txt
 # /app/app would silently move both.
 COPY backend/ backend/
 COPY scripts/ scripts/
-COPY deploy/release.sh deploy/release.sh
+# Both halves of the release step: the script, and the role it creates after the
+# migration. Without the second it stops there and seeds no account.
+COPY deploy/release.sh deploy/provision_app_role.py deploy/
 
 # pie-parser is a private submodule. When it has been checked out in the build
 # context it is copied here and the catalogue below is decoded from its corpus;

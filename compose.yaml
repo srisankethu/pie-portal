@@ -20,7 +20,10 @@ name: pie-portal
 # *different* database than the one the API serves is a bad afternoon.
 #
 # The full setting reference is docs/operations.md; this is the subset a
-# deployment actually has to decide.
+# deployment actually has to decide. A name reaches the containers only by being
+# listed here: `--env-file` fills in the `${…}` below and passes nothing on by
+# itself. `tests/decision_platform/test_deploy_files.py` fails when
+# deploy/production.env.example documents a setting this block leaves out.
 x-backend-env: &backend-env
   APP_ENV: production
   DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-pie_portal}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env.production}@db:5432/${POSTGRES_DB:-pie_portal}
@@ -72,6 +75,11 @@ x-backend-env: &backend-env
   # Whether the Quote Builder reads prices from, and creates quotes in, the
   # connected books. Anything but "live" here means it does neither and says so.
   ZOHO_QUOTE_SERVICE: ${ZOHO_QUOTE_SERVICE:-}
+  # "Sign in with Zoho". Offered only while the first three are all set.
+  ZOHO_OAUTH_CLIENT_ID: ${ZOHO_OAUTH_CLIENT_ID:-}
+  ZOHO_OAUTH_CLIENT_SECRET: ${ZOHO_OAUTH_CLIENT_SECRET:-}
+  ZOHO_OAUTH_REDIRECT_URI: ${ZOHO_OAUTH_REDIRECT_URI:-}
+  FRONTEND_ORIGIN: ${FRONTEND_ORIGIN:-}
 
   # Background work goes through the durable queue here, because this is the
   # deployment where a thread loses it: `deploy-up` replaces containers, and a
@@ -123,6 +131,10 @@ x-backend-env: &backend-env
   AI_PROVIDER: ${AI_PROVIDER:-mock}
   ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
   AI_MODEL: ${AI_MODEL:-claude-haiku-4-5-20251001}
+  OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+  GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+  OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
+  OPENROUTER_MODEL: ${OPENROUTER_MODEL:-openrouter/free}
   # Indicative defaults produce confidently wrong money. docs/operations.md
   # calls setting these a go-live gate; they are here so it is one edit.
   AI_COST_PER_MTOK_INPUT: ${AI_COST_PER_MTOK_INPUT:-1.0}
@@ -131,6 +143,23 @@ x-backend-env: &backend-env
   DEFAULT_ORG_ID: ${DEFAULT_ORG_ID:-org_pie}
   DEFAULT_ORG_NAME: ${DEFAULT_ORG_NAME:-PIE}
   DEFAULT_CURRENCY: ${DEFAULT_CURRENCY:-INR}
+  SALES_TAX_RATE: ${SALES_TAX_RATE:-}
+  SALES_TAX_LABEL: ${SALES_TAX_LABEL:-}
+
+  LOG_LEVEL: ${LOG_LEVEL:-INFO}
+  LOG_FILE: ${LOG_FILE:-}
+  SYNC_LOG_MAX_LINES: ${SYNC_LOG_MAX_LINES:-5000}
+
+  # Where the operator is told about an enquiry or a plan request. Both are read
+  # by `python -m app.contact alert`, which the documented cron entry runs inside
+  # the `api` container.
+  ALERT_WEBHOOK: ${ALERT_WEBHOOK:-}
+  ALERT_WEBHOOK_HEADERS: ${ALERT_WEBHOOK_HEADERS:-}
+  ALERT_TIMEOUT_SECONDS: ${ALERT_TIMEOUT_SECONDS:-10}
+  RESEND_API_KEY: ${RESEND_API_KEY:-}
+  RESEND_FROM: ${RESEND_FROM:-}
+  RESEND_TO: ${RESEND_TO:-}
+  RESEND_TIMEOUT_SECONDS: ${RESEND_TIMEOUT_SECONDS:-10}
 
 x-api-build: &api-build
   context: .

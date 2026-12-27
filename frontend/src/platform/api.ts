@@ -1,5 +1,5 @@
 import type { MonetizationCalculation, MonetizationScorecard, MonetizationSegments } from "./types";
-import type { BindingChoice, DecoderArtifact, DecoderProposalResponse, AccessReport, Account, AccountItem, AiByokView, AiKeyTestResult, AiMetricsReport, AiReadiness, ApprovalRequest, AttributionEvaluation, AttributionEvents, AttributionRollup, AttributionSummary, CompanyCatalogue, CompanyCatalogues, ConnectionCheck, PhraseAliases, RetrievalReport, ConnectionsView, ConnectorCatalog, CustomerItemDetail, CustomerPortfolio, DataStatus, DecisionDetail, DecisionSummary, DecisionTrace, DemoOffer, DisclosureStatement, Entitlements, EntityGroup, EntityKind, ErasureState, ErpConnectInput, ErpDiscoveredCompany, FixedThresholds, FloorBacktest, GroupDetail, GroupKind, GroupList, Identity, IdentityCoverage, IdentityPolicy, IdentitySuggestion, MarginPolicy, MarginPolicyPatch, NewConnectionInput, ObservabilityDashboard, OnboardingView, OrgPolicy, PayloadsReport, PlatformSession, PlatformUser, QuoteFieldSpec, QuoteGate, Retrospective, Role, SignupOffer, SkippedRows, StatusFilter, SyncOptions, SyncRunLogPage, SyncStartResponse, SyncState, ThresholdView, UnrecordedQuotes, ZohoConnection, ZohoConnectionInput, ZohoCredential, ZohoSecret, ZohoVisibleOrg } from "./types";
+import type { BindingChoice, DecoderArtifact, DecoderProposalResponse, AccessReport, Account, AccountItem, AiByokView, AiKeyTestResult, AiMetricsReport, AiReadiness, ApprovalRequest, AttributionEvaluation, AttributionEvents, AttributionRollup, AttributionSummary, CompanyCatalogue, CompanyCatalogues, ConnectionCheck, PhraseAliases, RetrievalReport, ConnectionsView, ConnectorCatalog, CustomerItemDetail, CustomerPortfolio, DataStatus, DecisionDetail, DecisionSummary, DecisionTrace, DemoOffer, DisclosureStatement, Entitlements, EntityGroup, EntityKind, ErasureState, ErpConnectInput, ErpDiscoveredCompany, ErpField, FixedThresholds, FloorBacktest, GroupDetail, GroupKind, GroupList, Identity, IdentityCoverage, IdentityPolicy, IdentitySuggestion, MarginPolicy, MarginPolicyPatch, NewConnectionInput, ObservabilityDashboard, OnboardingView, OrgPolicy, PayloadsReport, PlatformSession, PlatformUser, QuoteFieldSpec, QuoteGate, Retrospective, Role, SignupOffer, SkippedRows, StatusFilter, SyncOptions, SyncRunLogPage, SyncStartResponse, SyncState, ThresholdView, UnrecordedQuotes, ZohoConnection, ZohoConnectionInput, ZohoCredential, ZohoSecret, ZohoVisibleOrg } from "./types";
 
 import { setMoneyCurrency } from "../money";
 import { setBusinessTimezone } from "../when";
@@ -1188,6 +1188,15 @@ export const papi = {
     req<{ fields: QuoteFieldSpec[]; kinds: string[]; can_manage: boolean }>(
       "/api/v1/admin/quote-fields",
       { method: "PUT", body: JSON.stringify({ fields }) }, t),
+
+  /** The ERP's own quote fields and which of them a salesperson is shown.
+   *  Managers read; an owner replaces the set of shown ones. */
+  getErpFields: (t: string) =>
+    req<{ fields: ErpField[]; can_manage: boolean }>("/api/v1/admin/erp-fields", {}, t),
+
+  showErpFields: (t: string, shown: string[]) =>
+    req<{ fields: ErpField[]; can_manage: boolean }>("/api/v1/admin/erp-fields",
+      { method: "PUT", body: JSON.stringify({ shown }) }, t),
 
   /** Owner only. Validated as a whole policy, not as a diff — one edit that is
    *  fine alone can invert the floor ladder against what is already saved. */

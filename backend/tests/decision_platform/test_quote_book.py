@@ -28,13 +28,14 @@ from app.commercial.insight import quote_book
 from app.db import get_session
 from app.domain import models
 from app.domain.enums import QuoteDocOutcome
-from app.routers import insight, platform_auth
+from app.routers import admin, insight, platform_auth
 from app.seed import SEED_PASSWORD, ensure_org_and_users
 
 ORG = "org_pie"
 
 MANAGER = "m.rao@pie.example"
 SALES = "r.nair@pie.example"
+OWNER = "s.menon@pie.example"
 
 NAMES = {"c1": "Acme Engineering", "c2": "Beta Works"}
 
@@ -420,6 +421,7 @@ def client(maker):
     app = FastAPI()
     app.include_router(platform_auth.router)
     app.include_router(insight.router)
+    app.include_router(admin.router)
 
     def _override():
         sess = maker()
@@ -473,6 +475,70 @@ def test_no_cost_or_margin_reaches_the_response(client):
 
     for word in ("cost", "margin", "unit_cost", "gross_profit"):
         assert word not in body, f"{word!r} reached the quote book"
+
+
+def _fields_on(client, email, ref="won"):
+    body = client.get("/api/v1/insight/quote-book", headers=_hdr(client, email)).json()
+    return next(q["attributes"] for q in body["quotes_listed"]
+                if q["quote_document_ref"] == ref)
+
+
+@pytest.fixture()
+def custom_fields(client, maker):
+    """One quote carrying a harmless field, one that is a cost, and the branch."""
+    s = maker()
+    s.query(models.QuoteDoc).filter_by(external_ref="won").one().source_attributes = {
+        "cf_quote_type": "Tender", "cf_expected_cost": "361.13", "branch_name": "Pune"}
+    s.commit()
+    s.close()
+    return client
+
+
+def test_a_custom_field_reaches_a_salesperson_only_once_an_owner_says_so(custom_fields):
+    """A business may keep its cost in a quote field, and its name does not say so."""
+    c = custom_fields
+    assert _fields_on(c, SALES) == {"branch_name": "Pune"}
+    assert "361.13" not in json.dumps(
+        c.get("/api/v1/insight/quote-book", headers=_hdr(c, SALES)).json())
+    assert _fields_on(c, MANAGER)["cf_expected_cost"] == "361.13"
+
+    r = c.put("/api/v1/admin/erp-fields", json={"shown": ["cf_quote_type"]},
+              headers=_hdr(c, OWNER))
+    assert r.status_code == 200, r.text
+    assert _fields_on(c, SALES) == {"branch_name": "Pune", "cf_quote_type": "Tender"}
+
+
+def test_the_owner_decides_on_the_name_a_count_and_a_value(custom_fields, maker):
+    c = custom_fields
+    listed = c.get("/api/v1/admin/erp-fields", headers=_hdr(c, MANAGER)).json()
+    assert listed["can_manage"] is False
+    assert listed["fields"] == [
+        {"key": "cf_expected_cost", "quotes": 1, "example": "361.13", "shown_to_sales": False},
+        {"key": "cf_quote_type", "quotes": 1, "example": "Tender", "shown_to_sales": False}]
+
+    for who, code in ((SALES, 403), (MANAGER, 403), (OWNER, 200)):
+        assert c.put("/api/v1/admin/erp-fields", json={"shown": ["cf_quote_type"]},
+                     headers=_hdr(c, who)).status_code == code
+    assert c.get("/api/v1/admin/erp-fields", headers=_hdr(c, SALES)).status_code == 403
+    # Named before any quote carries it, it would start showing unseen.
+    ahead = c.put("/api/v1/admin/erp-fields", json={"shown": ["cf_not_yet"]},
+                  headers=_hdr(c, OWNER))
+    assert ahead.status_code == 400 and "cf_not_yet" in ahead.json()["detail"]
+
+    entry = maker().query(models.AuditEntry).filter_by(action="ERP_FIELDS_SHOWN").one()
+    assert entry.detail == {"from": [], "to": ["cf_quote_type"]}
+
+
+def test_a_row_serialised_without_saying_for_whom_carries_no_custom_field(maker):
+    s = maker()
+    _doc(s, "q1")
+    s.flush()
+    s.query(models.QuoteDoc).one().source_attributes = {"cf_x": "1"}
+    s.commit()
+    s.close()
+    row = _build(maker)[0]
+    assert row.to_dict()["attributes"] == {}
+    assert row.to_dict(fields=None)["attributes"] == {"cf_x": "1"}
 
 
 def test_the_page_says_how_much_of_the_book_it_is_not_showing(client):

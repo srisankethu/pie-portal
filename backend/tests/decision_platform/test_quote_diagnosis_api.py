@@ -566,6 +566,30 @@ def test_a_salesperson_still_cannot_walk_the_price_with_the_reading_wired(
     assert all(str(price) in text for price, text in echoed.items()), echoed
 
 
+def test_another_desks_account_answers_like_a_customer_nobody_knows(client):
+    """The assessment screen refused this customer to this person and the
+    diagnosis beside it answered with what they pay and how often they buy."""
+    with client.Maker() as s:
+        s.get(models.Customer, "c1").assigned_user_id = "usr_somebody_else"
+        s.commit()
+
+    def ask(email, customer):
+        r = client.post("/api/v1/quote-diagnosis/assess", headers=_hdr(client, email),
+                        json={"quote_id": "q-probe", "record": False,
+                              "lines": [{"line_id": "L1", "product_id": "p1",
+                                         "customer_id": customer, "qty": 10,
+                                         "quoted_unit_price": 850.0}]})
+        assert r.status_code == 200, r.text
+        return r.json()
+
+    nobody = ask(SALES, "No Such Company")
+    assert ask(SALES, "c1") == nobody
+    assert ask(SALES, "Acme Engineering") == nobody
+    assert nobody["lines"][0]["comparable"] is False
+    # A manager is narrowed to no account, and the history is there to be read.
+    assert ask(MANAGER, "c1")["lines"][0]["comparable"] is True
+
+
 # ── what is on record is read by whoever holds the quote ─────────────────────
 
 def test_the_stored_diagnoses_answer_only_for_a_quote_the_reader_holds(client):

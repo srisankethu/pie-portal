@@ -37,7 +37,7 @@ from pydantic import BaseModel, Field, create_model, field_validator
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from .. import clock, approvals, memberships, quote_fields
+from .. import clock, approvals, erp_fields, memberships, quote_fields
 from ..authz import (Principal, current_principal, open_session,
                      require_manager_or_owner, require_owner,
                      revoke_all_sessions, set_session_cookie)
@@ -51,6 +51,7 @@ from ..passwords import (
     password_problem,
     verify_password,
 )
+from ..trust import audit
 
 log = logging.getLogger("pie_portal.admin")
 
@@ -632,3 +633,40 @@ def replace_quote_fields(
              principal.user_id, len(rows))
     return {"fields": [quote_fields.to_dict(d) for d in rows],
             "kinds": list(quote_fields.KINDS), "can_manage": True}
+
+
+# ── the ERP's own fields ────────────────────────────────────────────────────
+class ShowErpFields(BaseModel):
+    shown: list[str]
+
+
+@router.get("/erp-fields")
+def get_erp_fields(
+    principal: Principal = Depends(require_manager_or_owner),
+    session: Session = Depends(get_session),
+) -> dict:
+    """The fields this organization's ERP puts on a quote, and which of them a
+    salesperson is shown. Managers read; an owner decides (``PUT``)."""
+    return {"fields": erp_fields.listing(session, principal.organization_id),
+            "can_manage": principal.role is Role.OWNER}
+
+
+@router.put("/erp-fields")
+def show_erp_fields(
+    body: ShowErpFields,
+    principal: Principal = Depends(require_owner),
+    session: Session = Depends(get_session),
+) -> dict:
+    """Say which of them a salesperson may see. Everything else stays with
+    management."""
+    org = principal.organization_id
+    before = erp_fields.marked(session, org)
+    try:
+        fields = erp_fields.show(session, org, body.shown)
+    except erp_fields.FieldError as e:
+        raise HTTPException(http.HTTP_400_BAD_REQUEST, str(e))
+    audit.append(session, organization_id=org, action="ERP_FIELDS_SHOWN",
+                 actor=principal, subject_type="organization", subject_id=org,
+                 detail={"from": sorted(before),
+                         "to": sorted(f["key"] for f in fields if f["shown_to_sales"])})
+    return {"fields": fields, "can_manage": True}

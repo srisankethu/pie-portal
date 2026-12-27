@@ -522,6 +522,10 @@ export default function PlatformApp() {
     setSummaries(null);
     setDetails({});
     setUnread(null);
+    // And every row the screens read for themselves. The cache is this page's,
+    // not the session's, so the next person to sign in here was drawn the last
+    // one's margins until each screen had asked again.
+    queryClient.clear();
     // Back to the public front, not to a bare form: signing out is leaving.
     setDoor("landing");
     // And leaving takes the address with it. The door changed here and the URL
@@ -543,7 +547,7 @@ export default function PlatformApp() {
     // says so.
     intended.current = null;
     navigate(PATH.home, { replace: true });
-  }, [navigate]);
+  }, [navigate, queryClient]);
 
   const signOut = useCallback(() => {
     // Tell the server first, and do not wait for it or let it fail the sign-out:
@@ -602,12 +606,13 @@ export default function PlatformApp() {
     setSummaries(null);
     setDetails({});
     setUnread(null);
+    queryClient.clear();
     setSession(next);
     // A toast, because this tab keeps its shell: `notice` has no renderer while
     // a session exists, so this sentence was being set and never seen — the tab
     // silently became somebody else.
     flash(`Signed in as ${next.name} in another tab.`);
-  }), [forgetSession, flash]);
+  }), [forgetSession, flash, queryClient]);
 
   // Registered once for the whole app. Before this, a 401 was recognised only
   // where a screen remembered to ask `isAuthError` — three call sites, all on
@@ -1027,7 +1032,9 @@ export default function PlatformApp() {
             customer-group select of their own, so setting one left the other
             answering about the whole book. `groupScope.tsx` declares which
             pages take which kinds and renders the controls once. */}
-        <GroupScopeProvider token={session.token} ability={ability}>
+        {/* Keyed on the person, so a tab that becomes somebody else also drops
+            what a mounted screen is holding in its own state. */}
+        <GroupScopeProvider key={session.user_id} token={session.token} ability={ability}>
           {/* One boundary for every route, rather than one per screen: the
               fallback is only ever on screen for the moment a chunk is in
               flight, and thirty boundaries would be thirty places to get the

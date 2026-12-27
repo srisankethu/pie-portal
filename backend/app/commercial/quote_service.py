@@ -579,12 +579,17 @@ def summarize(assessment: QuoteAssessment, role: Role) -> dict:
 
     Omitted for a salesperson rather than zeroed, for the reason the MFLOOR fix
     in ``store.py`` gives: a zero still answers the question.
+
+    ``exceptions_total`` counts what this role is shown. Counted over the raw
+    list it moved when a withheld rule fired, and walking the price to where it
+    moved gave the median other customers pay.
     """
     exceptions = [e for ln in assessment.lines for e in ln.exceptions]
     out = {
         "lines_assessed": len(assessment.lines),
         "lines_unresolved": len(assessment.unresolved),
-        "exceptions_total": len(exceptions),
+        "exceptions_total": sum(len(project(ln, role)["exceptions"])
+                                for ln in assessment.lines),
         "insufficient_data": sum(
             1 for ln in assessment.lines
             if ln.data_sufficiency is EvidenceSufficiency.INSUFFICIENT),

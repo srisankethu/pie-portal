@@ -320,6 +320,21 @@ def test_a_salesperson_cannot_bracket_the_peer_median(client):
     assert not (codes & {"BELOW_PEER_MEDIAN", "ABOVE_PEER_MEDIAN"})
 
 
+def test_a_salesperson_cannot_walk_the_exception_count_to_the_peer_median(client):
+    """The rules were withheld and the total still counted them, so the price at
+    which the total moved without anything appearing was the bracket again.
+
+    168 is the median here: the sweep crosses both sides of it.
+    """
+    for price in (120.0, 145.0, 160.0, 168.0, 180.0, 200.0, 260.0):
+        body = _assess(client, SALES, [_line("L1", price=price)])
+        assert body["summary"]["exceptions_total"] == len(body["lines"][0]["exceptions"]), price
+    # And the control: these prices do move the count for somebody who may know.
+    mgmt = {_assess(client, MANAGER, [_line("L1", price=p)])["summary"]["exceptions_total"]
+            for p in (145.0, 168.0, 260.0)}
+    assert len(mgmt) > 1
+
+
 def test_the_quote_summary_withholds_the_counts_derived_from_cost(client):
     """A count over lines the caller priced is a sharper oracle than the
     per-line flag: two hundred probes in one request turn it into a rank.

@@ -780,8 +780,8 @@ def execute_sync(session: Session, run: models.SyncRun, *,
         # 05:30 in India that is yesterday: an invoice raised this morning is
         # dated after the last window and is not listed.
         org_row = session.get(models.Organization, org)
-        windows = plan_windows(since, _clock_today(
-            getattr(org_row, "timezone", None) or None))
+        today = _clock_today(getattr(org_row, "timezone", None) or None)
+        windows = plan_windows(since, today)
         # Per company, because that is what the progress counter is counting.
         run.windows_total = len(windows) * len(targets)
         run.windows_done = 0
@@ -800,7 +800,7 @@ def execute_sync(session: Session, run: models.SyncRun, *,
             # Stock and Customers screens able to name the connector ("Zoho")
             # and never the book.
             due = catalogue_due(session, org, target.connection_id,
-                                today=_clock_today(None), full=full,
+                                today=today, full=full,
                                 incremental=incremental)
             svc = SyncService(session, source_for(since, None, target.connection_id), org,
                               resume=not full, on_phase=phase,
@@ -923,22 +923,25 @@ def execute_sync(session: Session, run: models.SyncRun, *,
         # that reports zero here read nothing it had not already read, which is
         # the difference between "the backfill worked" and "the backfill was a
         # no-op" — indistinguishable from the outside until now.
+        #
+        # Collected here and assigned once, at the end: written onto the row as
+        # they are met, these were replaced by that last assignment, and the
+        # daily reading below was taken on every sync for want of its own mark.
+        notes: dict = {}
         if report.windows_listed_in_full:
-            run.notes = {**(run.notes or {}),
-                         "windows_listed_in_full": report.windows_listed_in_full}
+            notes["windows_listed_in_full"] = report.windows_listed_in_full
         # Which companies' masters and shelf this run actually read, and on what
         # day — the fact the next sync reads to decide whether today's reading
         # has been taken. Per connection, because three connected companies are
         # three books and one of them being read says nothing about the others.
+        # Only the pulls that ended: one cut short may have stopped inside the
+        # item list. The business's day, which is what the shelf is dated by.
         read_today = {
-            (s_done.connection_id or ""): _clock_today(None).isoformat()
-            for s_done in services if s_done.report.catalogue_read
+            (s_done.connection_id or ""): today.isoformat()
+            for s_done in finished if s_done.report.catalogue_read
         }
         if read_today:
-            run.notes = {**(run.notes or {}),
-                         CATALOGUE_READ_NOTE: {
-                             **((run.notes or {}).get(CATALOGUE_READ_NOTE) or {}),
-                             **read_today}}
+            notes[CATALOGUE_READ_NOTE] = read_today
         run.skipped_count = len(report.skipped)
         run.skipped_sample = report.skipped[:20]
         # And the whole list, per company, in its own table — the sample above
@@ -962,7 +965,6 @@ def execute_sync(session: Session, run: models.SyncRun, *,
         run.heartbeat_at = _now()
         # Persisted rather than returned: the caller that asked for this sync
         # got its response minutes ago, so the row is what the screen reads.
-        notes: dict = {}
         if any(demo_removed.values()):
             notes["demo_data_removed"] = demo_removed
         # Merged, not assigned over. The analysis phases used to write their own

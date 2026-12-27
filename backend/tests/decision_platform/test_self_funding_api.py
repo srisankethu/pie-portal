@@ -89,6 +89,13 @@ def _sale(session, customer, product, on: date, revenue: str, ref: str):
     session.flush()
 
 
+def _synced(session, connection_id: str, since: date, status: str = "OK"):
+    session.add(models.SyncRun(
+        organization_id=_org(), connection_id=connection_id, source="api",
+        status=status, since=since))
+    session.flush()
+
+
 @pytest.fixture()
 def book(session):
     """Two trading entities, with revenue either side of the FY2024-25 line."""
@@ -99,6 +106,8 @@ def book(session):
     _sale(session, fourU, item, date(2023, 9, 1), "4000000", "s-2")
     _sale(session, sls, item, date(2024, 9, 1), "8000000", "s-3")
     _sale(session, fourU, item, date(2024, 9, 1), "6000000", "s-4")
+    for connection_id in ("cx-sls", "cx-4u"):
+        _synced(session, connection_id, date(2023, 4, 1))
     session.commit()
     return sls, fourU
 
@@ -207,3 +216,34 @@ def test_a_fully_confirmed_year_reads_across_both_entities(session, book):
     assert body["verdict"] == "UNDETERMINED"
     assert [e["label"] for e in body["entities"]] == [
         "4U Precision", "SLS Engineers"]
+
+
+def test_a_book_imported_part_way_through_the_earlier_year_is_not_read_as_growth(
+        session):
+    """Two companies with September as their first invoice. What says whether the
+    months before it are empty or missing is how far back the sync asked."""
+    client, token = _api(session)
+    sls = _entity(session, "cx-sls", "SLS Engineers")
+    fourU = _entity(session, "cx-4u", "4U Precision")
+    item = _product(session)
+    for i, customer in enumerate((sls, fourU)):
+        _sale(session, customer, item, date(2023, 9, 1), "4000000", f"a-{i}")
+        _sale(session, customer, item, date(2024, 9, 1), "12000000", f"b-{i}")
+    _synced(session, "cx-sls", date(2023, 4, 1))
+    # Asked for the whole year and did not finish, so it vouches for nothing.
+    _synced(session, "cx-4u", date(2023, 4, 1), status="PARTIAL")
+    _synced(session, "cx-4u", date(2023, 8, 20))
+    _confirm(session, **{"cx-sls": "900000", "cx-4u": "500000"})
+
+    def read() -> dict:
+        return client.get("/api/v1/insight/self-funding",
+                          headers=token(OWNER)).json()
+
+    body = read()
+    assert body["confirmed"] is False
+    assert "4U Precision's from 2023-08-20" in body["empty_reason"]
+    assert "revenue_growth" not in body
+
+    _synced(session, "cx-4u", date(2023, 4, 1))
+    session.commit()
+    assert read()["confirmed"] is True

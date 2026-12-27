@@ -749,7 +749,7 @@ the cost fields.
 | **Opportunities** `#/opportunities` | mgmt | Well-evidenced money headlined (weak evidence excluded, stated); ranked bars (length = money, opacity = evidence) → row click opens the account | — |
 | **Lost revenue** `#/lost-revenue` | mgmt | Total lost vs prior period → causes (STOPPED_BUYING / COST_INCREASE_NOT_PASSED / MARGIN_EROSION / UNEXPLAINED — hatched, "a gap, not guessed at") → up to 5 customer links per cause | — |
 | **Journey** `#/journey` | all | Monthly NEW/RECOVERED/GROWN/STABLE/SHRUNK/LOST bands → band click opens the largest movers grid → customer links; "gone quiet" dormant list below | — |
-| **Simulator** `#/simulate` | mgmt | Scenario radios (price change / lift to a margin floor; `?scenario=` validated against the server list, unknown falls back) → sliders → auto-runs `POST /insight/simulate` → break-even first ("not recoverable" when no volume compensates), Today vs At-your-assumption; blocked scenarios listed with reasons | nothing persisted |
+| **Simulator** `#/simulate` | mgmt | Scenario radios (price change / lift to a margin floor / win back quiet customers, who are the ones the home page counts, valued at what they earned in the last twelve months; `?scenario=` validated against the server list, unknown falls back) → sliders → auto-runs `POST /insight/simulate` → break-even first ("not recoverable" when no volume compensates), Today vs At-your-assumption; blocked scenarios listed with reasons | nothing persisted |
 | **Landscape** `#/landscape` | mgmt | Subject seg (customer×item / item) × vertical (margin / growth) → quadrant scatter with a fenced "no margin on record" rail → quadrant focus mode (axis rescales, warned; table becomes a worklist) → dot drills to account or `stock?item=` | — |
 | **Mix shift** `#/composition` | all | By customer/item × revenue/orders × months → "Biggest shift" in points → small multiples (top six + folded other, footnoted) → customer names link; item names deliberately do not | — |
 | **Rhythm** `#/cadence` | all | Day-of-month wheel + "past their own cycle" grid ("usually every Nd" / "only N orders — no rhythm yet"; Overdue chip only when true) → row opens account | — |
@@ -2099,8 +2099,8 @@ shims, are mounted but are not flows and are not listed here.
 | GET | `/api/v1/insight/quote-pricing` | manager/owner | Losing vs winning median price per item/quantity band, margin on wins vs losses, gap vs the customer's own price history — the margin behind the… |
 | GET | `/api/v1/insight/revenue-flow` | signed-in | Revenue waterfall buckets with top movers for drill |
 | GET | `/api/v1/insight/schemes` | manager/owner | Target wall: progress vs pace, secured/at-stake scheme value, projection or refusal |
-| GET | `/api/v1/insight/self-funding` | owner | Retained PAT vs revenue growth per entity; blocked until each entity's figure is confirmed |
-| POST | `/api/v1/insight/simulate` | manager/owner | Run PRICE_CHANGE / MARGIN_FLOOR scenario; deterministic, same inputs same answer |
+| GET | `/api/v1/insight/self-funding` | owner | Retained PAT vs revenue growth per entity; blocked until each entity's figure is confirmed and its sales are on file from the start of the earlier year |
+| POST | `/api/v1/insight/simulate` | manager/owner | Run PRICE_CHANGE / MARGIN_FLOOR / CUSTOMER_RECOVERY scenario; deterministic, same inputs same answer |
 | GET | `/api/v1/insight/simulate/scenarios` | manager/owner | Which scenarios can run, and which are blocked on data with reasons |
 | GET | `/api/v1/insight/stock` | signed-in | Shelf: KPIs, server-defined filters, per-item drain/health/buyers, operational groups, unavailable list |
 | GET | `/api/v1/insight/storyboard` | signed-in | Home briefing beats: what changed / why / where to go |

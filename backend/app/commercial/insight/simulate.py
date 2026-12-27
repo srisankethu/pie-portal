@@ -44,6 +44,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from ...domain import models
+from ..portfolio import costed_revenue_12m
 from . import absence
 
 PRICE_CHANGE = "PRICE_CHANGE"
@@ -91,6 +92,10 @@ class Line:
     unit_price: Optional[float]
     unit_cost: Optional[float]
     current_margin: Optional[float]
+    #: ``None`` where nothing sold in the twelve months has a cost on record.
+    gross_profit_12m: Optional[float] = None
+    #: The part of ``revenue_12m`` that profit was earned on.
+    costed_revenue_12m: float = 0.0
 
     @property
     def priced(self) -> bool:
@@ -122,7 +127,9 @@ def load_lines(session: Session, org: str, *, customer_id: Optional[str] = None,
              qty_recent=_f(r.qty_recent) or 0.0,
              unit_price=_f(r.current_sell_price),
              unit_cost=_f(r.current_effective_cost),
-             current_margin=_f(r.current_margin))
+             current_margin=_f(r.current_margin),
+             gross_profit_12m=_f(r.gross_profit_12m),
+             costed_revenue_12m=float(costed_revenue_12m(r)))
         for r in session.scalars(stmt).all()
     ]
 
@@ -271,6 +278,12 @@ def customer_recovery(lines: Iterable[Line], *, customer_ids: list[str],
     Uses each customer's *own* trailing revenue rather than an average, because
     an average recovery is a number about nobody. ``recovery_share`` scales it
     for a partial win-back and is the only assumption in play.
+
+    Profit is what the relationship earned over those twelve months, as stored.
+    Not the recent-window margin: a customer worth winning back has bought
+    nothing recently, so they have none. Two things are named rather than
+    counted as nothing: revenue sold with no cost on record, whose profit is not
+    known, and customers whose last order is older than the twelve months.
     """
     wanted = set(customer_ids)
     rows = [ln for ln in lines if ln.customer_id in wanted]
@@ -279,27 +292,40 @@ def customer_recovery(lines: Iterable[Line], *, customer_ids: list[str],
     for ln in rows:
         entry = by_customer.setdefault(ln.customer_id, {
             "customer_id": ln.customer_id, "label": ln.customer_label,
-            "revenue_12m": 0.0, "gross_profit_12m": 0.0})
+            "revenue_12m": 0.0, "costed_revenue_12m": 0.0,
+            "gross_profit_12m": None})
         entry["revenue_12m"] += ln.revenue_12m
-        if ln.current_margin is not None:
-            entry["gross_profit_12m"] += ln.revenue_12m * ln.current_margin
+        if ln.gross_profit_12m is not None:
+            entry["costed_revenue_12m"] += ln.costed_revenue_12m
+            entry["gross_profit_12m"] = (
+                (entry["gross_profit_12m"] or 0.0) + ln.gross_profit_12m)
 
     recovered = []
     for entry in by_customer.values():
+        if entry["revenue_12m"] <= 0:
+            continue
+        profit = entry["gross_profit_12m"]
         recovered.append({
             **{k: (round(v, 2) if isinstance(v, float) else v)
                for k, v in entry.items()},
             "recovered_revenue": round(entry["revenue_12m"] * recovery_share, 2),
-            "recovered_profit": round(entry["gross_profit_12m"] * recovery_share, 2),
+            "recovered_profit": (round(profit * recovery_share, 2)
+                                 if profit is not None else None),
         })
     recovered.sort(key=lambda r: r["recovered_revenue"], reverse=True)
+    profits = [r["recovered_profit"] for r in recovered
+               if r["recovered_profit"] is not None]
 
     return {
         "scenario": CUSTOMER_RECOVERY,
         "inputs": {"customer_ids": list(customer_ids),
                    "recovery_share": recovery_share},
         "recovered_revenue": round(sum(r["recovered_revenue"] for r in recovered), 2),
-        "recovered_profit": round(sum(r["recovered_profit"] for r in recovered), 2),
+        "recovered_profit": round(sum(profits), 2) if profits else None,
+        "uncosted_revenue": round(sum(r["revenue_12m"] - r["costed_revenue_12m"]
+                                      for r in recovered) * recovery_share, 2),
+        "customers_considered": len(wanted),
+        "customers_without_recent_trade": len(wanted) - len(recovered),
         "assumption_note": (
             "Each customer valued at their own trailing twelve months, scaled by "
             "the recovery share you set. It is what the relationship was worth, "

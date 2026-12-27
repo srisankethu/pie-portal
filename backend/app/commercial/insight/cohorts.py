@@ -29,6 +29,7 @@ from ..economics import aggregate, line_economics
 from . import absence
 from .flow import LOST, kind_of
 from .periods import Comparison, Period, comparison, months_back, revenue_in
+from .series import TradeRow
 
 #: A customer with no order for this long is dormant rather than merely quiet.
 #: Expressed in months and deliberately generous: a distributor's customer who
@@ -188,11 +189,15 @@ def migration(sales: Iterable[SaleRow], names: dict[str, str],
     }
 
 
-def dormancy(sales: Iterable[SaleRow], names: dict[str, str], as_of: date) -> dict:
+def dormancy(sales: Iterable[TradeRow], names: dict[str, str], as_of: date,
+             *, limit: Optional[int] = 50) -> dict:
     """Customers whose last order is old enough to be a decision.
 
     Not a churn prediction — an observation with a date attached. The platform
     has no basis for the former and every basis for the latter.
+
+    ``limit`` bounds the list a screen draws, never ``count``; ``None`` is for a
+    caller working something out about all of them.
     """
     grouped = agg.by_customer(sales)
     cutoff_month = as_of.year * 12 + as_of.month - DORMANT_AFTER_MONTHS
@@ -209,7 +214,7 @@ def dormancy(sales: Iterable[SaleRow], names: dict[str, str], as_of: date) -> di
             })
     dormant.sort(key=lambda d: d["lifetime_revenue"], reverse=True)
     return {"threshold_months": DORMANT_AFTER_MONTHS, "count": len(dormant),
-            "customers": dormant[:50]}
+            "customers": dormant[:limit]}
 
 
 def lost_revenue(sales: Iterable[SaleRow], names: dict[str, str],

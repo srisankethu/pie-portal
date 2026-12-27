@@ -618,6 +618,50 @@ def test_the_timeline_names_what_it_cannot_show_for_every_role(client):
         assert any(u["series"] == "payment_behaviour" for u in body["unavailable"])
 
 
+# ── winning back the customers the home page says went quiet ────────────────
+def test_model_it_values_the_quiet_customers_the_home_page_counted(client):
+    """"Model it" named nobody and was refused, and a customer named by hand was
+    worth no profit: it was read off the recent margin, which somebody who has
+    stopped buying does not have."""
+    s = client.Maker()
+    s.add(models.Product(product_id="p-nocost", organization_id=ORG,
+                         external_id="p-nocost", name="Never costed"))
+    s.flush()
+    for cid, product, price, days in (("quiet", "p1", 150, [320, 300, 250]),
+                                      ("quiet-nocost", "p-nocost", 70, [260]),
+                                      ("long-gone", "p1", 150, [500])):
+        s.add(models.Customer(customer_id=cid, organization_id=ORG,
+                              external_id=cid, name=cid))
+        for ago in days:
+            s.add(models.SalesTxn(
+                organization_id=ORG, external_ref=f"{cid}{ago}:1", customer_id=cid,
+                product_id=product, date=_d(ago), qty=Decimal(10),
+                unit_price=Decimal(price), line_revenue=Decimal(price * 10),
+                source_ref={"record_type": "invoice", "record_id": f"{cid}{ago}"}))
+    s.flush()
+    recompute(s, ORG, as_of=AS_OF)
+    s.commit()
+    s.close()
+    hdr = _hdr(client, "m.rao@pie.example")
+
+    beats = client.get("/api/v1/insight/storyboard", headers=hdr).json()["beats"]
+    beat = next(b for b in beats if b["action"].get("simulate") == "CUSTOMER_RECOVERY")
+    r = client.post("/api/v1/insight/simulate", headers=hdr,
+                    json={"scenario": beat["action"]["simulate"], "recovery_share": 0.5})
+    assert r.status_code == 200, r.text
+    body = r.json()
+
+    assert body["customers_considered"] == beat["change"]["count"] == 3
+    # Half of three orders at 1,500 against a cost of 1,000, and of 700 sold
+    # with no cost on record, whose profit is unknown rather than nothing.
+    assert body["recovered_revenue"] == 2600
+    assert body["recovered_profit"] == 750
+    assert body["uncosted_revenue"] == 350
+    assert body["customers_without_recent_trade"] == 1
+    alone = {c["customer_id"]: c["recovered_profit"] for c in body["customers"]}
+    assert alone == {"quiet": 750, "quiet-nocost": None}
+
+
 # ── the directory: active by default, and choosable from ────────────────────
 def _mark_inactive(client, customer_id: str) -> None:
     s = client.Maker()

@@ -45,6 +45,7 @@ from . import approvals, clock, memberships, quote_fields, quote_merge
 from .commercial import quote_service
 from .commercial.config import CommercialThresholds
 from .commercial.policy import load_for_org
+from .company import sales_tax_for
 from .config import settings
 from .domain import models
 from .domain.enums import ApprovalKind, ApprovalStatus, QuoteDocumentWriteState, Role
@@ -782,7 +783,9 @@ def list_drafts(session: Session, org: str, *, user_id: str = "",
         session, org, human_by_quote.values(), written=sent_by_quote)
     needs = approval_needs(session, org, quotes)
     out = []
+    tax = sales_tax_for(session, org)
     for row, quote in zip(rows, quotes):
+        quote.salesTax = tax
         summary = quote.to_dict(False)["summary"]
         sent = sent_by_quote[quote.id]
         out.append({

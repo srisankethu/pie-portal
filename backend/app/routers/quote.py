@@ -33,6 +33,7 @@ from .. import (approvals, clock, enquiry, quote_fields, quote_merge, quote_work
 from ..authz import Principal, current_principal, is_demo_org
 from ..commercial import policy as policy_service, quote_service
 from ..commercial.insight import quote_book
+from ..company import sales_tax_for
 from ..domain import models
 from ..domain.enums import QuoteDocumentChannel, QuoteDocumentWriteState, QuoteOutcomeStatus
 from ..domain.origin import Companies
@@ -1768,8 +1769,9 @@ def _view(session: Session, principal: Principal, q: Quote) -> dict[str, Any]:
     content has moved, so the chip can say "amended since" rather than implying
     the customer holds what is on screen.
     """
-    out = q.to_dict(principal.is_manager_or_owner)
     org = principal.organization_id
+    q.salesTax = sales_tax_for(session, org)
+    out = q.to_dict(principal.is_manager_or_owner)
     policy = approvals.get_policy(session, org)
     out["owner"] = None if not q.ownerId else {
         "id": q.ownerId,

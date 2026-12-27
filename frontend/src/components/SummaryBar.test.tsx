@@ -192,3 +192,29 @@ describe("the send button", () => {
     expect(screen.getByText(/Covers 13 of 14 lines/)).toBeInTheDocument();
   });
 });
+
+describe("a company that has not said what tax it charges", () => {
+  const summary = (defaultRate: number | null, assumed: number) => ({
+    summary: { subtotal: 1000, tax: 0, taxLabel: "Sales tax", taxRate: defaultRate,
+               taxBasis: { known: 0, assumed, defaultRate }, grand: 1000,
+               total: 2, unpriced: 0, atListPrice: 0 },
+  }) as unknown as Partial<Quote>;
+
+  it("says so under the total, which is short of the tax", () => {
+    show([], null, summary(null, 2));
+    expect(screen.getByText("No tax on 2 line(s): no rate in the books or in Settings"))
+      .toBeInTheDocument();
+  });
+
+  it("prints the rate an owner set and not one near it", () => {
+    const s = summary(0.0825, 2) as Quote;
+    show([], null, { summary: { ...s.summary, tax: 82.5 } });
+    expect(screen.getByText("Sales tax 8.25%")).toBeInTheDocument();
+    expect(screen.getByText(/^8\.25% assumed on 2 line/)).toBeInTheDocument();
+  });
+
+  it("says nothing where the answer is that none is charged", () => {
+    show([], null, summary(0, 2));
+    expect(screen.queryByText(/No tax on/)).not.toBeInTheDocument();
+  });
+});

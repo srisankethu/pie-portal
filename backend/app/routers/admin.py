@@ -37,7 +37,8 @@ from pydantic import BaseModel, Field, create_model, field_validator
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from .. import clock, approvals, erp_fields, memberships, quote_fields, tenancy
+from .. import (approvals, clock, company, erp_fields, memberships, quote_fields,
+                tenancy)
 from ..authz import (Principal, current_principal, open_session,
                      require_manager_or_owner, require_owner, reset_login_failures,
                      revoke_all_sessions, set_session_cookie)
@@ -679,6 +680,59 @@ def replace_quote_fields(
              principal.user_id, len(rows))
     return {"fields": [quote_fields.to_dict(d) for d in rows],
             "kinds": list(quote_fields.KINDS), "can_manage": True}
+
+
+# ── the company itself ──────────────────────────────────────────────────────
+class CompanyDetails(BaseModel):
+    """All of them at once, so a blank one is a decision and not an omission."""
+
+    timezone: Optional[str] = Field(max_length=64)
+    country: Optional[str] = Field(max_length=8)
+    sales_tax_label: str = Field(max_length=64)
+    #: A ratio (0.05, not 5). ``None`` is "not set", which adds no tax to a
+    #: quote and says so; 0 is a company that charges none.
+    sales_tax_rate: Optional[float]
+
+
+def _company_view(details: dict, principal: Principal) -> dict:
+    return {"company": details,
+            # The zone its days are measured in now, set or not. A company that
+            # has not said runs on the deployment's clock and is told whose.
+            "timezone_in_use": str(clock.zone(details["timezone"])),
+            "can_manage": principal.role is Role.OWNER}
+
+
+@router.get("/company")
+def get_company(
+    principal: Principal = Depends(require_manager_or_owner),
+    session: Session = Depends(get_session),
+) -> dict:
+    """The time zone, country and sales tax this organization's figures are read
+    under. Managers read; an owner sets them (``PUT``)."""
+    return _company_view(company.describe(session, principal.organization_id),
+                         principal)
+
+
+@router.put("/company")
+def update_company(
+    body: CompanyDetails,
+    principal: Principal = Depends(require_owner),
+    session: Session = Depends(get_session),
+) -> dict:
+    """Say where the company is and what it charges. The currency is not here:
+    every stored amount is in it, so it is fixed at sign-up."""
+    org = principal.organization_id
+    before = company.describe(session, org)
+    try:
+        after = company.save(session, org, **body.model_dump())
+    except company.CompanyError as e:
+        raise HTTPException(http.HTTP_400_BAD_REQUEST, str(e)) from e
+    changed = _changes(before, after)
+    if changed:
+        audit.append(session, organization_id=org, action=audit.COMPANY_CHANGED,
+                     actor=principal, subject_type="organization", subject_id=org,
+                     detail=changed)
+    return _company_view(after, principal)
 
 
 # ── the ERP's own fields ────────────────────────────────────────────────────

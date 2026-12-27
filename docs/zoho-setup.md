@@ -308,6 +308,9 @@ python -m app.provision_org \
   --owner-email owner@sls.example --owner-name "S. Owner"
 ```
 
+A company outside India also takes `--currency USD --timezone America/Chicago`.
+The currency is permanent; the owner can change the time zone in Settings.
+
 This creates the organization and its first (owner) user. It does **not**
 connect Zoho — that owner signs in with their email (any password, until real
 auth is wired up) and connects their own account from **Data & connection**,

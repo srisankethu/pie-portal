@@ -8,7 +8,7 @@
  */
 import { describe, expect, it } from "vitest";
 
-import { SIGNUP_CURRENCIES, defaultCurrency, detectRegion } from "./region";
+import { SIGNUP_CURRENCIES, defaultCurrency, detectRegion, timeZones } from "./region";
 
 describe("detectRegion", () => {
   it("returns INTL where nothing can be resolved", () => {
@@ -62,5 +62,18 @@ describe("the currency a new organization is offered", () => {
       expect(label).toContain(code);
       expect(label.length).toBeGreaterThan(code.length + 2);
     }
+  });
+});
+
+describe("the time zones a company may be in", () => {
+  it("names Indian time one way, whichever name the browser lists", () => {
+    const zones = timeZones();
+    expect(zones).toContain("Asia/Kolkata");
+    expect(zones).not.toContain("Asia/Calcutta");
+    expect(zones).toContain("America/Chicago");
+  });
+
+  it("always holds the one already chosen, so the select cannot show another", () => {
+    expect(timeZones("Etc/Example")).toContain("Etc/Example");
   });
 });

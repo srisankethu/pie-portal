@@ -39,7 +39,9 @@
  */
 import { useState } from "react";
 
-import { SIGNUP_CURRENCIES, defaultCurrency } from "./region";
+import {
+  SIGNUP_CURRENCIES, defaultCurrency, timeZones, visitorTimeZone,
+} from "./region";
 import Box from "@mui/material/Box";
 import FormControl from "@mui/material/FormControl";
 import FormControlLabel from "@mui/material/FormControlLabel";
@@ -60,6 +62,8 @@ export interface SignUpDetails {
   company: string;
   /** What the organization trades in. See the field's comment below. */
   currency: string;
+  /** Where the company's day starts and ends, as an IANA name. */
+  timezone: string;
   name: string;
   email: string;
   password: string;
@@ -99,6 +103,12 @@ export function SignUpCard({
    *  a currency is a durable property of a business and guessing one silently
    *  is worse than asking. */
   const [currency, setCurrency] = useState(defaultCurrency);
+  /** Asked because most ERPs do not report one, and a company with none on
+   *  record has its days, months and years cut on the deployment's clock.
+   *  Preselected from this machine, which is right for somebody signing up
+   *  their own company and visible to somebody who is not. */
+  const [timezone, setTimezone] = useState(visitorTimeZone);
+  const [zones] = useState(() => timeZones(timezone));
   const [name, setName] = useState("");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -139,7 +149,7 @@ export function SignUpCard({
         }
         await onSubmit({
           company: company.trim(), name: name.trim(), email, password, plan,
-          currency,
+          currency, timezone,
         });
       }}
       footer={
@@ -181,6 +191,20 @@ export function SignUpCard({
         {SIGNUP_CURRENCIES.map((c) => (
           <option key={c.code} value={c.code}>{c.label}</option>
         ))}
+      </TextField>
+      <TextField
+        name="timezone"
+        select
+        label="Time zone"
+        fullWidth
+        value={timezone}
+        onChange={(e) => setTimezone(e.target.value)}
+        helperText="Decides which day an order falls on. You can change it in Settings."
+        slotProps={{ select: { native: true }, inputLabel: { shrink: true } }}
+        sx={{ mb: 2 }}
+      >
+        {!timezone && <option value="">Choose one</option>}
+        {zones.map((z) => <option key={z} value={z}>{z.replaceAll("_", " ")}</option>)}
       </TextField>
       <TextField
         name="name"

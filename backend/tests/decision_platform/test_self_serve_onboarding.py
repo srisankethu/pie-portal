@@ -300,6 +300,30 @@ def test_a_chosen_password_does_not_force_a_change(client, on):
     assert [u["email"] for u in r.json()["users"]] == ["owner@acme.in"]
 
 
+def test_a_signup_opens_on_the_time_zone_it_named(client, on):
+    """Most ERPs report none, so without this an American company's days are cut
+    on Indian time from its first order."""
+    body = client.post("/api/v1/signup", json={
+        **GOOD, "currency": "USD", "timezone": "America/Chicago"}).json()
+    assert body["timezone"] == "America/Chicago"
+    with client.maker() as s:
+        org = s.get(models.Organization, body["organization_id"])
+        assert org.timezone == "America/Chicago"
+
+
+def test_a_signup_naming_no_zone_is_unchanged_and_an_unknown_one_is_refused(
+        client, on):
+    r = client.post("/api/v1/signup", json={**GOOD, "timezone": "Mars/Olympus"})
+    assert r.status_code == 400 and "Mars/Olympus" in r.json()["detail"]
+    with client.maker() as s:
+        assert s.scalars(select(models.Organization)).all() == []
+
+    body = client.post("/api/v1/signup", json=GOOD).json()
+    assert body["timezone"] == clock.DEFAULT_ZONE
+    with client.maker() as s:
+        assert s.get(models.Organization, body["organization_id"]).timezone is None
+
+
 def test_a_signup_lands_on_free_whatever_the_deployment_default_is(client, on,
                                                                    monkeypatch):
     """The one that matters. DEFAULT_PLAN is *platform* out of the box."""

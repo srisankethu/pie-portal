@@ -24,7 +24,7 @@ import math
 import re
 import uuid
 from dataclasses import asdict, dataclass, field, fields
-from typing import Any, Callable, Dict, List, NamedTuple, Optional
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, NamedTuple, Optional
 
 from . import clock, pricing
 from .identity.matchers import normalize_sku
@@ -34,6 +34,9 @@ from .ingestion.errors import (SourceUnavailable, SourceWriteRefused,
 from .zoho import (
     ZohoService,
 )
+
+if TYPE_CHECKING:
+    from .company import SalesTax
 
 _REL_LABELS = {
     "EXACT": "EXACT", "TECH": "TECH EQUIV", "COMPAT": "COMPATIBLE",
@@ -61,7 +64,9 @@ def sales_tax_rate() -> float:
     the buyer is in-state, EU VAT varies by member state, and US sales tax
     varies by county. What matters here is that the rate is *configuration* —
     the previous literal ``0.18`` made this quote screen an Indian screen in a
-    way no amount of currency plumbing would have fixed.
+    way no amount of currency plumbing would have fixed. It is each company's
+    own (``company.sales_tax``, which this deployment-wide one stands behind),
+    because sign-up lets companies of several countries share a deployment.
 
     Line-level tax from the ERP supersedes this wherever it is available: a
     line resolved to an item whose books state a rate is taxed at that rate,
@@ -1187,6 +1192,11 @@ class Quote:
     #: holds no session to read it with. ``None`` for a quote built outside the
     #: workspace, which is judged under the deployment's defaults.
     thresholds: Optional[pricing.CommercialThresholds] = None
+    #: What a line with no rate in the books is taxed at in this company, as the
+    #: caller serializing the quote read it (``company.sales_tax_for``). Attached
+    #: for the reason ``thresholds`` is. ``None`` for a quote built outside the
+    #: workspace, which takes the deployment's.
+    salesTax: Optional[SalesTax] = None
     #: The quote as this request read it, so the save can tell this request's
     #: changes from everybody else's (``quote_workspace.save``). ``None`` for a
     #: quote that was built rather than read, which has nothing to compare with.
@@ -1236,10 +1246,13 @@ class Quote:
         # reported rather than folded invisibly into one figure — a total
         # assembled from four known rates reads differently from the same total
         # assembled from four guesses, and only one of them is worth sending.
-        default_rate = sales_tax_rate()
+        # A company that has not said what it charges has no default. Its lines
+        # are counted the same way and nothing is added for them.
+        own = self.salesTax
+        default_rate = sales_tax_rate() if own is None else own.rate
         tax = 0.0
         taxed_known = taxed_assumed = 0
-        applied: set[float] = set()
+        applied: set[Optional[float]] = set()
         for ln in self.lines:
             if ln.quoted is None:
                 continue
@@ -1250,7 +1263,8 @@ class Quote:
             else:
                 line_rate = ln.taxPercent / 100.0
                 taxed_known += 1
-            tax += line_total * line_rate
+            if line_rate is not None:
+                tax += line_total * line_rate
             applied.add(line_rate)
 
         # One rate to print only when every priced line was actually taxed at
@@ -1300,7 +1314,7 @@ class Quote:
                 # literal 0.18 in this file — two hardcoded copies of one fact,
                 # in different languages, either of which could be edited alone.
                 "tax": round(tax, 2),
-                "taxLabel": sales_tax_label(),
+                "taxLabel": sales_tax_label() if own is None else own.label,
                 # null where the priced lines do not share one rate. A screen
                 # that prints "GST 18%" over a quote holding 18% and 12% lines
                 # is stating something false about a document a customer will
@@ -1309,7 +1323,8 @@ class Quote:
                 # How the tax above was arrived at. `assumed` is the count of
                 # priced lines the books held no rate for, which took the
                 # configured default — the honest version of what used to be
-                # applied to every line without saying so.
+                # applied to every line without saying so. With no default on
+                # record `defaultRate` is null, and they are in `grand` untaxed.
                 "taxBasis": {"known": taxed_known, "assumed": taxed_assumed,
                              "defaultRate": default_rate},
                 "grand": round(subtotal + tax, 2),

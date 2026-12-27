@@ -737,6 +737,15 @@ export default function PlatformApp() {
     });
   }, []);
 
+  const adoptTimezone = useCallback((timezone: string) => {
+    setSession((prev) => {
+      if (!prev) return prev;
+      const next = { ...prev, timezone };
+      savePlatformSession(next);
+      return next;
+    });
+  }, []);
+
   /** Act for another workspace, and rebuild the shell around it.
    *
    *  A full reload of the session rather than a patch of the organization id,
@@ -1305,6 +1314,7 @@ export default function PlatformApp() {
               <Route path={PATH.trust} element={<TrustScreen session={session} />} />
               <Route path={PATH.settings} element={
                 <SettingsScreen session={session} onToken={adoptToken}
+                                onTimezone={adoptTimezone}
                                 onSignedOutEverywhere={forgetSession} />} />
               <Route path={PATH.states} element={<StatesScreen />} />
               {/* PIE's own, and refused by every endpoint behind it for a

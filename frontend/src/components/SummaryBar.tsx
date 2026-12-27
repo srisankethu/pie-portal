@@ -124,7 +124,8 @@ export function SummaryBar({
           note={taxNote(quote.summary)}
         />
       )}
-      <Stat label="Quotation total" value={quote.summary.grand} strong />
+      <Stat label="Quotation total" value={quote.summary.grand} strong
+            note={untaxed(quote.summary)} />
 
       <Box sx={{ flex: 1 }} />
 
@@ -351,8 +352,12 @@ function caveat(quote: Quote): string | null {
  *  will receive, and it is false. */
 function taxLabel(s: Quote["summary"]): string {
   if (s.taxRate === null) return `${s.taxLabel} (mixed rates)`;
-  const pct = s.taxRate * 100;
-  return `${s.taxLabel} ${pct.toFixed(Number.isInteger(pct) ? 0 : 1)}%`;
+  return `${s.taxLabel} ${percent(s.taxRate)}%`;
+}
+
+/** Every digit the rate has: 8.25% printed as 8.3% is a different rate. */
+function percent(ratio: number): string {
+  return String(Number((ratio * 100).toFixed(4)));
 }
 
 /** What the tax figure rests on, in the same place `caveat` says what the
@@ -361,8 +366,18 @@ function taxLabel(s: Quote["summary"]): string {
  *  identically until somebody says which this is. */
 function taxNote(s: Quote["summary"]): string | null {
   const { assumed, defaultRate } = s.taxBasis;
-  if (assumed === 0) return null;
-  const pct = defaultRate * 100;
-  const rate = pct.toFixed(Number.isInteger(pct) ? 0 : 1);
-  return `${rate}% assumed on ${assumed} line(s) — no rate in the books`;
+  if (assumed === 0 || defaultRate === null) return null;
+  return `${percent(defaultRate)}% assumed on ${assumed} line(s) — no rate in the books`;
+}
+
+/** The lines that are in the total with no tax on them, because neither the
+ *  books nor the company has said what to charge.
+ *
+ *  Under the total and not under the tax: with no rate at all there is no tax
+ *  figure on the bar for a note to sit under. A rate of 0 is not this. It is a
+ *  company that charges none, and the total is then complete. */
+function untaxed(s: Quote["summary"]): string | null {
+  const { assumed, defaultRate } = s.taxBasis;
+  if (assumed === 0 || defaultRate !== null) return null;
+  return `No tax on ${assumed} line(s): no rate in the books or in Settings`;
 }

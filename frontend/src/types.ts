@@ -637,6 +637,8 @@ export interface QuoteLineEconomics {
   /** A cost a salesperson entered that is lower than the one on record, so was
    *  not used. Null when there is none; management only, like the rest here. */
   cost_set_aside?: number | null;
+  /** The cost above is one a salesperson typed, with nothing on record behind it. */
+  cost_desk_only?: boolean;
   quoted_unit_price: number | null;
   qty: number;
   line_revenue: number | null;

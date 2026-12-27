@@ -441,7 +441,7 @@ def test_a_snapshot_freezes_the_facts_the_decision_was_made_against(client):
     assert snap["quantity_band"] == "51–200"
     assert "BELOW_MIN_MARGIN" in {e["code"] for e in snap["exceptions"]}
     assert snap["thresholds_version"].startswith("ci_")
-    assert snap["engine_version"] == "qi-1"
+    assert snap["engine_version"] == "qi-2"
     assert snap["references"], "the comparisons are frozen too, not just the verdict"
 
 

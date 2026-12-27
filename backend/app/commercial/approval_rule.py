@@ -44,6 +44,9 @@ class JudgedCost:
     #: record. Carried so the person signing is told, rather than left to wonder
     #: why the margin in front of them is not the one the desk was quoting to.
     set_aside: Optional[Decimal] = None
+    #: The only cost there is, is the one the desk typed. The line can be judged
+    #: on it and cannot be cleared on it: see ``quote_exceptions.evaluate``.
+    desk_only: bool = False
 
     @property
     def unit_cost(self) -> Optional[Decimal]:
@@ -66,10 +69,12 @@ def judged_cost(*, product_id: Optional[str], qty: Decimal, as_of: date,
     price is being judged — so typing 800 against an item we last bought at
     1,000 turned a below-cost sale into a comfortable margin and sent it with no
     signature. Where a higher cost is on record that one answers and the desk's
-    figure is reported as set aside; where nothing is on record the desk's is
-    all there is and it stands, which is the first-time part the field exists
-    for. A manager or owner who records the cost has authority over the margin,
-    so theirs replaces what is on record in either direction.
+    figure is reported as set aside. Where nothing is on record the desk's is
+    all there is — the first-time part the field exists for — and the line is
+    judged on it and marked ``desk_only``, because a figure nothing on record
+    supports is a claim about the margin and not evidence of one. A manager or
+    owner who records the cost has authority over the margin, so theirs replaces
+    what is on record in either direction.
     """
     on_record = cost_basis_asof(costs, as_of)
     if on_record is None and item_master_cost is not None and item_master_cost > _ZERO:
@@ -90,11 +95,13 @@ def judged_cost(*, product_id: Optional[str], qty: Decimal, as_of: date,
     if (custom_cost_from_desk and on_record is not None
             and Decimal(on_record.unit_cost) > entered):
         return JudgedCost(basis=on_record, set_aside=entered)
-    return JudgedCost(basis=CostRow(
-        product_id=product_id or "", date=as_of, qty=qty, unit_cost=entered,
-        source_ref={"system": "portal", "record_type": "quote_line",
-                    "basis": "custom_cost_price"},
-        external_ref=""))
+    return JudgedCost(
+        basis=CostRow(
+            product_id=product_id or "", date=as_of, qty=qty, unit_cost=entered,
+            source_ref={"system": "portal", "record_type": "quote_line",
+                        "basis": "custom_cost_price"},
+            external_ref=""),
+        desk_only=custom_cost_from_desk and on_record is None)
 
 
 @dataclass(frozen=True)
@@ -118,7 +125,8 @@ class LineVerdict:
 def verdict_for(*, quantity: Decimal, quoted_unit_price: Optional[Decimal],
                 unit_cost: Optional[Decimal], as_of: date,
                 th: CommercialThresholds,
-                review_needs_approval: bool = False) -> LineVerdict:
+                review_needs_approval: bool = False,
+                cost_desk_only: bool = False) -> LineVerdict:
     """Would this line need approval under ``th``?
 
     The same two calls ``quote_intelligence.assess_line`` makes, with the
@@ -141,7 +149,8 @@ def verdict_for(*, quantity: Decimal, quoted_unit_price: Optional[Decimal],
     exceptions = evaluate(
         proposed_price=quoted_unit_price, qty=quantity, unit_cost=unit_cost,
         references=references, metrics=None, benchmark=None, th=th,
-        review_needs_approval=review_needs_approval)
+        review_needs_approval=review_needs_approval,
+        cost_desk_only=cost_desk_only)
 
     blocking = [e for e in exceptions if e.requires_approval]
     floor_ref = by_code(references).get(MIN_MARGIN_PRICE)

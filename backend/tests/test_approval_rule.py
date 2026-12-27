@@ -20,7 +20,7 @@ import dbsupport
 from app import approvals, quote_workspace
 from app.commercial import approval_rule, policy as commercial_policy
 from app.commercial.config import CommercialThresholds
-from app.commercial.quote_exceptions import NEGATIVE_MARGIN, NO_CHARGE
+from app.commercial.quote_exceptions import NEGATIVE_MARGIN, NO_CHARGE, NO_COST_BASIS
 from app.db import get_session
 from app.domain import models
 from app.routers import admin, approvals as approvals_router, platform_auth, quote
@@ -69,15 +69,18 @@ def test_a_cost_the_desk_enters_cannot_lower_the_bar():
                      custom_cost_from_desk=True)
     assert higher.unit_cost == Decimal("130") and higher.set_aside is None
     # Nothing on record: the desk's number is the only one, and what the field
-    # exists for.
+    # exists for. It is what the line is judged on, and it says whose it is.
     first = _judged(custom_cost=Decimal("60"), custom_cost_from_desk=True)
-    assert first.unit_cost == Decimal("60")
+    assert first.unit_cost == Decimal("60") and first.desk_only
+    assert not higher.desk_only and not lower.desk_only
 
 
 def test_a_cost_management_enters_stands_in_either_direction():
     for entered in ("60", "130"):
         j = _judged(costs=[_bill("100")], custom_cost=Decimal(entered))
         assert j.unit_cost == Decimal(entered) and j.set_aside is None
+    # With nothing on record it is still a manager's word, not the desk's.
+    assert not _judged(custom_cost=Decimal("60")).desk_only
 
 
 # ── the verdict ──────────────────────────────────────────────────────────────
@@ -92,7 +95,19 @@ def test_giving_goods_away_needs_signing_whether_or_not_we_know_the_cost():
     for cost in ("100", None):
         v = _verdict("0", cost)
         assert v.requires_approval and v.below_cost, cost
-        assert v.codes == (NO_CHARGE,)
+        assert NO_CHARGE in v.codes
+
+
+def test_a_price_nobody_can_check_needs_signing_at_any_price():
+    """No cost on record used to clear every floor, because each rule that could
+    object sits behind "is there a cost"."""
+    for price in ("1", "500", "9999999"):
+        v = _verdict(price, None)
+        assert v.requires_approval and v.codes == (NO_COST_BASIS,), price
+        assert not v.below_cost, "a manager may sign it; nobody has shown a loss"
+    # The same where the only cost is the desk's own, however good it looks.
+    assert _verdict("500", "100", cost_desk_only=True).codes == (NO_COST_BASIS,)
+    assert not _verdict("500", "100").requires_approval
 
 
 def test_below_cost_is_told_apart_from_merely_thin():
@@ -444,6 +459,68 @@ def test_what_the_desk_typed_says_nothing_new_about_the_cost_on_record(client):
         assert "economics" not in a and "cost_set_aside" not in str(a)
         seen.add((a["blocking"], tuple(e["code"] for e in a["exceptions"])))
     assert len(seen) == 1, seen
+
+
+@pytest.mark.parametrize("typed", [None, 40])
+def test_a_first_time_part_needs_a_managers_word(client, typed):
+    """Nothing on record, at a price that would be a fine margin on whatever the
+    desk typed. It went out with nobody having checked it."""
+    qid = _quote(client, _line(price=500.0, cost=None))
+    if typed is not None:
+        client.post(f"/api/v1/quotes/{qid}/lines/L1/cost", headers=_hdr(client, SALES),
+                    json={"cost": typed})
+    _agree(client, qid, needs=True, price=500.0)
+
+    # Whoever signs is told whose cost it is; the person asking is not sent it.
+    queue = client.get("/api/v1/approvals", headers=_hdr(client, MANAGER)).json()["requests"]
+    assert queue[0]["title"] == "No purchase cost on record"
+    assert queue[0]["subject"]["unit_cost"] == typed
+    assert queue[0]["subject"]["cost_desk_only"] is (typed is not None)
+    econ = _assess(client, MANAGER, qid, price=500.0)["economics"]
+    assert econ["cost_desk_only"] is (typed is not None)
+    mine = client.get("/api/v1/approvals", headers=_hdr(client, SALES)).json()["requests"][0]
+    assert "subject" not in mine
+
+    # A manager's signature is enough, and it is about this price.
+    assert _decide(client, MANAGER, queue[0]["approval_request_id"]).status_code == 200
+    assert _gate(client, qid)["can_submit"] is True
+    assert _sent(client, qid).json()["ok"] is True
+
+
+def test_a_manager_recording_the_cost_settles_it_without_a_signature(client):
+    qid = _quote(client, _line(price=500.0, cost=None))
+    assert _gate(client, qid)["can_submit"] is False
+    client.post(f"/api/v1/quotes/{qid}/lines/L1/cost", headers=_hdr(client, MANAGER),
+                json={"cost": 100})
+    _agree(client, qid, needs=False, price=500.0)
+
+
+def test_the_desks_own_cost_does_not_find_the_margin_policy(client):
+    """Typing a cost on an item with none on record and walking the price found
+    ``cost/(1 - min_margin)`` for a cost the desk already knew — the margin, and
+    with it the cost of everything the books do hold."""
+    qid = _quote(client, _line(price=500.0, cost=None))
+    client.post(f"/api/v1/quotes/{qid}/lines/L1/cost", headers=_hdr(client, SALES),
+                json={"cost": 100})
+    seen = set()
+    for price in (1, 90, 99.99, 100, 113, 114, 117, 118, 131, 132, 500):
+        a = _assess(client, SALES, qid, price=price)
+        seen.add((a["requires_approval"], a["blocking"], a["worst_severity"],
+                  tuple((e["code"], e["detail"]) for e in a["exceptions"])))
+    assert len(seen) == 1, seen
+
+
+def test_a_line_with_no_item_yet_is_not_asked_to_be_signed(client):
+    """It has no cost on record because it has no item. The quote is held for
+    that already, and a signature would lapse when one was chosen."""
+    ln = _line(price=500.0, cost=None)
+    ln.supplyCode, ln.rel, ln.outcome = None, "UNRESOLVED", "UNRESOLVED"
+    qid = _quote(client, ln)
+    assert _gate(client, qid)["unsigned_line_ids"] == []
+    assert _readiness(client, qid) == "NEEDS_ATTENTION"
+    r = _ask(client, SALES, qid)
+    assert r.status_code == 409 and "Choose the item" in r.json()["detail"]
+    assert _sent(client, qid).json()["ok"] is False
 
 
 def test_goods_given_away_need_the_owner_even_with_no_cost_on_record(client):

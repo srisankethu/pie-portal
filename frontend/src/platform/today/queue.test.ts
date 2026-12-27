@@ -170,6 +170,14 @@ describe("what an approver is shown", () => {
     });
   });
 
+  it("says whose cost it is when only the desk has given one", () => {
+    // Under "Landed cost" it would read as if a bill said so.
+    const typed = approval();
+    typed.subject = { ...typed.subject, unit_cost: 40, cost_desk_only: true };
+    expect(rows(typed)).toMatchObject({ "Cost typed by the desk": "₹40" });
+    expect(rows(typed)).not.toHaveProperty("Landed cost");
+  });
+
   it("asks for a reason only where the server will refuse without one", () => {
     const ask = (over: Partial<ApprovalRequest>) =>
       buildQueue({ approvals: [approval(over)], decisions: [], unanswered: [] })[0].reasonPrompt;

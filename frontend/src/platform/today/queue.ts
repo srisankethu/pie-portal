@@ -143,7 +143,7 @@ function subjectRows(req: ApprovalRequest): QueueRow[] {
   push("Item", s.product_ref, "plain");
   push("Quantity", s.qty, "plain");
   push("Rate asked", s.quoted_unit_price, "rate");
-  push("Landed cost", s.unit_cost, "rate");
+  push(s.cost_desk_only ? "Cost typed by the desk" : "Landed cost", s.unit_cost, "rate");
   push("Margin at that rate", s.margin, "pct");
   return out;
 }

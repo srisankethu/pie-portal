@@ -56,6 +56,7 @@ from ..domain import models
 from .approval_rule import verdict_for
 from .config import CommercialThresholds
 from .policy import load_for_org
+from .quote_exceptions import NO_COST_BASIS
 from .quote_service import latest_per_line, review_floor_needs_approval
 
 log = logging.getLogger("pie_portal.commercial.backtest")
@@ -387,12 +388,20 @@ def run(session: Session, org: str, *, min_margin: float,
             line_variant = replace(line_baseline, **changes)
             variants[id(line_baseline)] = line_variant
 
+        # A cost with no record behind it needs a signature at any floor, so a
+        # line held for that is one no floor would have released. The row's own
+        # exceptions say which those were.
+        desk_only = any(e.get("code") == NO_COST_BASIS
+                        for e in (row.exceptions or []))
+
         before = verdict_for(quantity=quantity, quoted_unit_price=price,
                              unit_cost=cost, as_of=row.as_of, th=line_baseline,
-                             review_needs_approval=review_needs_approval)
+                             review_needs_approval=review_needs_approval,
+                             cost_desk_only=desk_only)
         after = verdict_for(quantity=quantity, quoted_unit_price=price,
                             unit_cost=cost, as_of=row.as_of, th=line_variant,
-                            review_needs_approval=review_needs_approval)
+                            review_needs_approval=review_needs_approval,
+                            cost_desk_only=desk_only)
 
         # The row records what actually happened. Where replaying its own
         # baseline does not reproduce it, something other than the floor moved,

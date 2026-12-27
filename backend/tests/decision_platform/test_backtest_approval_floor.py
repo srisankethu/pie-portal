@@ -478,3 +478,20 @@ def test_every_line_that_fell_back_to_today_is_counted_not_just_the_first(sessio
     assert (report.lines_on_recorded_baseline
             + sum(report.unresolvable_stamps.values())
             + report.unjudgeable) == report.lines_examined
+
+
+def test_a_line_held_for_having_no_cost_on_record_is_not_the_floors_to_release(session):
+    """Its cost is one the desk typed, so it needed a signature at any margin.
+    Judged on the cost alone it read as one the floor had caught, or let go."""
+    held = _decision(session, quote_id="q1", line_id="l1", price="112", cost="100",
+                     requires_approval=True)
+    held.exceptions = [{"code": "NO_COST_BASIS", "requires_approval": True}]
+    fine = _decision(session, quote_id="q2", line_id="l2", price="200", cost="100",
+                     requires_approval=True)
+    fine.exceptions = [{"code": "NO_COST_BASIS", "requires_approval": True}]
+    session.flush()
+
+    report = backtest.run(session, ORG, min_margin=0.10)
+
+    assert report.no_longer_requires_approval == []
+    assert report.baseline_disagreements == 0

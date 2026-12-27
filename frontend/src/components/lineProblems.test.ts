@@ -142,6 +142,31 @@ describe("what a line says is wrong with it", () => {
     expect(problems[0].fixes.map((f) => f.label)).toEqual(["Use the recommended rate"]);
   });
 
+  const noCost = exception({
+    code: "NO_COST_BASIS", severity: "WARNING", title: "No purchase cost on record",
+  });
+
+  it("offers a cost, and not a price, where nobody knows what the item costs", () => {
+    // A higher rate settles nothing here: the margin at any rate is unknown.
+    const judged = intel({ exceptions: [noCost], requires_approval: true });
+    const [problem] = problemsFor(
+      line({ costBasis: null, quoted: 298, recommended: 361 }), judged, OPTS);
+    expect(problem.blocking).toBe(true);
+    expect(problem.fixes.map((f) => f.label)).toEqual(["Ask for approval", "Enter the cost"]);
+    // The desk has typed one, so what is left is to have it signed.
+    const [typed] = problemsFor(
+      line({ costBasis: "CUSTOM", customCostSet: true }), judged, OPTS);
+    expect(typed.fixes.map((f) => f.label)).toEqual(["Ask for approval"]);
+  });
+
+  it("asks which item a line is before asking what it costs", () => {
+    const problems = problemsFor(
+      line({ supplyCode: null, costBasis: null }),
+      intel({ exceptions: [noCost], requires_approval: true }),
+      { ...OPTS, approval: "none" });
+    expect(problems.map((p) => p.title)).toEqual(["Which item is this?"]);
+  });
+
   it("mentions a shortfall without holding the quote up for it", () => {
     const [problem] = problemsFor(line({ shortage: 90 }), intel(), OPTS);
     expect(problem.title).toBe("90 short against free stock");

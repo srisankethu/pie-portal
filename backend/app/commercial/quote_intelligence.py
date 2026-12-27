@@ -88,6 +88,9 @@ class QuoteLineIntelligence:
     #: A lower cost the desk entered that this line was not judged on, because a
     #: higher one is on record. RESTRICTED — see ``approval_rule.judged_cost``.
     cost_set_aside: Optional[Decimal] = None
+    #: The cost this line was judged on is one the desk typed, with nothing on
+    #: record behind it. RESTRICTED beside the figure it describes.
+    cost_desk_only: bool = False
 
     @property
     def requires_approval(self) -> bool:
@@ -161,6 +164,7 @@ def assess_line(
         proposed_price=proposed_price, qty=qty, unit_cost=unit_cost,
         references=references, metrics=metrics, benchmark=benchmark, th=th,
         review_needs_approval=review_needs_approval,
+        cost_desk_only=cost.desk_only,
         cost_since_last_sale_pct=_cost_since_last_sale(lines, costs, as_of))
 
     sufficiency = (metrics.data_sufficiency if metrics
@@ -174,7 +178,8 @@ def assess_line(
         metrics=metrics, benchmark=benchmark,
         data_sufficiency=sufficiency, sufficiency_reasons=reasons,
         transaction_count=(metrics.transaction_count if metrics else 0),
-        thresholds_version=th.version, cost_set_aside=cost.set_aside)
+        thresholds_version=th.version, cost_set_aside=cost.set_aside,
+        cost_desk_only=cost.desk_only)
 
 
 def _cost_since_last_sale(lines: list[LineEconomics], costs: list[CostRow],

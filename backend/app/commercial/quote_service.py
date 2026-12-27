@@ -63,7 +63,7 @@ log = logging.getLogger("pie_portal.commercial.quote")
 
 # Bumped when the deterministic assessment changes shape, so a persisted
 # snapshot always says which engine produced it.
-ENGINE_VERSION = "qi-1"
+ENGINE_VERSION = "qi-2"
 
 _ZERO = Decimal("0")
 
@@ -337,7 +337,8 @@ def approval_needs(
             verdict = verdict_for(
                 quantity=qty, quoted_unit_price=ln.proposed_price,
                 unit_cost=cost.unit_cost, as_of=reference, th=th,
-                review_needs_approval=review_needs_approval)
+                review_needs_approval=review_needs_approval,
+                cost_desk_only=cost.desk_only)
             if verdict.requires_approval:
                 out.setdefault(quote_id, {})[ln.line_id] = ApprovalNeed(
                     line_id=ln.line_id, product_ref=ln.product_ref,
@@ -442,6 +443,12 @@ def _project_exceptions(raw: list[dict], reference_dicts: list[dict],
     Read that as the standing bound on this function. It may disclose one
     boundary per distinct action the recipient can take, because that is the
     information the control exists to convey. Anything past that is a leak.
+
+    Which is also why nothing is substituted where a rule they *can* see already
+    asks for approval. On an item with no cost on record the desk types one, so
+    it knows that number: a substitute appearing at ``cost/(1 - min_margin)``
+    would hand it the margin, and the margin divides back into every cost the
+    books do hold. The line needs signing at any price and says so once.
     """
     withheld = _withheld_boundaries(reference_dicts, is_sales)
     out: list[dict] = []
@@ -461,6 +468,8 @@ def _project_exceptions(raw: list[dict], reference_dicts: list[dict],
         d.pop("boundary_refs", None)
         out.append(d)
 
+    if any(d.get("requires_approval") for d in out):
+        return out
     if approval:
         out.insert(0, _substitute(
             APPROVAL_REQUIRED, CRITICAL,
@@ -535,6 +544,7 @@ def project(intel: QuoteLineIntelligence, role: Role, *,
             out["economics"]["cost_set_aside"] = (
                 float(round(intel.cost_set_aside, 2))
                 if intel.cost_set_aside is not None else None)
+            out["economics"]["cost_desk_only"] = intel.cost_desk_only
         out["position"] = _position(intel)
         # The drill-down target: the existing Customer × Item analysis screen,
         # so the quote screen never re-explains what that screen already says.

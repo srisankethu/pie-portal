@@ -376,11 +376,23 @@ def line_input(ln: Line) -> quote_service.QuoteLineInput:
         custom_cost_from_desk=not ln.customCostRestricted)
 
 
+def awaits_an_item(ln: Line) -> bool:
+    """Whether nobody has said yet which item this line is.
+
+    Such a line cannot go out (``store.blockers``), and has nothing to sign: what
+    an item costs is a fact about the item, so "no cost on record" is true of
+    every line without one, and a signature given now would lapse the moment the
+    item was chosen (``approvals.not_covered``).
+    """
+    return not ln.supplyCode and ln.status()["kind"] == "technical"
+
+
 def approval_needs(session: Session, org: str, quotes: Iterable[Quote],
                    ) -> dict[str, dict[str, quote_service.ApprovalNeed]]:
     """Which lines of these quotes need a signature, as they stand now."""
     return quote_service.approval_needs(
-        session, org, {q.id: [line_input(ln) for ln in q.lines] for q in quotes})
+        session, org, {q.id: [line_input(ln) for ln in q.lines
+                              if not awaits_an_item(ln)] for q in quotes})
 
 
 def submission_block(session: Session, org: str, quote: Quote) -> Optional[str]:

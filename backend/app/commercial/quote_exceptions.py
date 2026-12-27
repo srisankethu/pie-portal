@@ -172,6 +172,7 @@ def evaluate(
     benchmark: Optional[ItemBenchmark],
     th: CommercialThresholds,
     review_needs_approval: bool = False,
+    cost_desk_only: bool = False,
     cost_since_last_sale_pct: Optional[float] = None,
 ) -> list[QuoteException]:
     """Run every rule, then rank. Pure; identical inputs give an identical list.
@@ -188,6 +189,9 @@ def evaluate(
     platform has ever written to say something about none of them. The exception
     it changes records the answer in its own ``inputs``, so a snapshot still
     explains itself.
+
+    ``cost_desk_only`` is ``approval_rule.JudgedCost.desk_only``: ``unit_cost``
+    is a figure the desk typed and nothing on record supports it.
     """
     refs = by_code(references)
     found: list[QuoteException] = []
@@ -214,18 +218,31 @@ def evaluate(
                     f"{f' — {reasons}' if reasons else ''}. Individual past "
                     f"prices below are still exactly what was invoiced.")))
 
-    if unit_cost is None:
+    if unit_cost is None or cost_desk_only:
+        # A priced line nobody can check needs a signature. It used to be a
+        # note: every rule that could object sits behind "is there a cost", so
+        # an item with none on record cleared all of them at any price, and one
+        # whose only cost was typed by the person quoting cleared them on that
+        # person's word. Missing evidence is not a pass.
+        #
         # Empty ``boundary_refs`` on purpose. This states that we hold no cost
         # for the item, which is a fact about our own master rather than a
         # boundary — it is the same at every price, and ``references_withheld``
         # tells the same reader the same thing. It stays visible because a
         # salesperson pricing an item nobody has costed needs to know that.
+        priced = proposed_price is not None
+        if unit_cost is None:
+            detail = ("No purchase cost is recorded for this item as of today, "
+                      "so nobody can check what this line earns.")
+        else:
+            detail = ("No purchase cost is recorded for this item as of today, "
+                      "so the only cost for this line is the one typed on it.")
         found.append(QuoteException(
-            code=NO_COST_BASIS, severity=INFO,
+            code=NO_COST_BASIS, severity=WARNING if priced else INFO,
             title="No purchase cost on record",
-            detail=("No purchase cost is recorded for this item as of today, so "
-                    "profitability cannot be checked on this line. The price "
-                    "comparisons below are unaffected.")))
+            detail=(detail + " It needs approval before it can go out."
+                    if priced else detail),
+            requires_approval=priced, policy=True))
 
     if proposed_price is None:
         found.append(QuoteException(

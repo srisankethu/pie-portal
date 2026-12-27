@@ -34,7 +34,10 @@ was, so read §1's "cannot say which" as history.
 `quantity`, `quoted_unit_price`, and the `unit_cost` resolved on the day.
 
 The approval verdict turns out to be a pure function of exactly those three plus
-the floor. Only two exceptions set `requires_approval` — `NEGATIVE_MARGIN`
+the floor, for a line whose cost is on record. (One that has none, or only a
+figure the desk typed, needs a signature at any floor — `NO_COST_BASIS`, which
+the row's own `exceptions` record — so no floor change moves it.) Of the rest,
+only two exceptions set `requires_approval` — `NEGATIVE_MARGIN`
 (price ≤ cost) and `BELOW_MIN_MARGIN` (`margin < th.min_margin`), both in
 `commercial/quote_exceptions.py` — and `_rank` never suppresses a `policy=True`
 exception for being immaterial:

@@ -174,11 +174,15 @@ export function problemsFor(
   // manager's copy of it may name cost where a salesperson's may not.
   for (const e of intel?.exceptions ?? []) {
     if (e.severity === "INFO") continue;
+    const noCost = e.code === "NO_COST_BASIS";
+    // True of every line without an item, and said by "Which item is this?".
+    if (noCost && !line.supplyCode) continue;
     const fixes: LineFix[] = [];
     // The recommended rate, offered as the recommendation it is. It is only a
     // fix where it is above what is on the line — proposing a number the line
-    // already beats would be a button that changes nothing.
-    if (canFix && line.recommended !== null
+    // already beats would be a button that changes nothing. Nor is it one where
+    // the trouble is the cost: no price settles that.
+    if (canFix && !noCost && line.recommended !== null
         && (line.quoted === null || line.recommended > line.quoted)) {
       fixes.push({
         label: `Use the recommended rate`,
@@ -191,6 +195,11 @@ export function problemsFor(
         label: "Ask for approval",
         fix: { kind: "ask-approval", reasonCode: e.code, reason: e.title },
       });
+    }
+    // The desk's figure gives the approver something to go on, and a manager's
+    // settles it. Either way the field is in the drawer.
+    if (canFix && noCost && !line.customCostSet && approval !== "granted") {
+      fixes.push({ label: "Enter the cost", fix: { kind: "open-supply" } });
     }
     out.push({
       key: `${line.id}:${e.code}`,

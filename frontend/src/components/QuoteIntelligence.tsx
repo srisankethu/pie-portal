@@ -279,9 +279,15 @@ export function QuoteIntelligence({
           <dl className="qi-econ">
             <div>
               <dt>
-                <Labelled tip="Purchase cost per unit from the bills, after landed costs and supplier discounts. “Not recorded” means no bill covers this item — the margin is then absent rather than assumed to be full.">
-                  Effective cost
-                </Labelled>
+                {intel.economics.cost_desk_only ? (
+                  <Labelled tip="A salesperson typed this cost on the line, and nothing on record backs it. The margin here rests on it. Enter the cost yourself if you know it, and the line is judged on yours.">
+                    Cost typed by the desk
+                  </Labelled>
+                ) : (
+                  <Labelled tip="Purchase cost per unit from the bills, after landed costs and supplier discounts. “Not recorded” means no bill covers this item — the margin is then absent rather than assumed to be full.">
+                    Effective cost
+                  </Labelled>
+                )}
               </dt>
               <dd>{intel.economics.unit_cost === null ? "not recorded" : exactMoney(intel.economics.unit_cost)}</dd>
             </div>

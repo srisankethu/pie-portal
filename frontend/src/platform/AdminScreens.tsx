@@ -82,6 +82,7 @@ function ApprovalCard({
   const [busy, setBusy] = useState(false);
   const [open, setOpen] = useState(false);
   const s = (req.subject ?? {}) as Record<string, number | string | null>;
+  const deskCost = req.subject?.cost_desk_only === true;
   const isMine = req.requested_by_user_id === session.user_id;
 
   async function act(status: string) {
@@ -122,9 +123,15 @@ function ApprovalCard({
           <div><dt>Quoted</dt><dd>{exactMoney(s.quoted_unit_price)}</dd></div>
           <div>
             <dt>
-              <Labelled tip="Purchase cost after landed costs and supplier discounts — what this piece actually cost to put on the shelf, not the list price of the item.">
-                Effective cost
-              </Labelled>
+              {deskCost ? (
+                <Labelled tip="The person quoting typed this cost, and nothing on record backs it. The margin here rests on it.">
+                  Cost typed by the desk
+                </Labelled>
+              ) : (
+                <Labelled tip="Purchase cost after landed costs and supplier discounts — what this piece actually cost to put on the shelf, not the list price of the item.">
+                  Effective cost
+                </Labelled>
+              )}
             </dt>
             <dd>{exactMoney(s.unit_cost)}</dd>
           </div>

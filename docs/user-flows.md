@@ -1142,6 +1142,9 @@ OTHER) + optional note. Two shapes:
 What needs signing is one rule (`commercial/approval_rule.py`), judged on one
 cost: one entered on the line, else the latest bill, else the item card. A cost
 the desk enters cannot lower the bar below the cost on record; management's can.
+Where nothing is on record, a priced line needs approval at any price
+(NO_COST_BASIS), whether or not the desk has typed a cost — a manager signs it,
+or records the cost and the floors judge it.
 A live banner tracks the request (PENDING / APPROVED / REJECTED /
 CHANGES_REQUESTED + note) — re-fetched on every quote change, so an approval
 granted in another tab appears without reload. Re-pricing back within policy

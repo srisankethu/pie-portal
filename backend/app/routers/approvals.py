@@ -135,6 +135,11 @@ def request_quote_line_approval(
     if line is None:
         raise HTTPException(http.HTTP_404_NOT_FOUND,
                             "That line is no longer on the quote.")
+    if quote_workspace.awaits_an_item(line):
+        raise HTTPException(
+            http.HTTP_409_CONFLICT,
+            "Choose the item for this line first. An approval is for a price "
+            "on an item, and this line does not have one yet.")
     ask = quote_workspace.line_input(line)
     if ((body.proposed_price is not None and body.proposed_price != ask.proposed_price)
             or (body.qty is not None and body.qty != ask.qty)):
@@ -175,6 +180,9 @@ def request_quote_line_approval(
         # A lower cost the desk entered, which the figures here are not based on.
         "cost_set_aside": (float(intel.cost_set_aside)
                            if intel.cost_set_aside is not None else None),
+        # The cost here is one the desk typed. Without this it sat in front of
+        # the person signing under "Landed cost", as if a bill said so.
+        "cost_desk_only": intel.cost_desk_only,
         "margin": econ.margin if econ else None,
         "line_revenue": (float(econ.line_revenue)
                          if econ and econ.line_revenue is not None else None),

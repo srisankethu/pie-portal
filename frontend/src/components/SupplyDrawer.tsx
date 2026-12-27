@@ -456,11 +456,18 @@ function CostBasisPanel({
           <Typography variant="body2" color="text.secondary" sx={{ mb: 1.5 }}>
             {line.costBasis === null
               ? "Nothing has been bought against this item, so there is no cost "
-                + "on record. Enter what this line costs you and the margin and "
-                + "the floors follow from it."
-              : "A cost you enter here is used for this line instead of the one "
-                + "on record. It stays on this quote — the item master is not "
-                + "changed."}
+                + "on record. "
+                + (mgmt
+                  ? "Enter what this line costs you and the margin and the "
+                    + "floors follow from it."
+                  : "Enter what this line costs you, so whoever approves it can "
+                    + "see the margin. It needs approval either way.")
+              : mgmt
+                ? "A cost you enter here is used for this line instead of the "
+                  + "one on record. It stays on this quote — the item master is "
+                  + "not changed."
+                : "A cost you enter here stays on this quote. If the one on "
+                  + "record is higher, the line is still judged on that one."}
           </Typography>
           <Stack direction="row" spacing={1} sx={{ alignItems: "flex-start" }}>
             <TextField

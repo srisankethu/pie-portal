@@ -623,9 +623,11 @@ approvals count for the nav badge.
 1. Role-specific title, demo banner, trial notice, and the setup checklist
    above everything until required setup is done.
 2. **Daily** (manager/owner only — half of it is what we owe suppliers):
-   freshness banner (stale sync → warning with a Sync link to `#/data`), then
-   tile bands — *Needs you / At risk / Committed* (weeks control) / *What
-   moved* (date presets) — each tile with count, amount, per-company chips and
+   freshness banner (stale sync → warning with a Sync link to `#/data`; as old
+   as the company synced longest ago, naming any that is behind or whose last
+   sync did not finish), then tile bands — *Needs you / At risk / Committed*
+   (weeks control) / *What moved* (since each company's own previous sync, or
+   date presets) — each tile with count, amount, per-company chips and
    a "Work through these →" link (`GET /api/v1/insight/daily`).
 3. Decision head: "N open decisions · x high · y medium", top-5 cards, "See
    all →" to `#/decisions`.

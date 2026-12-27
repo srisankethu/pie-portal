@@ -107,9 +107,11 @@ class Prophet21Client(RestTransport):
                 body.get("value") if isinstance(body, dict) else None,
                 f"{self._prefix}{name}")
             yield from rows
-            if len(rows) < _PAGE:
+            # A server may cap a page below what was asked, and says so here.
+            more = bool(rows and body.get("@odata.nextLink"))
+            if len(rows) < _PAGE and not more:
                 return
-            skip += _PAGE
+            skip += len(rows)
 
     def ping(self) -> dict[str, Any]:
         next(self.view("customer"), None)
@@ -241,6 +243,7 @@ def translate_sales_order(row: dict[str, Any]) -> dict[str, Any]:
         "shipment_date": iso_date(row.get("requested_date")),
         "status": ("cancelled" if _flag(row.get("cancel_flag"))
                    else "closed" if completed else "open"),
+        "invoiced_status": "closed" if completed else None,
     }
 
 

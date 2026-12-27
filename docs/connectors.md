@@ -302,6 +302,11 @@ names each skipped row. Nothing estimates around a gap.
 - **Sage 100**: purchase costs — its AP history carries GL distributions, not
   item lines, so margin stays UNKNOWN for a Sage 100 book. It is also the one
   connector with no bills stage at all; the two facts are the same fact.
+- **Which orders are finished — both Sage connectors.** NetSuite, Acumatica and
+  Prophet 21 say so in words this platform reads, and Business Central removes
+  an order once it is fully invoiced. Sage states a code nobody has checked
+  against its documentation, so a finished Sage order counts as open until it
+  leaves the ERP's own list.
 - **Customer payments — four of the six**: Business Central, Prophet 21,
   Sage X3 and Sage 100. Only NetSuite and Acumatica read them. Business
   Central's receivables still age correctly from invoice `remainingAmount`, but

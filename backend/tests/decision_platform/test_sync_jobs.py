@@ -716,6 +716,52 @@ def test_a_run_no_company_answered_is_a_failed_run(client, monkeypatch):
     s.close()
 
 
+def test_the_item_list_is_read_once_a_day_for_each_company(client, monkeypatch):
+    """The run's mark for it was written and then overwritten with everything
+    else the run had noted, so every sync read the whole catalogue again."""
+    _connect(client, ("conn_sls", "SLS Engineers", True),
+             ("conn_4u", "4U Precision", True))
+    read = _refusing(monkeypatch, client)
+
+    for _ in range(3):
+        client.post("/api/v1/data/sync", headers=_hdr(client), json={})
+
+    assert sorted(read) == ["conn_4u", "conn_sls"]
+    s = client.Maker()
+    runs = s.query(models.SyncRun).all()
+    assert [r.status for r in runs] == ["OK"] * 3
+    [marked] = [r for r in runs if jobs.CATALOGUE_READ_NOTE in r.notes]
+    # Beside it, and lost the same way: how much of this run was a backfill.
+    assert marked.notes["windows_listed_in_full"] > 0
+    s.close()
+
+
+def test_a_pull_cut_short_has_not_read_the_item_list(client, monkeypatch):
+    """Otherwise a refusal half way through the list leaves the items after it
+    out until tomorrow."""
+    _connect(client, ("conn_sls", "SLS Engineers", True),
+             ("conn_4u", "4U Precision", True))
+    tried: list[str] = []
+
+    class Source(Empty):
+        def __init__(self, connection_id): self.connection_id = connection_id
+
+        def list_items(self):
+            tried.append(self.connection_id)
+            if self.connection_id == "conn_4u" and tried.count("conn_4u") == 1:
+                raise RuntimeError("the connection was dropped")
+            return []
+
+    monkeypatch.setattr(
+        "app.ingestion.sync.get_source",
+        lambda session, org, since=None, connection_id=None, **kw: Source(connection_id))
+    monkeypatch.setattr(jobs, "thread_dispatch", client.inline)
+    for _ in range(2):
+        client.post("/api/v1/data/sync", headers=_hdr(client), json={})
+
+    assert sorted(tried) == ["conn_4u", "conn_4u", "conn_sls"]
+
+
 def test_a_full_re_read_clears_the_cursor_of_every_company(client, monkeypatch):
     """A cursor left standing has its documents skipped as already held, which
     is the one thing a full re-read is asked not to do. Only the first company's

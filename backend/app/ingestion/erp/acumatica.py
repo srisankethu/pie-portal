@@ -27,7 +27,7 @@ from ..errors import (IngestionError, SourceAuthError, SourceScopeError,
 from ..source import SkipPredicate
 from ..write_settle import settle_by_read
 from .base import (EXTERNAL_REF_MAX, ConnectorSpec, CredentialMaterial, DocumentTally, Field,
-                   Permission, WrittenDocument, first, in_window, iso_date,
+                   Permission, WrittenDocument, closed_if, first, in_window, iso_date,
                    money, quote_literal, register, same_reference)
 from .transport import RestTransport
 
@@ -36,6 +36,9 @@ SYSTEM = "acumatica"
 #: Document statuses that are not trade.
 _EXCLUDED_STATUS = {"hold", "on hold", "voided", "canceled", "cancelled",
                     "pending approval", "rejected", "scheduled"}
+#: Orders with nothing left to ship or to arrive. "Invoiced" is left out: that
+#: invoice is not released, so it is in no ledger and the order is still open.
+_FINISHED_ORDER = {"completed", "closed"}
 
 _PAGE = 200
 
@@ -324,6 +327,7 @@ def translate_sales_order(row: dict[str, Any]) -> dict[str, Any]:
         "date": iso_date(row.get("Date")),
         "shipment_date": iso_date(row.get("RequestedOn")),
         "status": str(row.get("Status") or ""),
+        "invoiced_status": closed_if(row.get("Status"), _FINISHED_ORDER),
         "total": row.get("OrderTotal"),
         "currency_code": (str(row.get("CurrencyID")).upper()
                           if row.get("CurrencyID") else None),
@@ -390,6 +394,7 @@ def translate_purchase_order(row: dict[str, Any]) -> dict[str, Any]:
         "date": iso_date(row.get("Date")),
         "expected_delivery_date": iso_date(row.get("PromisedOn")) or "",
         "status": str(row.get("Status") or ""),
+        "received_status": closed_if(row.get("Status"), _FINISHED_ORDER),
         "total": row.get("OrderTotal"),
         "currency_code": (str(row.get("CurrencyID")).upper()
                           if row.get("CurrencyID") else None),

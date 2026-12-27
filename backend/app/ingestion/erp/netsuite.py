@@ -47,7 +47,7 @@ from ..source import SkipPredicate
 from ..write_settle import settle_by_read
 from .base import (EXTERNAL_REF_MAX, ConnectorSpec, CredentialMaterial,
                    DocumentTally, Field, Permission, WrittenDocument,
-                   first, group_lines, iso_date, money, quote_literal,
+                   closed_if, first, group_lines, iso_date, money, quote_literal,
                    register)
 from .transport import RestTransport
 
@@ -59,6 +59,9 @@ _PAGE = 1000
 #: Transaction statuses that are not trade. NetSuite spells these as display
 #: names through BUILTIN.DF; a voided invoice never was revenue.
 _EXCLUDED_STATUS = {"voided"}
+#: Orders with nothing left to ship or to arrive. "Pending Billing" and "Pending
+#: Bill" are left out: neither is invoiced yet, so both still count as open.
+_FINISHED_ORDER = {"billed", "fully billed", "received", "closed"}
 
 
 def _percent(value: str) -> str:
@@ -334,14 +337,22 @@ def translate_payment(row: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _order_status(row: dict[str, Any]) -> str:
+    """The status word alone. ``BUILTIN.DF`` can lead with the record's own type,
+    as in ``Sales Order : Billed``."""
+    return str(row.get("status") or "").rpartition(":")[2].strip()
+
+
 def translate_purchase_order(row: dict[str, Any]) -> dict[str, Any]:
+    status = _order_status(row)
     return {
         "purchaseorder_id": str(row.get("id")),
         "purchaseorder_number": str(row.get("tranid") or "") or None,
         "vendor_id": (str(row["entity"]) if row.get("entity") else None),
         "date": iso_date(row.get("trandate")),
         "expected_delivery_date": iso_date(row.get("duedate")) or "",
-        "status": str(row.get("status") or ""),
+        "status": status,
+        "received_status": closed_if(status, _FINISHED_ORDER),
         "total": row.get("foreigntotal"),
         "currency_code": (str(row.get("currency_code")).upper()
                           if row.get("currency_code") else None),
@@ -350,13 +361,15 @@ def translate_purchase_order(row: dict[str, Any]) -> dict[str, Any]:
 
 
 def translate_sales_order(row: dict[str, Any]) -> dict[str, Any]:
+    status = _order_status(row)
     return {
         "salesorder_id": str(row.get("id")),
         "salesorder_number": str(row.get("tranid") or "") or None,
         "customer_id": (str(row["entity"]) if row.get("entity") else None),
         "date": iso_date(row.get("trandate")),
         "shipment_date": iso_date(row.get("shipdate")),
-        "status": str(row.get("status") or ""),
+        "status": status,
+        "invoiced_status": closed_if(status, _FINISHED_ORDER),
         "total": _negate_for_sale(row.get("foreigntotal"), True),
         "currency_code": (str(row.get("currency_code")).upper()
                           if row.get("currency_code") else None),

@@ -124,7 +124,8 @@ class ContextBundle:
         percent form ONLY for fractional ratios). The ×100 form is deliberately
         withheld for values with magnitude > 1 (money, counts, days): otherwise a
         ₹430 fact would also 'ground' a fabricated ₹43,000, inflating a monetary
-        claim 100×. A ratio is not rounded to a whole number, which would ground
+        claim 100×. A field named as a percentage is a ratio at any size, so
+        1.5 is "150%". A ratio is not rounded to a whole number, which would ground
         "down 0%" on a fall of 35%.
 
         A value may be quoted without its sign, except a margin that is a level
@@ -158,7 +159,7 @@ class ContextBundle:
             signed_only = "margin" in words and not words & _MOVEMENT
             for base in ((fv,) if signed_only else (fv, abs(fv))):
                 out.update({base, round(base, 2)})
-                if abs(base) <= 1:  # a ratio like 0.4 → "40%"
+                if abs(base) <= 1 or "pct" in words:  # a ratio like 0.4 → "40%"
                     out.update({round(base * 100, 2), round(base * 100, 1)})
                 else:
                     out.add(float(round(base)))
@@ -180,7 +181,7 @@ class ContextBundle:
                 way = -way
             size = abs(float(f.value))
             out.append((size, way))
-            if size <= 1:
+            if size <= 1 or "pct" in words:
                 out.append((size * 100, way))
         return out
 

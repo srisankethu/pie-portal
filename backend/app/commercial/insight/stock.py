@@ -306,7 +306,9 @@ class StockLine:
         # catalogue the day somebody leaves the field empty.
         if self.reorder_level is None:
             return False
-        return self.on_hand <= float(self.reorder_level)
+        # What is left after open orders, as the reorder card counts it.
+        left = self.on_hand if self.actual_available is None else self.actual_available
+        return left <= float(self.reorder_level)
 
     def idle_days(self, as_of: date) -> Optional[int]:
         return (as_of - self.last_sold).days if self.last_sold else None

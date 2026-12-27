@@ -147,7 +147,7 @@ def _figure(label: str, value: Any) -> str:
     magnitude.
     """
     leaf = str(label).split(".")[-1]
-    text = _fmt(value)
+    text = _fmt(value, ratio=bool({"pct", "points", "pp"} & set(leaf.split("_"))))
     if leaf.endswith(("_points", "_pp")) and text.endswith("%"):
         name = leaf.rsplit("_", 1)[0].replace("_", " ")
         return f"{name} {text[:-1]} points"
@@ -159,8 +159,11 @@ def _humanise(label: str) -> str:
     return str(label).split(".")[-1].replace("_", " ")
 
 
-def _fmt(value: Any) -> str:
+def _fmt(value: Any, *, ratio: bool) -> str:
     """Format a fact so the grounding gate recognises it.
+
+    ``ratio`` is what the field's name says it is: the value cannot, since a
+    complete fall is -1 and so is a count of one going the other way.
 
     ``ContextBundle.allowed_numbers`` admits the raw value, its 2-dp rounding,
     its integer rounding, and — for a ratio — the ×100 form at 1 and 2 decimal
@@ -169,7 +172,7 @@ def _fmt(value: Any) -> str:
     than to look tidy.
     """
     v = float(value)
-    if abs(v) <= 1 and v != int(v):          # a ratio: show it as a percentage
+    if ratio or (abs(v) <= 1 and v != int(v)):      # show it as a percentage
         return _trim(f"{round(v * 100, 1):.1f}") + "%"
     if v == int(v):
         return str(int(v))

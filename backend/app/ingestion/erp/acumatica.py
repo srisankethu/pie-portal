@@ -305,6 +305,8 @@ def translate_payment(row: dict[str, Any]) -> dict[str, Any]:
         "customer_id": (str(row["CustomerID"]) if row.get("CustomerID") else None),
         "date": iso_date(row.get("ApplicationDate") or row.get("Date")),
         "amount": row.get("PaymentAmount"),
+        "currency_code": (str(row.get("CurrencyID")).upper()
+                          if row.get("CurrencyID") else None),
         "payment_mode": str(row.get("PaymentMethod") or "") or None,
         "unused_amount": row.get("AvailableBalance"),
         "last_modified_time": str(row.get("LastModifiedDateTime") or ""),
@@ -389,6 +391,8 @@ def translate_purchase_order(row: dict[str, Any]) -> dict[str, Any]:
         "expected_delivery_date": iso_date(row.get("PromisedOn")) or "",
         "status": str(row.get("Status") or ""),
         "total": row.get("OrderTotal"),
+        "currency_code": (str(row.get("CurrencyID")).upper()
+                          if row.get("CurrencyID") else None),
         "receives": [],
     }
 

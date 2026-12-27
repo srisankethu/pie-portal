@@ -381,7 +381,10 @@ is why the only thing keeping this list honest is somebody writing it down.
 
 A US client organization sets its own `currency` (e.g. USD) and timezone; a
 document denominated in anything else is refused at the seam and named on the
-sync report, exactly as the Zoho pull refuses them.
+sync report, exactly as the Zoho pull refuses them. Every document that carries
+an amount is held to that: invoices, bills, quotes, orders both ways, payments
+both ways and credits. Prophet 21 and Sage 100 state no currency on what is read
+from them, and a document that states none is read and counted.
 
 ## What the read-only three cannot be written to, and why
 

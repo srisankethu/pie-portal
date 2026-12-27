@@ -291,6 +291,8 @@ class SageX3Source:
                 "shipment_date": iso_date(field_of(row, "SHIDAT", "DEMDLVDAT")),
                 "status": str(field_of(row, "ORDSTA") or "open"),
                 "total": field_of(row, "ORDNOT", "AMTNOT"),
+                "currency_code": (str(field_of(row, "CUR")).upper()
+                                  if field_of(row, "CUR") else None),
             }
         self._tally.complete("salesorder")
 
@@ -310,6 +312,8 @@ class SageX3Source:
                 "expected_delivery_date":
                     iso_date(field_of(row, "RCPDAT", "EXTRCPDAT")) or "",
                 "status": str(field_of(row, "ORDSTA") or "open"),
+                "currency_code": (str(field_of(row, "CUR")).upper()
+                                  if field_of(row, "CUR") else None),
                 "receives": [],
             }
         self._tally.complete("purchaseorder")

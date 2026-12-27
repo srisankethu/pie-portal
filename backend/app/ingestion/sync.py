@@ -68,6 +68,12 @@ log = logging.getLogger("pie_portal.sync")
 #: Distinct from ``None``, which is a legitimate "this org has no zone set".
 _UNSET = object()
 
+#: Where each kind of document keeps the number a person knows it by. A payment
+#: has none, and is named by its id.
+_NUMBER_KEYS = ("invoice_number", "bill_number", "estimate_number",
+                "salesorder_number", "purchaseorder_number",
+                "creditnote_number", "vendor_credit_number")
+
 
 @dataclass
 class SyncReport:
@@ -819,6 +825,9 @@ class SyncService:
         for raw in self.source.list_customer_payments(
                 skip=self._skipper("customerpayment")):
             ref = str(raw.get("payment_id", "?"))
+            if self._refuses_currency("payment", ref, raw):
+                self._retire("customerpayment", ref, name="customer_payment")
+                continue
             try:
                 payment = normalize_payment(raw, system=self.connector)
             except NormalizationError as e:
@@ -848,6 +857,9 @@ class SyncService:
     def _sync_purchase_orders(self) -> None:
         for raw in self.source.list_purchase_orders():
             ref = str(raw.get("purchaseorder_id", "?"))
+            if self._refuses_currency("purchase_order", ref, raw):
+                self._retire("purchaseorder", ref, name="purchase_order")
+                continue
             try:
                 po = normalize_purchase_order(raw, system=self.connector)
             except NormalizationError as e:
@@ -870,6 +882,9 @@ class SyncService:
     def _sync_sales_orders(self) -> None:
         for raw in self.source.list_sales_orders():
             ref = str(raw.get("salesorder_id", "?"))
+            if self._refuses_currency("sales_order", ref, raw):
+                self._retire("salesorder", ref, name="sales_order")
+                continue
             try:
                 so = normalize_sales_order(raw, system=self.connector)
             except NormalizationError as e:
@@ -1050,6 +1065,9 @@ class SyncService:
         """
         for raw in self.source.list_credit_notes(skip=self._skipper("creditnote")):
             ref = str(raw.get("creditnote_id", "?"))
+            if self._refuses_currency("credit_note", ref, raw):
+                self._retire("creditnote", ref, name="credit_note")
+                continue
             try:
                 note, applications = normalize_credit_note(raw, system=self.connector)
             except NormalizationError as e:
@@ -1094,6 +1112,9 @@ class SyncService:
         for raw in self.source.list_vendor_credits(
                 skip=self._skipper("vendorcredit")):
             ref = str(raw.get("vendor_credit_id", "?"))
+            if self._refuses_currency("vendor_credit", ref, raw):
+                self._retire("vendorcredit", ref, name="vendor_credit")
+                continue
             try:
                 vc, applications = normalize_vendor_credit(
                     raw, system=self.connector)
@@ -1123,6 +1144,9 @@ class SyncService:
         for raw in self.source.list_vendor_payments(
                 skip=self._skipper("vendorpayment")):
             ref = str(raw.get("payment_id", "?"))
+            if self._refuses_currency("vendor_payment", ref, raw):
+                self._retire("vendorpayment", ref, name="vendor_payment")
+                continue
             try:
                 vp = normalize_vendor_payment(raw, system=self.connector)
             except NormalizationError as e:
@@ -1220,15 +1244,19 @@ class SyncService:
 
         held = self.repo.ingested_in_window(doc_type, start, end)
         for doc_id in sorted(set(held) - listed):
-            self.log.supersede(name or doc_type, doc_id)
-            # Named before the rows go: the customers and items a withdrawn
-            # document was counted under have to be recomputed without it.
-            for line in self.repo.document_lines(doc_type, doc_id):
-                self._touch(line)
-            self.repo.retire_document(doc_type, doc_id)
-            self.report.retired.append({"kind": name or doc_type, "ref": doc_id})
+            self._retire(doc_type, doc_id, name=name or doc_type)
         self.report.unattributable += self.repo.unattributable_in_window(
             doc_type, start, end)
+
+    def _retire(self, doc_type: str, doc_id: str, *, name: str) -> None:
+        """Remove one document, if it is held, and everything read from it."""
+        self.log.supersede(name, doc_id)
+        # Named before the rows go: the customers and items a withdrawn
+        # document was counted under have to be recomputed without it.
+        for line in self.repo.document_lines(doc_type, doc_id):
+            self._touch(line)
+        if self.repo.retire_document(doc_type, doc_id):
+            self.report.retired.append({"kind": name, "ref": doc_id})
 
     def _covered_window(self) -> Optional[tuple[date, date]]:
         """The date range this pull's listing actually asked Zoho for."""
@@ -1586,6 +1614,10 @@ class SyncService:
         the benign default in the other direction — the gap is *counted* into
         ``report.foreign_currency_unknown`` rather than passed over in silence,
         the same way an unattributable document is counted rather than swept.
+
+        Orders, payments and credits were stored before this was asked of them,
+        so their stages also `_retire` what they refuse. The source has answered
+        with the document and its currency; nothing is inferred from silence.
         """
         stated = str(raw.get("currency_code") or "").strip().upper()
         if not stated:
@@ -1603,18 +1635,19 @@ class SyncService:
                 "document_currency": stated,
                 "book_currency": book,
                 "exchange_rate": raw.get("exchange_rate"),
-                "document": str(raw.get("invoice_number")
-                                or raw.get("bill_number") or ref),
+                "document": str(next(
+                    (raw[key] for key in _NUMBER_KEYS if raw.get(key)), ref)),
                 "document_date": str(raw.get("date") or ""),
                 "party": str(raw.get("customer_name")
                              or raw.get("vendor_name") or ""),
-                "total": raw.get("total"),
+                "total": raw.get("total") or raw.get("amount"),
                 "fix": (
                     f"This document is in {stated} and this connected company "
                     f"keeps its books in {book}. **It has not been read**, and "
                     "that is deliberate: no row in this platform records a "
                     "currency, so reading it would add its numbers to "
-                    f"{book} ones and report a margin nobody could explain. "
+                    f"{book} ones and report a total or a margin nobody could "
+                    "explain. "
                     "Until per-transaction currency exists, the choices are to "
                     "record the trade in a connected company that trades in "
                     f"{stated}, or to accept that it is missing from every "

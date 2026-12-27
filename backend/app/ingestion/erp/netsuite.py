@@ -326,6 +326,8 @@ def translate_payment(row: dict[str, Any]) -> dict[str, Any]:
         "date": iso_date(row.get("trandate")),
         # A customer payment's foreigntotal carries the GL's negative sign.
         "amount": _negate_for_sale(row.get("foreigntotal"), True),
+        "currency_code": (str(row.get("currency_code")).upper()
+                          if row.get("currency_code") else None),
         "last_modified_time": row.get("lastmodified") or "",
         "created_time": row.get("createdtime") or None,
         "invoices": [],
@@ -341,6 +343,8 @@ def translate_purchase_order(row: dict[str, Any]) -> dict[str, Any]:
         "expected_delivery_date": iso_date(row.get("duedate")) or "",
         "status": str(row.get("status") or ""),
         "total": row.get("foreigntotal"),
+        "currency_code": (str(row.get("currency_code")).upper()
+                          if row.get("currency_code") else None),
         "receives": [],
     }
 
@@ -354,6 +358,8 @@ def translate_sales_order(row: dict[str, Any]) -> dict[str, Any]:
         "shipment_date": iso_date(row.get("shipdate")),
         "status": str(row.get("status") or ""),
         "total": _negate_for_sale(row.get("foreigntotal"), True),
+        "currency_code": (str(row.get("currency_code")).upper()
+                          if row.get("currency_code") else None),
     }
 
 
@@ -677,12 +683,13 @@ class NetSuiteSource:
         return self._tally.listing("customerpayment", "payment_id", (
             translate_payment(r) for r in self._client.suiteql(
                 "SELECT t.id, TO_CHAR(t.trandate, 'YYYY-MM-DD') AS trandate, "
-                "t.entity, t.foreigntotal, "
+                "t.entity, t.foreigntotal, c.symbol AS currency_code, "
                 "TO_CHAR(t.lastmodifieddate, 'YYYY-MM-DD\"T\"HH24:MI:SS') "
                 "AS lastmodified, "
                 "TO_CHAR(t.createddate, 'YYYY-MM-DD\"T\"HH24:MI:SS') "
                 "AS createdtime "
-                f"FROM transaction t WHERE {where} ORDER BY t.id")))
+                "FROM transaction t LEFT JOIN currency c ON c.id = t.currency "
+                f"WHERE {where} ORDER BY t.id")))
 
     def list_purchase_orders(self) -> Iterable[dict[str, Any]]:
         where = "t.type = 'PurchOrd'" + self._window_clause()
@@ -713,8 +720,10 @@ class NetSuiteSource:
             translate_sales_order(r) for r in self._client.suiteql(
                 "SELECT t.id, t.tranid, TO_CHAR(t.trandate, 'YYYY-MM-DD') "
                 "AS trandate, TO_CHAR(t.shipdate, 'YYYY-MM-DD') AS shipdate, "
-                "t.entity, BUILTIN.DF(t.status) AS status, t.foreigntotal "
-                f"FROM transaction t WHERE {where} ORDER BY t.id")))
+                "t.entity, BUILTIN.DF(t.status) AS status, t.foreigntotal, "
+                "c.symbol AS currency_code "
+                "FROM transaction t LEFT JOIN currency c ON c.id = t.currency "
+                f"WHERE {where} ORDER BY t.id")))
 
 
 def _build_source(material: CredentialMaterial,

@@ -334,6 +334,10 @@ class Coverage:
     considered: int = 0
     drafts: list["SignalDraft"] = field(default_factory=list)
     withheld: list[Withheld] = field(default_factory=list)
+    #: Who was judged clear, by id and not only by number: "this customer was
+    #: looked at and is fine" is what lets their open card be closed, and a
+    #: subject that was merely not reported could as easily have been withheld.
+    cleared: list[str] = field(default_factory=list)
 
     def withhold(self, subject_id: str, reason: str) -> None:
         self.withheld.append(Withheld(subject_id=subject_id, reason=reason))
@@ -341,7 +345,7 @@ class Coverage:
     @property
     def clear(self) -> int:
         """Subjects examined, judged, and found to have nothing to report."""
-        return max(0, self.considered - len(self.drafts) - len(self.withheld))
+        return len(self.cleared)
 
     def withheld_counts(self) -> dict[str, int]:
         out: dict[str, int] = {}

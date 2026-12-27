@@ -37,11 +37,11 @@ from ..signals.config import SignalThresholds, load_thresholds
 # preflight. Same reason `commercial/quote_service` borrows the Quote Builder's
 # customer matcher instead of growing a second one.
 from .service import (
-    _decision_key,
     _latest_signals,
     _recipient_role,
     is_reusable,
     reader_identity,
+    standing_card,
 )
 
 #: Characters per token. A rule of thumb, stated as one — see the module note.
@@ -69,8 +69,7 @@ def estimate(session: Session, organization_id: str,
         dtype = signal.signal_type
         role = _recipient_role(dtype)
         bundle = assemble_from_signal(session, signal, role, th)
-        existing = repo.get_by_key(
-            _decision_key(organization_id, dtype, signal.subject_entity_id, signal))
+        existing, _older = standing_card(repo, organization_id, signal)
 
         if is_reusable(existing, bundle.context_hash(), reader):
             would_skip += 1

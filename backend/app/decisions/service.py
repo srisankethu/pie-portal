@@ -11,23 +11,31 @@ was opened in. ``opportunities.py``, the deterministic producer, says the same
 thing about a re-fold of an unchanged shelf — both producers write the same
 table and a queue cannot mean two different things about what a second card
 implies.
+
+**And a situation that is over leaves the queue.** The signal table is
+append-only, so the newest signal about a customer says they were quiet *when
+it was raised* and goes on saying so after they order. ``generate`` takes what
+the cycle's detector run judged clear and closes those cards — on that verdict
+only, never on a signal's absence.
 """
 from __future__ import annotations
 
 import hashlib
 from typing import Optional
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from ..ai.interpret import interpret
 from ..ai.provider import AIProvider, select_provider
 from ..trust import disclosure, rehydrate
+from ..clock import aware
 from ..clock import now as utc_now
 from ..config import settings
 from ..context.assembler import assemble_from_signal
 from ..domain import models
 from ..domain.enums import (
+    CLOSED_DECISION_STATUSES,
     RESTRICTED_DECISION_TYPES,
     AiStatus,
     DecisionOrigin,
@@ -107,6 +115,38 @@ def is_reusable(existing: Optional[models.Decision], context_hash: str,
             ai.get("prompt_version")) == reader
 
 
+def _is_news(card: models.Decision, signal: models.Signal) -> bool:
+    """Whether a signal was raised after this card was last written."""
+    return aware(signal.created_at) > aware(card.updated_at)
+
+
+def standing_card(repo: DecisionRepository, org: str, signal: models.Signal,
+                  ) -> tuple[Optional[models.Decision], list[models.Decision]]:
+    """The card a signal belongs to, and any older live copies of it.
+
+    The card this situation already has, whichever window opened it. Keying the
+    lookup on the window instead — which is all ``get_by_key`` can answer — is
+    what made an unchanged situation open a second card every ISO week and leave
+    the first one sitting OPEN beside it: five standing situations came back as
+    ten cards after a fortnight and fifteen after three weeks, all identical.
+
+    ``get_by_key`` is still the fallback, and it covers the one case the subject
+    lookup cannot see: a card already *closed* in this window. That row is
+    refreshed in place and stays closed, so a dismissal is not undone by the
+    next sync. Before it, a signal no newer than the last card's closing belongs
+    to that card whatever window it is from — it is what the card was closed on,
+    and a fresh card for it would report old news.
+    """
+    subject = (signal.signal_type, signal.subject_entity_id)
+    live = repo.live_for_subject(*subject, origin=DecisionOrigin.SIGNAL.value)
+    if live:
+        return live[0], live[1:]
+    last = repo.latest_for_subject(*subject, origin=DecisionOrigin.SIGNAL.value)
+    if last is not None and not _is_news(last, signal):
+        return last, []
+    return repo.get_by_key(_decision_key(org, *subject, signal)), []
+
+
 def _latest_signals(session: Session, org: str) -> list[models.Signal]:
     rows = session.scalars(
         select(models.Signal).where(models.Signal.organization_id == org)
@@ -115,6 +155,27 @@ def _latest_signals(session: Session, org: str) -> list[models.Signal]:
     for s in rows:
         latest.setdefault((s.signal_type, s.subject_entity_id), s)
     return list(latest.values())
+
+
+def follow_owner(session: Session, customer: models.Customer) -> None:
+    """Put an account's live alerts in front of whoever owns it now.
+
+    Called where an owner is typed, so a handover moves the work the same
+    moment it moves the account rather than at the next sync. A quote reading is
+    left where it is: it belongs to the person who asked for it.
+    """
+    owner = ownership.owner_of(session, customer)
+    session.execute(
+        update(models.Decision)
+        .where(models.Decision.organization_id == customer.organization_id,
+               models.Decision.origin == DecisionOrigin.SIGNAL.value,
+               models.Decision.decision_type != DecisionType.QUOTE_CONTEXT.value,
+               models.Decision.assigned_role == Role.SALESPERSON.value,
+               models.Decision.subject_entity_type == SubjectEntityType.CUSTOMER.value,
+               models.Decision.subject_entity_id == customer.customer_id,
+               models.Decision.status.notin_(
+                   sorted(s.value for s in CLOSED_DECISION_STATUSES)))
+        .values(assigned_user_id=owner.user_id if owner else None))
 
 
 class DecisionService:
@@ -161,7 +222,37 @@ class DecisionService:
             row.updated_at = utc_now()
         return len(older)
 
-    def generate(self) -> dict:
+    def _resolve_cleared(self, cleared: dict[str, set[str]]) -> int:
+        """Close the cards whose detector has just looked and found nothing.
+
+        RESOLVED, the platform's verb, never DISMISSED — nobody dealt with
+        these. An ESCALATED card is left: it is a question in front of an
+        approver, and it is theirs to answer.
+        """
+        rows = self.s.scalars(select(models.Decision).where(
+            models.Decision.organization_id == self.org,
+            models.Decision.origin == DecisionOrigin.SIGNAL.value,
+            models.Decision.decision_type.in_(sorted(cleared)),
+            models.Decision.status.in_((DecisionStatus.OPEN.value,
+                                        DecisionStatus.VIEWED.value))))
+        closed = 0
+        for row in rows:
+            if row.subject_entity_id in cleared[row.decision_type]:
+                row.status = DecisionStatus.RESOLVED.value
+                row.updated_at = utc_now()
+                closed += 1
+        return closed
+
+    def generate(self, detected: Optional[dict] = None) -> dict:
+        """Refresh the queue from the latest signals. Returns what it did.
+
+        ``detected`` is what ``run_detectors`` returned for this cycle. Without
+        it nothing is closed: a caller that has not just looked, or whose
+        detectors failed, has no standing to say a situation is over.
+        """
+        cleared = {name: set(ids) for name, ids
+                   in ((detected or {}).get("cleared") or {}).items()}
+        resolved = self._resolve_cleared(cleared)
         created = refreshed = skipped = superseded = 0
         # Counted separately from created/refreshed: a decision whose narrative
         # call failed still lands (with its deterministic signal), so the run
@@ -172,25 +263,22 @@ class DecisionService:
 
         for signal in _latest_signals(self.s, self.org):
             dtype = signal.signal_type
+            if signal.subject_entity_id in cleared.get(dtype, ()):
+                continue  # from an earlier run; this one looked and it is over
             role = _recipient_role(dtype)
             bundle = assemble_from_signal(self.s, signal, role, self.th)
-            key = _decision_key(self.org, dtype, signal.subject_entity_id, signal)
-            # The card this situation already has, whichever window opened it.
-            # Keying the lookup on the window instead — which is all
-            # ``get_by_key`` can answer — is what made an unchanged situation
-            # open a second card every ISO week and leave the first one sitting
-            # OPEN beside it: five standing situations came back as ten cards
-            # after a fortnight and fifteen after three weeks, all identical.
-            #
-            # ``get_by_key`` is still the fallback, and it covers the one case
-            # the subject lookup cannot see: a card already *closed* in this
-            # window. That row is refreshed in place and stays closed, so a
-            # dismissal is not undone by the next sync.
-            live = self.repo.live_for_subject(
-                dtype, signal.subject_entity_id,
-                origin=DecisionOrigin.SIGNAL.value)
-            existing = live[0] if live else self.repo.get_by_key(key)
-            superseded += self._collapse(live[1:])
+            existing, older = standing_card(self.repo, self.org, signal)
+            superseded += self._collapse(older)
+            # The platform closed this one itself, and the situation is back.
+            if (existing is not None and _is_news(existing, signal)
+                    and existing.status == DecisionStatus.RESOLVED.value):
+                existing.status = DecisionStatus.OPEN.value
+
+            # Before the skip below: who the account belongs to can change while
+            # nothing about the situation has.
+            if (existing is not None
+                    and DecisionStatus(existing.status) not in CLOSED_DECISION_STATUSES):
+                existing.assigned_user_id = self._assigned_user(signal, role)
 
             # cost control: unchanged context *and* unchanged reader on an open
             # decision ⇒ no re-inference. See is_reusable for why the reader is
@@ -246,7 +334,8 @@ class DecisionService:
                 d = existing
                 refreshed += 1
             else:
-                d = models.Decision(organization_id=self.org, decision_key=key)
+                d = models.Decision(organization_id=self.org, decision_key=_decision_key(
+                    self.org, dtype, signal.subject_entity_id, signal))
                 self.repo.add(d)
                 created += 1
             d.decision_type = dtype
@@ -269,7 +358,7 @@ class DecisionService:
             by_type[dtype] = by_type.get(dtype, 0) + 1
 
         return {"organization_id": self.org, "created": created, "refreshed": refreshed,
-                "skipped": skipped, "superseded": superseded,
+                "skipped": skipped, "superseded": superseded, "resolved": resolved,
                 "ai_failed": ai_failed, "by_type": by_type,
                 "provider": getattr(self.provider, "name", ""),
                 "model": getattr(self.provider, "model", "")}

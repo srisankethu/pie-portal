@@ -22,7 +22,10 @@ function approval(over: Partial<ApprovalRequest> = {}): ApprovalRequest {
     requested_at: "2026-09-11T03:04:00Z",
     decided_by: null, decided_at: null, decision_note: null,
     thread: [], can_decide: true, is_open: true,
-    subject: { qty: 400, proposed_price: 298, unit_cost: 306, proposed_margin: -0.027 },
+    // The keys `routers/approvals.py` writes for a quote line.
+    subject: { quote_id: "q1", product_ref: "TNMG160404", qty: 400,
+               quoted_unit_price: 298, unit_cost: 306, margin: -0.027,
+               line_revenue: 119200, gross_profit: -3200, below_cost: true },
     ...over,
   };
 }
@@ -38,11 +41,10 @@ function decision(over: Partial<DecisionDetail> = {}): DecisionDetail {
     interpretation: { status: "OK", title: "Priced below cost three times running",
                       recommendation: "Reprice to ₹545", explanation: "The rate card moved.",
                       caveat: null, should_surface: true, model: "m" },
-    confidence: {}, human_action: null, outcome: null, origin: "STATE",
+    confidence: {}, human_action: null, outcome: null, origin: "SIGNAL",
     impact: { financial: "184200", basis: "twelve months at the current run rate" },
     rationale: null,
-    actions: [{ key: "accept", label: "Reprice to ₹545" },
-              { key: "dismiss", label: "Dismiss" }],
+    actions: [],
     ranking: {}, state_evidence: {}, state: { keys: [], as_of: null },
     ...over,
   };
@@ -113,6 +115,76 @@ describe("this morning, in order", () => {
   });
 });
 
+describe("what can be done with a decision", () => {
+  // The server's `actions` are what the situation permits, not how a person
+  // answers it, and are empty for every decision a model read. Buttons taken
+  // from that list were no buttons.
+  it("offers the four answers on a decision a model read", () => {
+    const [item] = buildQueue({ approvals: [], decisions: [decision()], unanswered: [] });
+    expect(item.actions.map((a) => a.key))
+      .toEqual(["accept", "modify", "escalate", "dismiss"]);
+  });
+
+  it("does not offer to accept a recommendation nobody made", () => {
+    const [item] = buildQueue({
+      approvals: [], unanswered: [],
+      decisions: [decision({
+        origin: "STATE",
+        actions: [{ key: "PUSH_TO_PAST_BUYERS", label: "Offer it to past buyers" }],
+        interpretation: { status: "NOT_APPLICABLE", title: null, recommendation: null,
+                          explanation: null, caveat: null, should_surface: true,
+                          model: null },
+      })],
+    });
+    expect(item.actions.map((a) => a.key)).toEqual(["modify", "escalate", "dismiss"]);
+    expect(item.actions[0].label).toBe("Record what you did");
+  });
+});
+
+describe("what an approver is shown", () => {
+  const rows = (a: ApprovalRequest) => Object.fromEntries(
+    buildQueue({ approvals: [a], decisions: [], unanswered: [] })[0]
+      .rows.map((r) => [r.label, r.value]));
+
+  it("shows the margin and the line value the server sent", () => {
+    const [item] = buildQueue({ approvals: [approval()], decisions: [], unanswered: [] });
+    expect(rows(approval())).toEqual({
+      "Item": "TNMG160404", "Quantity": "400", "Rate asked": "₹298",
+      "Landed cost": "₹306", "Margin at that rate": "-2.7%",
+    });
+    expect(item.cost).toBe("₹1,19,200");
+  });
+
+  it("says a cost is not known rather than dropping the row", () => {
+    // Often the reason the request was raised: nobody has recorded one.
+    const noCost = approval();
+    noCost.subject = { ...noCost.subject, unit_cost: null, margin: null };
+    expect(rows(noCost)).toMatchObject({
+      "Landed cost": "Not known", "Margin at that rate": "Not known",
+    });
+  });
+
+  it("asks for a reason only where the server will refuse without one", () => {
+    const ask = (over: Partial<ApprovalRequest>) =>
+      buildQueue({ approvals: [approval(over)], decisions: [], unanswered: [] })[0].reasonPrompt;
+    expect(ask({ requires_rationale: true })).toMatch(/below what the item cost us/);
+    expect(ask({ requires_rationale: false })).toBeUndefined();
+    expect(ask({ requires_rationale: true, can_decide: false })).toBeUndefined();
+  });
+
+  it("does not call an escalated decision a quote", () => {
+    const [item] = buildQueue({
+      approvals: [approval({ kind: "DECISION_ESCALATION", subject_id: "d7",
+                             subject: { decision_id: "d7" } })],
+      decisions: [], unanswered: [],
+    });
+    expect(item.kindLabel).toBe("Approval · escalated decision");
+    expect(item.costNote).toBeUndefined();
+    expect(item.links[0]).toMatchObject({ label: "Open the decision" });
+    expect(item.links[0].to).toContain("d7");
+  });
+});
+
 describe("what an item says about money", () => {
   it("carries the impact figure with the sentence that says what it is", () => {
     // A figure without its basis invites the reader to assume the wrong claim —
@@ -129,6 +201,7 @@ describe("what an item says about money", () => {
       approvals: [approval({ subject: undefined })], decisions: [], unanswered: [],
     });
     expect(item.cost).toBeNull();
+    expect(item.withheld).toBe(true);
     expect(item.rows).toEqual([]);
   });
 

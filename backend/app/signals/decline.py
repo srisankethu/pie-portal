@@ -58,7 +58,8 @@ def examine(snapshot: Snapshot, th: SignalThresholds, as_of: date) -> Coverage:
 
         change_pct = float((recent - baseline) / baseline)
         if change_pct > -th.decline_drop_pct:
-            continue  # judged, and not a material decline — a clear result
+            out.cleared.append(cid)  # judged, and not a material decline
+            continue
 
         metrics = {
             "baseline_revenue": float(round(baseline, 2)),

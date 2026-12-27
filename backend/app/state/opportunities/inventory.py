@@ -66,6 +66,16 @@ def _on_shelf(states: dict[str, dict[str, dict[str, Any]]],
         yield product_id, value, on_hand
 
 
+def _unpromised(on_hand: Decimal, value: dict[str, Any]) -> Decimal:
+    """What of the shelf no open order has already taken.
+
+    The part a card may suggest discounting, returning or writing off. All of
+    it where the source reports no figure net of orders.
+    """
+    actual = number(value, "actual_available")
+    return on_hand if actual is None else max(min(on_hand, actual), Decimal(0))
+
+
 def _value_of(on_hand: Decimal, value: dict[str, Any]) -> tuple[Decimal, Decimal] | None:
     """What the stock cost, and what it costs to keep for a month.
 
@@ -140,7 +150,9 @@ class _Idle:
                 actions: tuple[str, ...], label: str,
                 ) -> Iterable[OpportunityDraft]:
         for product_id, value, on_hand in _on_shelf(states):
-            priced = _value_of(on_hand, value)
+            free = _unpromised(on_hand, value)
+            promised = on_hand - free
+            priced = _value_of(free, value)
             if priced is None:
                 continue
             capital, rate = priced
@@ -169,7 +181,9 @@ class _Idle:
                 impact=Impact(
                     financial=capital,
                     basis=("Capital held in this line — what it cost to buy "
-                           "what is still on the shelf"),
+                           "what is still on the shelf"
+                           + (" and not promised on an open order"
+                              if promised else "")),
                     monthly=monthly,
                     operational={
                         "on_hand": str(on_hand),
@@ -184,6 +198,8 @@ class _Idle:
                 # one number to reconcile.
                 rationale=(
                     f"{on_hand} on the shelf, "
+                    + (f"{promised} of it promised on open orders and not "
+                       "counted here, " if promised else "")
                     + (f"and nothing sold for {idle} days" if idle is not None
                        else f"and never sold in the {days} days since the "
                             "platform first saw it")
@@ -194,7 +210,8 @@ class _Idle:
                       f"{(policy.carrying_annual_pct * 100).normalize()}% a year."),
                 evidence={
                     "state": INVENTORY, "key": product_id,
-                    "on_hand": str(on_hand), "purchase_rate": str(rate),
+                    "on_hand": str(on_hand), "promised": str(promised),
+                    "purchase_rate": str(rate),
                     "last_sold_on": last_sold.isoformat() if last_sold else None,
                     "carrying_annual_pct": str(policy.carrying_annual_pct),
                     "band": label,
@@ -245,6 +262,11 @@ class ExcessCoverDetector:
     cards for one shelf line is two things to dismiss, and the second one is
     always the less useful — "you hold too much of this" is not the advice you
     want about stock that is not selling at all.
+
+    And requires the rate to have been watched for as long as a line must sit
+    before it is called slow. One unit sold three days after the stock arrived
+    is a rate of ten a month on no evidence, and the same shelf with nothing
+    sold at all raises no card for the same reason.
     """
 
     decision_type = DecisionType.INV_EXCESS_COVER.value
@@ -269,6 +291,8 @@ class ExcessCoverDetector:
             if idle is None or idle >= policy.slow_days:
                 continue
             observed_days = offtake.observed_days(first_sold, as_of)
+            if observed_days < policy.slow_days:
+                continue
             # One copy of the cover calculation, shared with the days-of-cover
             # column on the stock screen. Two copies would let the queue tell an
             # owner they hold nine months of something the screen calls four.
@@ -285,9 +309,9 @@ class ExcessCoverDetector:
             # The excess is what is held beyond the cover the policy allows —
             # not the whole shelf. Surfacing the full holding as "excess" would
             # overstate what is releasable by exactly the stock that is doing
-            # its job.
+            # its job. Nor what open orders have already taken.
             keep = (daily * _DAYS_PER_MONTH * policy.excess_cover_months)
-            excess_units = on_hand - keep
+            excess_units = _unpromised(on_hand, value) - keep
             if excess_units <= 0:
                 continue
             excess_value = money(excess_units * rate)
@@ -393,7 +417,9 @@ class OversoldDetector:
     Zoho's own netting: ``actual_available`` is what remains after open orders
     have been promised, so a negative figure against positive stock means
     somebody is going to miss a delivery date. Not an estimate and not a
-    threshold — the arithmetic is the ERP's, and this reads it.
+    threshold — the arithmetic is the ERP's, and this reads it. Negative stock
+    with nothing promised against it is an entry to correct, not a delivery to
+    chase, and raises nothing here.
 
     The single most actionable thing this layer produces, which is why it
     carries no materiality floor: a missed promise to a customer is a problem
@@ -406,11 +432,13 @@ class OversoldDetector:
     def detect(self, states, policy: DecisionPolicy,
                as_of: date) -> Iterable[OpportunityDraft]:
         for product_id, value in (states.get(INVENTORY) or {}).items():
-            actual = number(value, "actual_available")
-            if actual is None or actual >= 0:
+            if value.get("tracked") is False:
                 continue
-            short = -actual
+            actual = number(value, "actual_available")
             on_hand = number(value, "on_hand") or Decimal(0)
+            short = offtake.promised_beyond_shelf(on_hand, actual)
+            if short <= 0:
+                continue
             sold = number(value, "units_sold") or Decimal(0)
             revenue = number(value, "revenue") or Decimal(0)
             per_unit = _revenue_per_unit(value)
@@ -439,7 +467,9 @@ class OversoldDetector:
                     f"Open orders promise {short} more than the shelf holds "
                     f"({on_hand} on hand, {actual} after commitments). Zoho's "
                     "own netting, not an estimate — a delivery date is going "
-                    "to be missed unless this is bought or re-promised."),
+                    "to be missed unless this is bought or re-promised."
+                    + (" The count itself is below zero, so check the entries "
+                       "behind it before buying." if on_hand < 0 else "")),
                 evidence={
                     "state": INVENTORY, "key": product_id,
                     "on_hand": str(on_hand), "actual_available": str(actual),

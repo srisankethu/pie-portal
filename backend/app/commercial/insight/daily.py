@@ -115,49 +115,127 @@ def _tiles(band: str, tiles: Iterable[Tile],
     }
 
 
+#: The statuses of a run that read everything it set out to.
+_COMPLETE = ("SUCCESS", "COMPLETED", "OK")
+
+
+@dataclass(frozen=True)
+class CompanySync:
+    """Where one connected company's own syncing stands.
+
+    Per company, because the platform pools several sets of books and they are
+    read separately: the newest run of all belongs to whichever finished last,
+    and says nothing about the one whose login was revoked a fortnight ago.
+    """
+
+    #: Blank where the workspace has one unnamed set of books.
+    company: str
+    #: The newest run that has *ended*, however it ended.
+    last_sync: Optional[dict]
+    #: When the newest complete run finished — the day these figures are from.
+    good_at: Any = None
+    #: A run is queued or under way.
+    running: bool = False
+
+
 def freshness(*, now: datetime, last_sync: Optional[dict],
-              state_on: Optional[date]) -> dict[str, Any]:
+              state_on: Optional[date],
+              companies: Iterable[CompanySync] = ()) -> dict[str, Any]:
     """How old this picture is, and whether to trust it as today's.
 
     Its own function rather than a tile, because it gates the rest of the page
     rather than sitting alongside it: a stale sync does not make one number
     wrong, it makes every number a different day's.
-    """
-    finished = (last_sync or {}).get("finished_at")
-    started = (last_sync or {}).get("started_at")
-    stamp = finished or started
-    age_hours: Optional[float] = None
-    when = _parse(stamp)
-    if when is not None:
-        age_hours = round((now - when).total_seconds() / 3600, 1)
 
-    stale = age_hours is None or age_hours > STALE_AFTER_HOURS
+    The picture is as old as its oldest company, and one that is behind is
+    named: every figure below pools all of them.
+    """
+    stamp = (last_sync or {}).get("finished_at") or (last_sync or {}).get("started_at")
+    books = list(companies) or [CompanySync(
+        company="", last_sync=last_sync,
+        good_at=stamp if _outcome(last_sync) == "complete" else None)]
+
+    ages: list[Optional[float]] = []
+    # Companies with the same thing wrong, for the same length of time, are one
+    # sentence rather than several.
+    behind: dict[tuple[str, Optional[str]], list[str]] = {}
+    for b in books:
+        good = _parse(b.good_at)
+        age = round((now - good).total_seconds() / 3600, 1) if good else None
+        ages.append(age)
+        outcome = _outcome(b.last_sync)
+        if outcome != "complete" or age is None or age > STALE_AFTER_HOURS:
+            behind.setdefault(
+                (outcome, None if age is None else _ago(age)), []).append(b.company)
+
+    oldest = None if None in ages else max(a for a in ages if a is not None)
+    late = [a for a in ages if a is None or a > STALE_AFTER_HOURS]
     return {
         "last_sync_at": stamp,
         "last_sync_status": (last_sync or {}).get("status"),
-        "age_hours": age_hours,
+        "age_hours": oldest,
         "state_built_on": state_on.isoformat() if state_on else None,
-        "stale": stale,
+        "stale": bool(behind),
         "stale_after_hours": STALE_AFTER_HOURS,
-        "headline": _freshness_headline(age_hours, stale, last_sync),
+        "title": ("Up to date" if not behind
+                  else "The last sync did not finish" if not late
+                  else "This is not today's picture" if len(late) == len(books)
+                  else "Part of this is not today's picture"),
+        "behind": sorted(n for names in behind.values() for n in names if n),
+        "headline": _freshness_headline(books, behind, oldest),
     }
 
 
-def _freshness_headline(age_hours: Optional[float], stale: bool,
-                        last_sync: Optional[dict]) -> str:
-    if not last_sync:
-        return ("Nothing has been synced yet, so there is no picture to read. "
+def _outcome(run: Optional[dict]) -> str:
+    if not run:
+        return "none"
+    status = str(run.get("status") or "").upper()
+    if not status or status in _COMPLETE:
+        return "complete"
+    return "failed" if status == "FAILED" else "partial"
+
+
+def _freshness_headline(books: list[CompanySync],
+                        behind: dict[tuple[str, Optional[str]], list[str]],
+                        oldest: Optional[float]) -> str:
+    running = any(b.running for b in books)
+    if not any(b.last_sync for b in books):
+        return ("The first sync is still running, so there is no picture to read yet."
+                if running else
+                "Nothing has been synced yet, so there is no picture to read. "
                 "Connect a company and run a sync.")
-    status = str(last_sync.get("status") or "").upper()
-    if status and status not in ("SUCCESS", "COMPLETED", "OK"):
-        return (f"The last sync finished as {status.lower()}. What follows is "
-                f"the picture before it, not after.")
-    if age_hours is None:
-        return "The last sync did not record when it finished."
-    if not stale:
-        return f"Synced {_ago(age_hours)}. This is current."
-    return (f"Last synced {_ago(age_hours)}. This is that day's picture, not "
-            f"today's — run a sync before working from it.")
+    if not behind:
+        said = [f"Synced {_ago(oldest or 0)}. This is current."]
+    else:
+        said = [_behind(outcome, sorted(names), ago)
+                for (outcome, ago), names in behind.items()]
+        if sum(len(names) for names in behind.values()) < len(books):
+            said.append("Every other company is current.")
+    if running:
+        said.append("A sync is running now, and these figures move when it finishes.")
+    return " ".join(said)
+
+
+def _behind(outcome: str, names: list[str], ago: Optional[str]) -> str:
+    """What is wrong with these companies' figures, in one sentence or two."""
+    who = " and ".join(filter(None, [", ".join(names[:-1]), names[-1]]))
+    many = len(names) > 1
+    of = f" of {who}" if who else ""
+    theirs = "What follows" if not who else "Their figures" if many else "Its figures"
+    are = "are" if who else "is"
+    if outcome in ("failed", "partial"):
+        ended = "failed" if outcome == "failed" else "stopped part-way"
+        if ago is None:
+            return f"The last sync{of} {ended}, and none has finished."
+        some = theirs if outcome == "failed" else f"Some of {theirs[0].lower()}{theirs[1:]}"
+        return f"The last sync{of} {ended}. {some} {are} from the one before, {ago}."
+    if ago is None:
+        return f"{who or 'This company'} {'have' if many else 'has'} never been synced."
+    if not who:
+        return (f"Last synced {ago}. This is that day's picture, not "
+                f"today's — run a sync before working from it.")
+    return (f"{who} {'were' if many else 'was'} last synced {ago}. {theirs} are that "
+            f"day's, not today's — run a sync before working from them.")
 
 
 def _parse(stamp: Any) -> Optional[datetime]:
@@ -208,6 +286,7 @@ def _breakdown(rows: Iterable[dict[str, Any]], *, by: str = "company",
 
 def assemble(*, now: datetime, as_of: Optional[date], state_on: Optional[date],
              last_sync: Optional[dict],
+             companies: Iterable[CompanySync] = (),
              approvals_pending: int = 0,
              decisions_by_band: Optional[dict[str, int]] = None,
              stock: Optional[dict] = None,
@@ -232,7 +311,8 @@ def assemble(*, now: datetime, as_of: Optional[date], state_on: Optional[date],
     return {
         "as_of": as_of.isoformat() if as_of else None,
         "currency": currency,
-        "freshness": freshness(now=now, last_sync=last_sync, state_on=state_on),
+        "freshness": freshness(now=now, last_sync=last_sync, state_on=state_on,
+                               companies=companies),
         "bands": bands,
         # The range the MOVED band is reporting over, echoed so the control can
         # show what the server actually used rather than what was asked for.
@@ -347,7 +427,7 @@ def _moved(moved: dict, *, on_document_dates: bool = False) -> list[Tile]:
     is what stops the one band from quietly meaning two things.
     """
     dated = "The document's own date — not when the platform first saw it."
-    first_seen = ("First seen by the platform in the most recent sync."
+    first_seen = ("First seen by the platform in its company's most recent sync."
                   if not on_document_dates else
                   "First seen by the platform in the chosen window — a master "
                   "record has no business date to be counted by.")
@@ -367,8 +447,7 @@ def _moved(moved: dict, *, on_document_dates: bool = False) -> list[Tile]:
         entry = moved.get(key) or {}
         out.append(Tile(
             key=key, label=label,
-            why=(dated_why if on_document_dates else
-                 "First seen by the platform in the most recent sync."),
+            why=dated_why if on_document_dates else first_seen,
             count=int(entry.get("count") or 0),
             amount=(float(entry["amount"]) if entry.get("amount") is not None else None),
             route=route,
@@ -419,7 +498,7 @@ def window_since(last_sync: Optional[dict], previous_sync: Optional[dict],
                  *, now: datetime,
                  frm: Optional[date] = None, to: Optional[date] = None,
                  ) -> tuple[Optional[datetime], Optional[datetime]]:
-    """The ingest window the "what moved" band reports over.
+    """The ingest window the "what moved" band reports over, for one company.
 
     Defaults to the end of the previous sync through now, rather than the
     *start* of the last one: a sync writes throughout its run, so anything keyed

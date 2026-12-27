@@ -49,7 +49,10 @@ const APPROVAL: ApprovalRequest = {
   requested_at: "2026-09-11T03:04:00Z",
   decided_by: null, decided_at: null, decision_note: null,
   thread: [], can_decide: true, is_open: true,
-  subject: { qty: 400, proposed_price: 298, unit_cost: 306 },
+  // The keys `routers/approvals.py` writes for a quote line.
+  subject: { quote_id: "q1", product_ref: "TNMG160404", qty: 400,
+             quoted_unit_price: 298, unit_cost: 306, margin: -0.027,
+             line_revenue: 119200, gross_profit: -3200, below_cost: true },
 };
 
 const DECISION: DecisionDetail = {
@@ -64,10 +67,11 @@ const DECISION: DecisionDetail = {
   interpretation: { status: "OK", title: "Quoted below cost three times running",
                     recommendation: "Reprice to ₹545", explanation: "The rate card moved on 12 August.",
                     caveat: null, should_surface: true, model: "m" },
-  confidence: {}, human_action: null, outcome: null, origin: "STATE",
+  confidence: {}, human_action: null, outcome: null, origin: "SIGNAL",
   impact: { financial: "184200", basis: "twelve months at the current run rate" },
   rationale: null,
-  actions: [{ key: "accept", label: "Reprice to ₹545" }],
+  // What the server sends for every decision a model read.
+  actions: [],
   ranking: {}, state_evidence: {}, state: { keys: [], as_of: null },
 };
 
@@ -89,7 +93,8 @@ function show(over: Partial<Parameters<typeof TodayScreen>[0]> = {}) {
   // these tests are about *what was passed* — whether a message came with an
   // undo — and spreading them through a props object widens the mock away.
   const flash = vi.fn<(message: string, undo?: () => void) => void>();
-  const onDecisionAction = vi.fn<(id: string, actionKey: string) => void>();
+  const onDecisionAction = vi.fn<(id: string, actionKey: string) => Promise<boolean>>()
+    .mockResolvedValue(true);
   render(
     <QueryClientProvider client={client}>
       <ThemeProvider theme={createTheme()}>
@@ -101,7 +106,7 @@ function show(over: Partial<Parameters<typeof TodayScreen>[0]> = {}) {
             error={null}
             onReload={vi.fn()}
             onDecisionAction={onDecisionAction}
-            onUndoDecision={vi.fn()}
+            onUndoDecision={vi.fn().mockResolvedValue(true)}
             flash={flash}
             {...over}
           />
@@ -145,7 +150,7 @@ describe("Today", () => {
 
     fireEvent.click(await screen.findByRole("button", { name: /^Approve/ }));
 
-    await waitFor(() => expect(decide).toHaveBeenCalledWith("t", "ap1", "APPROVED"));
+    await waitFor(() => expect(decide).toHaveBeenCalledWith("t", "ap1", "APPROVED", undefined));
     // Advanced on its own: the decision is now the open item.
     expect(await screen.findByRole("heading", { name: /Quoted below cost/ })).toBeInTheDocument();
   });
@@ -158,6 +163,72 @@ describe("Today", () => {
     const answered = await screen.findByText("TNMG160404 at ₹298");
     expect(answered).toBeInTheDocument();
     expect(screen.getByText("approve")).toBeInTheDocument();
+  });
+
+  it("says a figure is not known, and withheld only where it was", async () => {
+    // Nothing is kept from an owner. A decision with no impact has no figure,
+    // and cost facts are marked as such for the people who may read them.
+    vi.spyOn(papi, "listApprovals").mockResolvedValue(
+      { requests: [], pending_for_me: 0 } as never);
+    show({ decisions: [{ ...DECISION, impact: {},
+                         facts: [{ label: "landed_cost", value: 447, restricted: true,
+                                   source: "zoho" }] }] });
+    expect(await screen.findByText("Not known")).toBeInTheDocument();
+    expect(screen.queryByText(/your role/)).toBeNull();
+  });
+
+  it("tells a salesperson which figures were kept back", async () => {
+    vi.spyOn(papi, "listApprovals").mockResolvedValue(
+      { requests: [{ ...APPROVAL, subject: undefined, can_decide: false }],
+        pending_for_me: 0 } as never);
+    show({ decisions: [] });
+    expect(await screen.findByText("Not shown for your role")).toBeInTheDocument();
+    expect(screen.getByText(/Cost and margin are not part of your role/)).toBeInTheDocument();
+  });
+
+  it("credits a model with what a model wrote, and a colleague with their reason", async () => {
+    show();
+    expect(await screen.findByText("Their reason")).toBeInTheDocument();
+    expect(screen.getByText("Matching a rate the customer showed him")).toBeInTheDocument();
+    expect(screen.queryByText(/Written by a model/)).toBeNull();
+
+    fireEvent.keyDown(window, { key: "j" });
+    expect(await screen.findByText("Reprice to ₹545")).toBeInTheDocument();
+    expect(screen.getByText(/Written by a model/)).toBeInTheDocument();
+    expect(screen.queryByText("Their reason")).toBeNull();
+  });
+
+  it("asks why before signing a price below cost, and sends the answer", async () => {
+    // The server refuses that signature without a reason, so a card with
+    // nowhere to type one could not approve it at all.
+    vi.spyOn(papi, "listApprovals").mockResolvedValue(
+      { requests: [{ ...APPROVAL, requires_rationale: true }], pending_for_me: 1 } as never);
+    const decide = vi.spyOn(papi, "decideApproval").mockResolvedValue({} as never);
+    show();
+    await screen.findByRole("heading", { name: /TNMG160404 at ₹298/ });
+
+    // By the key as by the button, and pressing it again is still no answer.
+    fireEvent.keyDown(document.body, { key: "Enter" });
+    const box = await screen.findByRole("textbox", { name: /Reason/ });
+    fireEvent.keyDown(document.body, { key: "Enter" });
+    fireEvent.keyDown(box, { key: "Enter" });
+    expect(screen.getByRole("button", { name: "Approve with this reason" })).toBeDisabled();
+    expect(decide).not.toHaveBeenCalled();
+
+    fireEvent.change(box, { target: { value: " Opens the account " } });
+    fireEvent.click(screen.getByRole("button", { name: "Approve with this reason" }));
+    await waitFor(() => expect(decide)
+      .toHaveBeenCalledWith("t", "ap1", "APPROVED", "Opens the account"));
+    expect(await screen.findByRole("heading", { name: /Quoted below cost/ })).toBeInTheDocument();
+  });
+
+  it("refuses a price below cost without asking why", async () => {
+    vi.spyOn(papi, "listApprovals").mockResolvedValue(
+      { requests: [{ ...APPROVAL, requires_rationale: true }], pending_for_me: 1 } as never);
+    const decide = vi.spyOn(papi, "decideApproval").mockResolvedValue({} as never);
+    show();
+    fireEvent.click(await screen.findByRole("button", { name: /^Refuse/ }));
+    await waitFor(() => expect(decide.mock.calls.map((c) => c[2])).toEqual(["REJECTED"]));
   });
 
   it("moves with the keyboard without touching anything", async () => {
@@ -198,7 +269,7 @@ describe("Today", () => {
     await screen.findByRole("heading", { name: /TNMG160404 at ₹298/ });
 
     fireEvent.keyDown(document.body, { key: "Enter" });
-    await waitFor(() => expect(decide).toHaveBeenCalledWith("t", "ap1", "APPROVED"));
+    await waitFor(() => expect(decide).toHaveBeenCalledWith("t", "ap1", "APPROVED", undefined));
     await screen.findByRole("heading", { name: /Quoted below cost/ });
     // Still held down: the queue has moved on underneath it.
     fireEvent.keyDown(document.body, { key: "Enter", repeat: true });
@@ -215,14 +286,40 @@ describe("Today", () => {
     expect(flash.mock.calls[0][1]).toBeUndefined();
 
     // The decision: `reopen` exists, so one is.
-    fireEvent.click(await screen.findByRole("button", { name: /Reprice to ₹545/ }));
+    fireEvent.click(await screen.findByRole("button", { name: /Accept the recommendation/ }));
     await waitFor(() => expect(onDecisionAction).toHaveBeenCalledWith("d1", "accept"));
-    expect(typeof flash.mock.calls[1][1]).toBe("function");
+    await waitFor(() => expect(typeof flash.mock.calls[1]?.[1]).toBe("function"));
 
     // And the done list says which is which, in words rather than a dead button.
     expect(await screen.findByText("Done for today")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Undo" })).toBeInTheDocument();
     expect(screen.getAllByText("recorded").length).toBe(1);
+  });
+
+  it("keeps a decision in the queue until it has actually been recorded", async () => {
+    // Dismissing asks why, in a dialog the shell owns. Cancelling it is not an
+    // answer, and an item crossed off for one that never reached the server is
+    // work nobody will come back to.
+    vi.spyOn(papi, "listApprovals").mockResolvedValue(
+      { requests: [], pending_for_me: 0 } as never);
+    const onDecisionAction = vi.fn<(id: string, actionKey: string) => Promise<boolean>>()
+      .mockResolvedValue(false);
+    const { flash } = show({ onDecisionAction });
+
+    fireEvent.click(await screen.findByRole("button", { name: "Dismiss with reason" }));
+    await waitFor(() => expect(onDecisionAction).toHaveBeenCalledWith("d1", "dismiss"));
+    expect(screen.getByRole("heading", { name: /Quoted below cost/ })).toBeInTheDocument();
+    expect(flash).not.toHaveBeenCalled();
+  });
+
+  it("puts a decision back to work when it is undone", async () => {
+    vi.spyOn(papi, "listApprovals").mockResolvedValue(
+      { requests: [], pending_for_me: 0 } as never);
+    show();
+    fireEvent.click(await screen.findByRole("button", { name: /Accept the recommendation/ }));
+    fireEvent.click(await screen.findByRole("button", { name: "Undo" }));
+    expect(await screen.findByRole("heading", { name: /Quoted below cost/ }))
+      .toBeInTheDocument();
   });
 
   it("narrows the morning to one type, and starts at the top of what is left", async () => {
@@ -256,7 +353,7 @@ describe("Today", () => {
 
     fireEvent.mouseDown(screen.getByRole("combobox", { name: /Type/ }));
     fireEvent.click(await screen.findByRole("option", { name: /Cost pass-through.*1/ }));
-    fireEvent.click(await screen.findByRole("button", { name: /Reprice to ₹545/ }));
+    fireEvent.click(await screen.findByRole("button", { name: /Accept the recommendation/ }));
 
     expect(await screen.findByText(/Nothing of this type is left this morning/))
       .toBeInTheDocument();

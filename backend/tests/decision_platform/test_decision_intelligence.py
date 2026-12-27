@@ -785,6 +785,196 @@ def test_a_dismissed_decision_does_not_come_back_on_the_next_fold(session):
         DecisionStatus.DISMISSED.value)
 
 
+def _overdue(balance: str, ref: str = "inv2") -> list[dict]:
+    """One customer's book, holding a single long-overdue invoice."""
+    return [{"invoice_id": ref, "invoice_number": ref.upper(), "customer_id": "c1",
+             "date": _ago(210), "due_date": INV_2_DUE.isoformat(),
+             "status": "overdue" if balance != "0" else "paid",
+             "total": "60000", "balance": balance,
+             "line_items": [{"line_item_id": "l1", "item_id": "slow",
+                             "quantity": 20, "rate": "700", "item_total": "14000"}]}]
+
+
+def _collections(session) -> list[models.Decision]:
+    return sorted((d for d in _state_rows(session)
+                   if d.decision_type == DecisionType.CASH_RECEIVABLE_OVERDUE.value),
+                  key=lambda d: clock.aware(d.created_at))
+
+
+def _refold(session, invoices: list[dict]) -> list[models.Decision]:
+    _seed(session, invoices=invoices)
+    _generate(session)
+    return _collections(session)
+
+
+def test_a_situation_that_comes_back_is_raised_again(session):
+    """The first collection must not silence collections for that customer for
+    good: they pay, and next quarter they are overdue again."""
+    (card,) = _refold(session, _overdue("60000"))
+    _refold(session, _overdue("0"))
+    assert card.status == DecisionStatus.RESOLVED.value
+
+    (again,) = _refold(session, _overdue("0") + _overdue("60000", "inv5"))
+    assert again is card
+    assert again.status == DecisionStatus.OPEN.value
+
+
+@pytest.mark.parametrize("answer", [DecisionStatus.ACTIONED.value,
+                                    DecisionStatus.DISMISSED.value,
+                                    DecisionStatus.OVERRIDDEN.value])
+def test_a_return_after_an_answer_is_a_new_card_and_keeps_the_answer(session, answer):
+    """The acceptance report counts the answered row, so the return may not
+    reopen it — it is a card of its own, and only once."""
+    (card,) = _refold(session, _overdue("60000"))
+    card.status = answer
+    session.commit()
+
+    assert _refold(session, _overdue("0")) == [card]
+    back = _overdue("0") + _overdue("60000", "inv5")
+    cards = _refold(session, back)
+    assert [d.status for d in cards] == [answer, DecisionStatus.OPEN.value]
+    assert len(_refold(session, back)) == 2
+
+
+def test_an_answered_situation_returns_when_it_has_at_least_doubled(session):
+    """Measured from what the person was looking at, not from last night's
+    figure — otherwise a balance that grows slowly never grows at all."""
+    (card,) = _refold(session, _overdue("20000"))
+    card.status = DecisionStatus.DISMISSED.value
+    session.commit()
+
+    assert len(_refold(session, _overdue("30000"))) == 1
+    assert len(_refold(session, _overdue("39999"))) == 1
+    cards = _refold(session, _overdue("40000"))
+    assert [d.status for d in cards] == [DecisionStatus.DISMISSED.value,
+                                         DecisionStatus.OPEN.value]
+
+
+@pytest.mark.parametrize("status", [DecisionStatus.VIEWED.value,
+                                    DecisionStatus.ESCALATED.value])
+def test_a_refresh_leaves_a_live_card_where_a_person_put_it(session, status):
+    """Writing OPEN over ESCALATED took the card off the approver's desk while
+    the request was still on it, and their answer then reached nothing."""
+    (card,) = _refold(session, _overdue("60000"))
+    card.status = status
+    session.commit()
+    assert _refold(session, _overdue("60000")) == [card]
+    assert card.status == status
+
+
+def test_an_escalated_card_waits_for_its_answer_even_when_it_has_cleared(session):
+    (card,) = _refold(session, _overdue("60000"))
+    card.status = DecisionStatus.ESCALATED.value
+    session.commit()
+    _refold(session, _overdue("0"))
+    assert card.status == DecisionStatus.ESCALATED.value
+
+
+def _order(**over: Any) -> dict:
+    return {"purchaseorder_id": "po1", "vendor_id": "v1", "date": _ago(94),
+            "status": "issued", "received_status": "partially_received",
+            "total": "1000000", **over}
+
+
+def test_a_part_delivered_order_counts_only_what_has_still_to_arrive(session):
+    """₹10,00,000 for 500 units with 495 delivered is ₹10,000 of exposure."""
+    _seed(session, purchase_orders=[_order(total_ordered_quantity=500,
+                                           quantity_yet_to_receive=5)])
+    _generate(session)
+    d = _by_type(session)[DecisionType.SUP_OPEN_COMMITMENT.value]
+    assert Decimal(d.impact["financial"]) == Decimal("10000")
+    assert "full order value" not in d.rationale
+
+
+def test_an_order_with_no_quantities_counts_in_full_and_says_so(session):
+    """What has arrived is not on record, so the figure is the whole order —
+    and the card may not pass that off as what is outstanding."""
+    _seed(session, purchase_orders=[_order(quantity_yet_to_receive=5)])
+    _generate(session)
+    d = _by_type(session)[DecisionType.SUP_OPEN_COMMITMENT.value]
+    assert Decimal(d.impact["financial"]) == Decimal("1000000")
+    assert "1 of them counted at the full order value" in d.rationale
+
+
+@pytest.mark.parametrize("over, still_open", [
+    ({"status": "billed", "received_status": None}, False),
+    ({"status": "closed", "received_status": None}, False),
+    ({"status": "issued", "received_status": None}, True),
+    # What the books say about receipts outranks the order's own status.
+    ({"status": "billed", "received_status": "partially_received"}, True),
+    ({"status": "billed", "received_status": None,
+      "quantity_yet_to_receive": 5}, True),
+])
+def test_the_card_and_the_supply_screen_agree_on_what_is_still_to_come(
+        session, over, still_open):
+    """An order billed in full and never marked received was ₹10,00,000 of
+    exposure on the card for ever, and nothing at all on the screen."""
+    from app.commercial.insight import supply
+    from app.routers.insight import _supplier_order
+
+    _seed(session, purchase_orders=[_order(**over)])
+    _generate(session)
+    assert (DecisionType.SUP_OPEN_COMMITMENT.value in _by_type(session)) is still_open
+    orders = [_supplier_order(po, {}) for po in session.query(models.PurchaseOrderDoc)]
+    assert supply.build(orders, TODAY)["counts"]["open_orders"] == int(still_open)
+
+
+def _stock_item(on_hand, actual, **over):
+    return {"item_id": "x", "name": "Reamer 12H7", "unit": "pcs",
+            "status": "active", "track_inventory": True,
+            "item_type": "inventory", "stock_on_hand": on_hand,
+            "available_stock": on_hand, "actual_available_stock": actual,
+            "purchase_rate": "500", **over}
+
+
+def _sold(days_ago, qty=1):
+    return {"invoice_id": "i1", "invoice_number": "INV-1", "customer_id": "c1",
+            "date": _ago(days_ago), "status": "paid", "total": str(qty * 900),
+            "balance": "0",
+            "line_items": [{"line_item_id": "l1", "item_id": "x", "quantity": qty,
+                            "rate": "900", "item_total": str(qty * 900)}]}
+
+
+def _stock_cards(session, item, days_ago, qty=1):
+    _seed(session, items=[item], invoices=[_sold(days_ago, qty)], payments=[],
+          bills=[], purchase_orders=[])
+    _generate(session)
+    return {k: d for k, d in _by_type(session).items() if k.startswith("INV_")}
+
+
+def test_a_negative_count_with_nothing_promised_is_not_a_missed_delivery(session):
+    """An invoice entered before its bill. Nobody is waiting for anything."""
+    assert _stock_cards(session, _stock_item(-5, -5), 5) == {}
+
+
+def test_a_shortfall_under_a_negative_count_is_what_orders_promise(session):
+    d = _stock_cards(session, _stock_item(-5, -8), 5)[DecisionType.INV_OVERSOLD.value]
+    assert Decimal(d.impact["operational"]["short_by"]) == 3
+    assert "count itself is below zero" in d.rationale
+
+
+def test_an_item_with_no_shelf_cannot_be_oversold(session):
+    item = _stock_item(0, -3, track_inventory=False, item_type="sales_and_purchases")
+    assert _stock_cards(session, item, 5) == {}
+
+
+def test_stock_already_promised_is_not_offered_for_writing_off(session):
+    assert _stock_cards(session, _stock_item(1000, 0), 400) == {}
+
+
+def test_an_idle_line_is_sized_on_what_nobody_has_been_promised(session):
+    d = _stock_cards(session, _stock_item(1000, 400),
+                     400)[DecisionType.INV_DEAD_STOCK.value]
+    assert Decimal(d.impact["financial"]) == Decimal("200000")
+    assert "600 of it promised on open orders" in d.rationale
+
+
+def test_one_sale_last_week_is_not_a_rate_to_call_stock_excess_by(session):
+    """499 on the shelf and one sold in three days read as 49.9 months of
+    cover. The same shelf with nothing sold raises no card."""
+    assert _stock_cards(session, _stock_item(499, 499), 3) == {}
+
+
 def test_no_fold_means_no_decisions_rather_than_empty_ones(session):
     _seed(session)
     th = load_for_org(session, ORG)

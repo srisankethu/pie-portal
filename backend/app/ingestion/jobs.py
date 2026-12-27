@@ -1175,6 +1175,7 @@ def execute_analysis(session: Session, run: models.SyncRun, organization_id: str
         session, org, notes, product_ids=product_ids, phase=phase)
 
     phase("Detecting signals")
+    detected: Optional[dict] = None
     with _isolated(session, "Detecting signals", notes):
         detected = run_detectors(session, org)
         run.signals_emitted = detected.get("signals_emitted", 0)
@@ -1214,7 +1215,7 @@ def execute_analysis(session: Session, run: models.SyncRun, organization_id: str
 
     phase("Generating decisions")
     with _isolated(session, "Generating decisions", notes):
-        generated = DecisionService(session, org).generate()
+        generated = DecisionService(session, org).generate(detected)
         # Added to, not assigned: both producers write the `decisions` table and
         # the run row reports the cycle, not the phase. Assigning here discarded
         # every state decision the phase above had just counted, so a sync that

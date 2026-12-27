@@ -79,6 +79,7 @@ class OpenCommitmentDetector:
             oldest = day(value, "oldest_open_purchase_on")
             age = (as_of - oldest).days if oldest else None
             pending = number(value, "pending_qty")
+            at_full = value.get("purchase_orders_at_full_value") or 0
             yield OpportunityDraft(
                 decision_type=self.decision_type,
                 subject_entity_type=_SUPPLIER,
@@ -95,8 +96,11 @@ class OpenCommitmentDetector:
                     }),
                 rationale=(
                     f"{open_orders} order(s) placed with this supplier and "
-                    "still unreceived"
+                    "not yet fully received"
                     + (f", the oldest open for {age} days" if age is not None else "")
+                    + (f". {at_full} of them counted at the full order value, "
+                       "because the books do not say how much has arrived"
+                       if at_full else "")
                     + ". This book records no promised delivery dates, so the "
                       "age is reported rather than measured against a promise."),
                 evidence={
@@ -105,6 +109,7 @@ class OpenCommitmentDetector:
                     "open_purchase_value": str(committed),
                     "oldest_open_purchase_on": oldest.isoformat() if oldest else None,
                     "pending_qty": str(pending) if pending is not None else None,
+                    "purchase_orders_at_full_value": at_full,
                 },
                 actions=(CHASE_SUPPLIER, SPLIT_PURCHASE, DEFER_PURCHASE,
                          CANCEL_PURCHASE_ORDER),

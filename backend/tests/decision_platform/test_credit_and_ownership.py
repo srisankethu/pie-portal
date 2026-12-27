@@ -290,6 +290,42 @@ def test_a_handed_over_account_moves_to_the_new_owners_book(book):
                       headers=token(SALESPERSON)).status_code == 200
 
 
+def test_an_accounts_open_alerts_go_with_it(book):
+    """The person handed the account had no alert about it and the person who
+    gave it up kept both. What was already answered, and a quote reading
+    somebody asked for, stay with whoever they belonged to."""
+    client, token = _api(book)
+    customer_id = _customer_of(book)
+    book.get(models.Customer, customer_id).assigned_user_id = "usr_owner"
+
+    def card(key, dtype, status):
+        book.add(models.Decision(
+            decision_id=key, organization_id=ORG, decision_key=key,
+            decision_type=dtype, subject_entity_type="CUSTOMER",
+            subject_entity_id=customer_id, assigned_user_id="usr_owner",
+            assigned_role="SALESPERSON", status=status, origin="SIGNAL"))
+
+    card("open", "CUSTOMER_DECLINE", "OPEN")
+    card("seen", "CUSTOMER_DORMANCY", "VIEWED")
+    card("done", "CUSTOMER_DECLINE", "ACTIONED")
+    card("asked", "QUOTE_CONTEXT", "OPEN")
+    book.commit()
+
+    def holders():
+        book.expire_all()
+        return {k: book.get(models.Decision, k).assigned_user_id
+                for k in ("open", "seen", "done", "asked")}
+
+    client.put("/api/v1/insight/account-owners",
+               json={"customer_id": customer_id, "user_id": SALES_USER},
+               headers=token(MANAGER))
+    assert holders() == {"open": SALES_USER, "seen": SALES_USER,
+                         "done": "usr_owner", "asked": "usr_owner"}
+
+    client.delete(f"/api/v1/insight/account-owners/{customer_id}", headers=token(MANAGER))
+    assert set(holders().values()) == {"usr_owner"}
+
+
 def test_an_account_can_only_be_given_to_a_real_active_user(book):
     """An account filed under somebody who cannot sign in is invisible to
     whoever should be acting on it — the failure the sync already refuses."""

@@ -70,6 +70,69 @@ def test_a_naive_timestamp_is_still_comparable():
     assert 2 < f["age_hours"] < 4
 
 
+def _book(name: str, hours_ago: float | None, last: str = "OK",
+          running: bool = False) -> daily.CompanySync:
+    """A company last read in full ``hours_ago``, whose newest run ended ``last``."""
+    good = None if hours_ago is None else (_now() - timedelta(hours=hours_ago)).isoformat()
+    return daily.CompanySync(company=name, last_sync=_sync(0.2, last) if last else None,
+                             good_at=good, running=running)
+
+
+def _fresh(*books: daily.CompanySync) -> dict:
+    return daily.freshness(now=_now(), last_sync=_sync(0.2, "OK"), state_on=None,
+                           companies=books)
+
+
+def test_the_company_that_is_behind_is_named_under_no_green_headline():
+    """Two companies read in the last hour and one with a revoked login: the
+    newest run is a success, and every figure pools all three."""
+    f = _fresh(_book("SLS", 14 * 24, "PARTIAL"), _book("4U", 0.5), _book("UPS", 0.5))
+    assert f["stale"] is True
+    assert f["title"] == "Part of this is not today's picture"
+    assert f["behind"] == ["SLS"]
+    assert f["age_hours"] == 14 * 24
+    assert f["headline"] == (
+        "The last sync of SLS stopped part-way. Some of its figures are from the "
+        "one before, 14 days ago. Every other company is current.")
+
+
+def test_a_company_nobody_has_synced_for_weeks_is_named_though_nothing_failed():
+    f = _fresh(_book("SLS", 14 * 24), _book("UPS", 0.5))
+    assert f["title"] == "Part of this is not today's picture"
+    assert f["headline"].startswith("SLS was last synced 14 days ago.")
+    assert "current" in f["headline"]
+
+
+def test_a_company_that_has_never_been_read_is_not_covered_by_the_others():
+    f = _fresh(_book("SLS", None, last=""), _book("UPS", 0.5))
+    assert f["behind"] == ["SLS"] and f["age_hours"] is None
+    assert "SLS has never been synced" in f["headline"]
+
+
+def test_companies_with_the_same_trouble_share_a_sentence():
+    f = _fresh(_book("UPS", 60, "PARTIAL"), _book("4U", 60, "PARTIAL"),
+               _book("SLS", 60, "PARTIAL"))
+    assert f["title"] == "This is not today's picture"
+    assert "The last sync of 4U, SLS and UPS stopped part-way" in f["headline"]
+    assert "current" not in f["headline"]
+
+
+def test_a_failure_since_a_recent_sync_is_said_without_calling_it_another_day():
+    f = _fresh(_book("SLS", 5, "FAILED"), _book("UPS", 0.5))
+    assert f["stale"] is True
+    assert f["title"] == "The last sync did not finish"
+    assert "failed" in f["headline"] and "5 hours ago" in f["headline"]
+
+
+def test_a_sync_under_way_is_not_reported_as_one_that_finished():
+    f = _fresh(_book("UPS", 5, running=True))
+    assert f["stale"] is False
+    assert "running now" in f["headline"] and "finished as" not in f["headline"]
+    first = _fresh(_book("UPS", None, last="", running=True))
+    assert first["stale"] is True
+    assert "first sync is still running" in first["headline"]
+
+
 # ── the tiles come from their sources ────────────────────────────────────────
 def test_every_tile_reports_its_source_number_exactly():
     out = daily.assemble(

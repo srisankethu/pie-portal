@@ -450,7 +450,11 @@ export default function PlatformApp() {
   //: endpoints, and one failed read is not a reason to replace them.
   const [unread, setUnread] = useState<DecisionsUnread | null>(null);
   const [listType, setListType] = useState("");
-  const [modal, setModal] = useState<{ id: string; kind: string } | null>(null);
+  const [modal, setModal] = useState<{
+    id: string; kind: string;
+    /** Whoever opened it and is waiting to hear whether it was recorded. */
+    onDone?: (recorded: boolean) => void;
+  } | null>(null);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   // A badge on the nav, because an approval queue nobody notices is the same as
@@ -844,20 +848,26 @@ export default function PlatformApp() {
     },
     [navigate, detailPath, recordView]);
 
-  const undoAction = async (id: string) => {
-    if (!session) return;
+  const undoAction = async (id: string): Promise<boolean> => {
+    if (!session) return false;
     try {
       await papi.reopen(session.token, id);
       await refresh(id);
       flash("Restored to your queue.");
+      return true;
     } catch (e) {
-      if (isAuthError(e)) return handleAuthLoss();
-      flash((e as Error).message);
+      if (isAuthError(e)) handleAuthLoss();
+      else flash((e as Error).message);
+      return false;
     }
   };
 
-  const doAction = async (id: string, kind: string, note: string) => {
-    if (!session) return;
+  /** Record an action. Resolves to whether the server took it. `quiet` is for
+   *  a caller that announces the result itself, with the undo beside it. */
+  const doAction = async (id: string, kind: string, note: string,
+                          quiet = false): Promise<boolean> => {
+    if (!session) return false;
+    let recorded = false;
     setBusy(true);
     try {
       const meta = ACTION_META[kind];
@@ -870,17 +880,19 @@ export default function PlatformApp() {
       // the same action that stores one.
       await papi.act(session.token, id,
         { action: meta.api, note, reason: meta.needsNote ? note : undefined });
+      recorded = true;
       setModal(null);
       await refresh(id);
       // Every action here closes or changes a decision. Offer the way back:
       // one misclick should never be unrecoverable.
-      flash(`${meta.title} · logged`, () => undoAction(id));
+      if (!quiet) flash(`${meta.title} · logged`, () => { void undoAction(id); });
     } catch (e) {
-      if (isAuthError(e)) return handleAuthLoss();
-      flash((e as Error).message);
+      if (isAuthError(e)) handleAuthLoss();
+      else flash((e as Error).message);
     } finally {
       setBusy(false);
     }
+    return recorded;
   };
 
   const openDecisions = useMemo(
@@ -1085,8 +1097,8 @@ export default function PlatformApp() {
                       // An action that must say why opens the modal that asks;
                       // the rest are recorded where they were pressed. Same
                       // vocabulary either way — `ACTION_META` is the one table.
-                      if (ACTION_META[kind]?.needsNote) setModal({ id, kind });
-                      else void doAction(id, kind, "");
+                      if (!ACTION_META[kind]?.needsNote) return doAction(id, kind, "", true);
+                      return new Promise<boolean>((onDone) => setModal({ id, kind, onDone }));
                     }}
                     onUndoDecision={undoAction}
                     flash={flash}
@@ -1333,8 +1345,12 @@ export default function PlatformApp() {
         <ActionModal
           kind={modal.kind}
           busy={busy}
-          onClose={() => setModal(null)}
-          onConfirm={(note) => doAction(modal.id, modal.kind, note)}
+          onClose={() => { setModal(null); modal.onDone?.(false); }}
+          // A refusal leaves the modal open with the note still in it, so only
+          // a recorded answer is reported back.
+          onConfirm={async (note) => {
+            if (await doAction(modal.id, modal.kind, note, !!modal.onDone)) modal.onDone?.(true);
+          }}
         />
       )}
     </AppShell>

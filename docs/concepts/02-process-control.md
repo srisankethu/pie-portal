@@ -179,6 +179,8 @@ indefinitely. Nothing closes the previous one:
 `repositories.py:893` records that detector-driven transitions
 (RESOLVED / SUPERSEDED / EXPIRED) are out of Phase 1 scope. If alarm fatigue is
 the real pain, that is where it is, and CUSUM would not touch it.
+*(Since closed: one live card per situation, and a sync resolves the card when
+its detector judges the subject clear — `docs/user-flows.md` §5.2.)*
 
 Neither is proposed here. They belong to whoever owns those areas.
 

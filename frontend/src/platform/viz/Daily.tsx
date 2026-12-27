@@ -189,7 +189,7 @@ export function DailyScreen({ session }: { session: PlatformSession }) {
         }
       >
         <AlertTitle sx={{ mb: 0 }}>
-          {fresh.stale ? "This is not today's picture" : "Up to date"}
+          {String(fresh.title ?? "")}
         </AlertTitle>
         {String(fresh.headline ?? "")}
       </Alert>

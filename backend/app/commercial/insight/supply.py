@@ -36,6 +36,7 @@ from datetime import date
 from decimal import Decimal
 from typing import Iterable, Optional
 
+from ...state.reducers.commitments import purchase_still_to_come
 from . import absence
 
 #: Orders older than this with stock still to come. Not a promise breach —
@@ -74,14 +75,17 @@ class SupplierOrder:
     ordered_on: date
     expected_on: Optional[date]
     received_on: Optional[date]
-    pending_qty: float
-    ordered_qty: float
+    #: ``None`` where the books do not say, which is not "nothing pending".
+    pending_qty: Optional[float]
+    ordered_qty: Optional[float]
     total: Optional[float]
     status: str
+    received_status: Optional[str] = None
 
     @property
     def open(self) -> bool:
-        return self.pending_qty > 0
+        return purchase_still_to_come(self.status, self.received_status,
+                                      self.pending_qty)
 
     @property
     def lead_time_days(self) -> Optional[int]:

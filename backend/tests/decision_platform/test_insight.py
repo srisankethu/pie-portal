@@ -962,6 +962,15 @@ def test_committed_beyond_stock_is_zohos_arithmetic_not_ours():
     assert oversold["items"][0]["actual_available"] == -5.0
 
 
+def test_a_negative_count_is_not_stock_committed_to_somebody():
+    """The same rule the oversold card reads, so the two cannot disagree."""
+    from app.commercial.insight import stock
+
+    line = stock.StockLine("p1", "CNMG", -5.0, -5.0, -5.0, None,
+                           date(2026, 7, 20), 12.0)
+    assert line.oversold is False
+
+
 def test_weeks_of_cover_is_refused_rather_than_forecast():
     """The only forecast this data supports is "recent sales, repeated", which
     prints as a projection without being one."""

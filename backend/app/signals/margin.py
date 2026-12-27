@@ -87,7 +87,8 @@ def examine(snapshot: Snapshot, th: SignalThresholds, as_of: date) -> Coverage:
             continue
         drop = baseline_margin - current_margin
         if drop <= th.margin_drop_points:
-            continue  # judged, and not a material deterioration
+            out.cleared.append(pid)  # judged, and not a material deterioration
+            continue
 
         price_change = float((recent_price - prior_price) / prior_price) if prior_price else None
         cost_change = (float((recent_cost_row.unit_cost - prior_cost_row.unit_cost)

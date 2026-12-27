@@ -15,6 +15,7 @@ from typing import Any, Iterable, Optional
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from .. import clock
 from ..domain import models
 from .base import CostRow, SaleRow, Snapshot, group_by
 from .config import SignalThresholds
@@ -56,10 +57,23 @@ _COST_COLUMNS = (
 
 
 def last_sale_date(session: Session, organization_id: str) -> Optional[date]:
-    """The organization's most recent sale date, from an index rather than a scan."""
+    """The newest sale dated on or before the business's own today.
+
+    Bounded by today, because every window on every screen hangs off this date:
+    one invoice typed a year ahead would otherwise put the whole book a year
+    past its last order. From an index rather than a scan.
+    """
     return session.scalar(
         select(func.max(models.SalesTxn.date))
-        .where(models.SalesTxn.organization_id == organization_id))
+        .where(models.SalesTxn.organization_id == organization_id,
+               models.SalesTxn.date <= business_day(session, organization_id)))
+
+
+def business_day(session: Session, organization_id: str) -> date:
+    """Today, on the organization's own calendar."""
+    return clock.today(session.scalar(
+        select(models.Organization.timezone)
+        .where(models.Organization.organization_id == organization_id)))
 
 
 def load_snapshot(session: Session, organization_id: str, *,
@@ -245,8 +259,13 @@ class Cadence:
 
 def cadence_of(sales: list[SaleRow], as_of: date, *, min_orders: int,
                multiplier: float) -> Cadence:
-    """Median gap between a customer's orders, and their position in it."""
-    dates = order_dates(sales)
+    """Median gap between a customer's orders, and their position in it.
+
+    Orders dated after ``as_of`` have not happened yet. Counted, one would make
+    the customer look less than nought days since their last order, and so on
+    time however long they have been quiet.
+    """
+    dates = [d for d in order_dates(sales) if d <= as_of]
     if not dates:
         return Cadence([], None, None, None, None)
 

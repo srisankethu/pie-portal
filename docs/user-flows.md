@@ -631,9 +631,11 @@ approvals count for the nav badge.
 1. Role-specific title, demo banner, trial notice, and the setup checklist
    above everything until required setup is done.
 2. **Daily** (manager/owner only — half of it is what we owe suppliers):
-   freshness banner (stale sync → warning with a Sync link to `#/data`), then
-   tile bands — *Needs you / At risk / Committed* (weeks control) / *What
-   moved* (date presets) — each tile with count, amount, per-company chips and
+   freshness banner (stale sync → warning with a Sync link to `#/data`; as old
+   as the company synced longest ago, naming any that is behind or whose last
+   sync did not finish), then tile bands — *Needs you / At risk / Committed*
+   (weeks control) / *What moved* (since each company's own previous sync, or
+   date presets) — each tile with count, amount, per-company chips and
    a "Work through these →" link (`GET /api/v1/insight/daily`).
 3. Decision head: "N open decisions · x high · y medium", top-5 cards, "See
    all →" to `#/decisions`.
@@ -681,6 +683,23 @@ RESTRICTED types excluded.
 5. The action modal requires a note for modify and dismiss; "Log decision" →
    `POST /api/v1/decisions/{decision_id}/action {ACT|OVERRIDE|DISMISS|ESCALATE}`.
 6. A snackbar offers **Undo for 9 seconds** → `REOPEN` (itself audited).
+
+The same four answers are on every decision in Today's queue, which crosses an
+item off only once the server has recorded one: cancelling the note, or a
+refusal, leaves it where it was.
+Approvals sit above them in that queue. An approver's card carries the rate,
+landed cost, margin and line value, and says "Not known" where the server had
+no figure; approving a price below cost asks for the reason there, because the
+server refuses that signature without one.
+
+**What a sync does to a card.** It refreshes a live one and leaves its status
+alone, so VIEWED stays read and ESCALATED stays with its approver. A situation
+that is over — the customer ordered, the balance was paid — closes its card as
+RESOLVED, except an ESCALATED one, which waits for its answer. If it returns,
+the RESOLVED card reopens. A card somebody answered is never reopened by a
+sync: the return is a new card, and so is a balance or order at least twice the
+size it was when they answered. A detector that could not judge a subject, or
+did not run, closes nothing.
 
 **Branches.** Filters match nothing → empty state with "clear a chip" · id not
 in the loaded view → "may have been closed, or belong to somebody else's
@@ -2088,7 +2107,7 @@ shims, are mounted but are not flows and are not listed here.
 | POST | `/api/v1/identity/{kind}/unlink` | owner | Split a record onto its own fresh identity; record itself unchanged |
 | GET | `/api/v1/identity/{kind}/{identity_id}` | manager/owner | One identity with records and full action history; foreign/unknown → 404 |
 | PATCH | `/api/v1/identity/{kind}/{identity_id}` | owner | Rename (label) an identity; empty label reverts to the derived display name |
-| PUT | `/api/v1/insight/account-owners` | manager/owner | Assign an account to a salesperson (overrides the Zoho-invoice fallback) |
+| PUT | `/api/v1/insight/account-owners` | manager/owner | Assign an account to a salesperson (overrides the Zoho-invoice fallback); its live alerts go with it |
 | DELETE | `/api/v1/insight/account-owners/{customer_id}` | manager/owner | Withdraw an assignment (falls back to Zoho's salesperson) |
 | GET | `/api/v1/insight/bonds` | signed-in | Bond scores, five facets, monthly frames for playback, unscored reasons |
 | GET | `/api/v1/insight/cadence` | signed-in | Day-of-month order wheel + per-customer own-cycle overdue |

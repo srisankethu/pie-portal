@@ -22,6 +22,11 @@ that is exactly what wants updating.
 sells is no longer dead stock, and a queue that still shows it is a queue
 somebody has to hand-clean. Rows this producer made that no detector still
 produces are closed as RESOLVED — never dismissed, which is a person's verb.
+
+**And one that comes back is raised again.** A customer who paid last quarter
+and is overdue today is a live collection. A row the platform closed itself
+reopens. A row a person answered keeps their answer — the acceptance report
+counts it — and the return gets a card of its own; see ``_is_new_again``.
 """
 from __future__ import annotations
 
@@ -50,8 +55,13 @@ _SPOKEN_FOR = frozenset({
     DecisionStatus.DISMISSED.value,
     DecisionStatus.ACTIONED.value,
     DecisionStatus.OVERRIDDEN.value,
-    DecisionStatus.RESOLVED.value,
 })
+
+#: How far the money must have grown since somebody answered a card before the
+#: same, uninterrupted situation is put to them again. Doubled, because each
+#: answer resets the figure it is measured from: a balance creeping up nightly
+#: comes back a handful of times in its life rather than every morning.
+_GREW_BY = Decimal(2)
 
 
 def policy_from(th: CommercialThresholds) -> DecisionPolicy:
@@ -78,19 +88,55 @@ def policy_from(th: CommercialThresholds) -> DecisionPolicy:
     )
 
 
-def _key(org: str, draft: OpportunityDraft) -> str:
+#: One situation: what a detector re-detects, whichever card is about it.
+_Situation = tuple[str, str]
+
+
+def _key(org: str, situation: _Situation, earlier: int) -> str:
     """One decision per (organization, type, subject). See the module docstring
-    for why this does not bucket by time the way a signal decision does."""
-    blob = f"{org}|{draft.decision_type}|{draft.subject_entity_id}".encode()
+    for why this does not bucket by time the way a signal decision does.
+
+    ``earlier`` is how many cards this situation has already had answered, so a
+    return after an answer has a key of its own.
+    """
+    blob = "|".join((org, *situation, *([str(earlier)] if earlier else []))).encode()
     return "dks_" + hashlib.sha256(blob).hexdigest()[:16]
 
 
-def _open_state_decisions(session: Session, org: str) -> dict[str, models.Decision]:
-    rows = session.scalars(
-        select(models.Decision).where(
-            models.Decision.organization_id == org,
-            models.Decision.origin == DecisionOrigin.STATE.value)).all()
-    return {d.decision_key: d for d in rows}
+def _state_decisions(session: Session, org: str,
+                     ) -> dict[_Situation, list[models.Decision]]:
+    """Every card this producer has made, by situation, newest last."""
+    out: dict[_Situation, list[models.Decision]] = {}
+    for d in session.scalars(
+            select(models.Decision).where(
+                models.Decision.organization_id == org,
+                models.Decision.origin == DecisionOrigin.STATE.value)
+            .order_by(models.Decision.created_at, models.Decision.decision_id)):
+        out.setdefault((d.decision_type, d.subject_entity_id), []).append(d)
+    return out
+
+
+def _answered_at(row: models.Decision) -> Optional[str]:
+    """The money on an answered row at the moment it was answered.
+
+    Kept beside the ranking because ``_apply`` refreshes ``impact`` on every
+    fold: the first refresh after the answer is the last one that can still see
+    the figure the person was looking at.
+    """
+    return (row.confidence or {}).get("answered_at_impact",
+                                      (row.impact or {}).get("financial"))
+
+
+def _is_new_again(row: models.Decision, draft: OpportunityDraft) -> bool:
+    """Whether an answered situation has become a new one.
+
+    It went away and came back, or it at least doubled while it stood. An
+    answered figure of zero or none is nothing to have grown from.
+    """
+    if (row.confidence or {}).get("cleared_on"):
+        return True
+    then = Decimal(_answered_at(row) or 0)
+    return then > 0 and draft.impact.financial >= then * _GREW_BY
 
 
 def generate_from_state(session: Session, org: str, *,
@@ -133,27 +179,35 @@ def generate_from_state(session: Session, org: str, *,
     states = {name: load(session, org, name, on) for name in sorted(wanted_states)}
     policy = policy_from(thresholds)
     repo = DecisionRepository(session, org)
-    existing = _open_state_decisions(session, org)
-    seen: set[str] = set()
+    existing = _state_decisions(session, org)
+    seen: set[_Situation] = set()
 
     for detector in DETECTORS.values():
         for draft in detector.detect(states, policy, on):
-            key = _key(org, draft)
-            seen.add(key)
-            row = existing.get(key)
-            if row is None:
-                row = models.Decision(organization_id=org, decision_key=key)
+            situation = (draft.decision_type, draft.subject_entity_id)
+            seen.add(situation)
+            cards = existing.setdefault(situation, [])
+            row = cards[-1] if cards else None
+            answered = row is not None and row.status in _SPOKEN_FOR
+            if row is None or (answered and _is_new_again(row, draft)):
+                row = models.Decision(organization_id=org, decision_key=_key(
+                    org, situation, len(cards)))
                 repo.add(row)
+                cards.append(row)
+                answered = False
                 report["created"] += 1
             else:
                 report["refreshed"] += 1
-                # A situation that recurs after somebody dealt with it is a new
-                # conversation, so a spoken-for row reopens only when its
-                # numbers move. Refreshing them in place is what keeps a
-                # dismissed row honest without putting it back in the queue.
-                if row.status not in _SPOKEN_FOR:
+                # Only the platform's own closure is undone here. OPEN, VIEWED
+                # and ESCALATED are already live, and writing OPEN over them
+                # would take a card off the desk it was handed up to while its
+                # approval request is still waiting there.
+                if row.status == DecisionStatus.RESOLVED.value:
                     row.status = DecisionStatus.OPEN.value
+            was = _answered_at(row) if answered else None
             _apply(row, draft, policy, on)
+            if was is not None:
+                row.confidence = {**row.confidence, "answered_at_impact": was}
             report["by_type"][draft.decision_type] = (
                 report["by_type"].get(draft.decision_type, 0) + 1)
 
@@ -167,8 +221,18 @@ def generate_from_state(session: Session, org: str, *,
     # would tell a person a supplier concentration cleared itself while the
     # platform was not looking. Left as it stands until the state comes back.
     blind = {t for t, d in DETECTORS.items() if d.states & set(missing)}
-    for key, row in existing.items():
-        if key in seen or row.status in _SPOKEN_FOR or row.decision_type in blind:
+    for situation, cards in existing.items():
+        row = cards[-1]
+        if (situation in seen or row.decision_type in blind
+                or row.status == DecisionStatus.RESOLVED.value):
+            continue
+        if row.status in _SPOKEN_FOR or row.status == DecisionStatus.ESCALATED.value:
+            # Somebody's answer, or a question still in front of an approver:
+            # neither is the platform's to close. That the situation went away
+            # is noted on it, which is what makes its return a new one.
+            if not (row.confidence or {}).get("cleared_on"):
+                row.confidence = {**(row.confidence or {}),
+                                  "cleared_on": on.isoformat()}
             continue
         row.status = DecisionStatus.RESOLVED.value
         row.updated_at = utc_now()

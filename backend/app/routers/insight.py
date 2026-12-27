@@ -24,7 +24,7 @@ from typing import Any, Iterable, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, or_, select, true
 from sqlalchemy.orm import Session
 
 from ..authz import (Principal, can_view_customer, current_principal,
@@ -52,6 +52,7 @@ from ..commercial.insight import (absence, adoption, bonds, cadence, capital,
                                   story, supply, terms as vendor_terms, wallet,
                                   weather, withholding)
 from ..db import get_session
+from ..decisions.service import follow_owner
 from ..domain import models
 from ..domain.enums import (LOSS_REASON_NOT_RECORDED,
                             DecisionStatus,
@@ -59,6 +60,7 @@ from ..domain.enums import (LOSS_REASON_NOT_RECORDED,
                             MsmeEvidence, QuoteLossReason,
                             QuoteOutcomeStatus, Role)
 from ..domain.origin import Companies, index_of
+from ..ingestion.jobs import ACTIVE as SYNC_IN_PROGRESS
 from ..signals.aggregates import label_for, load_snapshot
 from ..signals.base import group_by as agg_group
 from ..commercial.insight import series
@@ -2618,6 +2620,27 @@ def _bills_by_vendor(session: Session,
             for vid, n in counts.items()}
 
 
+def _supplier_order(po: models.PurchaseOrderDoc,
+                    vendors: dict[str, models.Vendor]) -> supply.SupplierOrder:
+    return supply.SupplierOrder(
+        vendor_id=po.vendor_id,
+        vendor_label=(vendors[po.vendor_id].name if po.vendor_id in vendors
+                      # An order whose supplier the vendor pull did not return
+                      # is still an order. Named honestly rather than dropped
+                      # or attributed to somebody else.
+                      else "Supplier not in the contact list"),
+        number=po.number,
+        ordered_on=po.date,
+        expected_on=po.expected_date,
+        received_on=po.received_on,
+        pending_qty=(float(po.pending_qty) if po.pending_qty is not None else None),
+        ordered_qty=(float(po.ordered_qty) if po.ordered_qty is not None else None),
+        total=(float(po.total) if po.total is not None else None),
+        status=po.status or "",
+        received_status=po.received_status,
+    )
+
+
 def _item_cost_ranges(session: Session, org: str) -> list[supply.ItemCostRange]:
     """How far each repeat-bought item's unit cost has ranged, per supplier.
 
@@ -2705,22 +2728,7 @@ def supplier_position(
                         missing="purchase order", group=group)
 
     orders = [
-        supply.SupplierOrder(
-            vendor_id=po.vendor_id,
-            vendor_label=(vendors[po.vendor_id].name if po.vendor_id in vendors
-                          # An order whose supplier the vendor pull did not
-                          # return is still an order. Named honestly rather
-                          # than dropped or attributed to somebody else.
-                          else "Supplier not in the contact list"),
-            number=po.number,
-            ordered_on=po.date,
-            expected_on=po.expected_date,
-            received_on=po.received_on,
-            pending_qty=float(po.pending_qty or 0),
-            ordered_qty=float(po.ordered_qty or 0),
-            total=(float(po.total) if po.total is not None else None),
-            status=po.status or "",
-        )
+        _supplier_order(po, vendors)
         for po in rows
     ]
     # The agreed term where one was recorded, the ERP's otherwise. A supplier
@@ -3025,16 +3033,7 @@ def _vendor_bonds(session: Session, org: str,
     # Reliability comes from orders, not from bills: a bill is what arrived, and
     # "did they leave an order hanging" is only answerable from the order.
     orders = [
-        supply.SupplierOrder(
-            vendor_id=po.vendor_id,
-            vendor_label=(vendors[po.vendor_id].name if po.vendor_id in vendors
-                          else "Supplier not in the contact list"),
-            number=po.number, ordered_on=po.date, expected_on=po.expected_date,
-            received_on=po.received_on,
-            pending_qty=float(po.pending_qty or 0),
-            ordered_qty=float(po.ordered_qty or 0),
-            total=(float(po.total) if po.total is not None else None),
-            status=po.status or "")
+        _supplier_order(po, vendors)
         for po in session.scalars(
             select(models.PurchaseOrderDoc)
             .where(models.PurchaseOrderDoc.organization_id == org)).all()
@@ -4243,6 +4242,7 @@ def set_account_owner(body: AccountOwnerIn,
     row.note = body.note
     row.set_by_user_id = principal.user_id
     session.flush()
+    follow_owner(session, customer)
     return {"customer_id": row.customer_id, "owner_user_id": row.user_id,
             "owner_name": user.name, "owner_source": ownership.TYPED,
             "synced_user_id": customer.assigned_user_id}
@@ -4270,6 +4270,8 @@ def clear_account_owner(customer_id: str,
     session.delete(row)
     session.flush()
     customer = session.get(models.Customer, customer_id)
+    if customer is not None:
+        follow_owner(session, customer)
     fell_back = ownership.effective(None,
                                     customer.assigned_user_id if customer else None)
     return {"customer_id": customer_id, "cleared": True,
@@ -4930,34 +4932,55 @@ def run_simulation(body: SimulationRequest,
 # it starts working a number out for itself is the moment this page and the
 # Cash screen can disagree about what "overdue" means.
 
-def _last_two_syncs(session: Session, org: str) -> tuple[Optional[dict], Optional[dict]]:
-    """The most recent completed sync and the one before it.
+def _sync_dict(run: Optional[models.SyncRun]) -> Optional[dict]:
+    if run is None:
+        return None
+    return {
+        "status": run.status,
+        "started_at": clock.iso(run.started_at),
+        "finished_at": clock.iso(run.finished_at),
+    }
+
+
+def _syncs(session: Session, org: str,
+           company: Optional[models.ZohoConnection] = None, name: str = "",
+           ) -> tuple[Optional[dict], Optional[dict], daily_view.CompanySync]:
+    """The most recent sync, the one before it, and where that leaves the books.
 
     Two, because the "what moved" band reports the window *between* them: the
     rows the latest run brought in that the run before it had not.
+
+    Of one ``company``: its own runs, and the runs that read every company at
+    once and started after it was connected. A run over every company that did
+    not finish does not record which of them it had reached, so it vouches for
+    none. Without ``company``, every run of the organization.
     """
-    rows = session.scalars(
-        select(models.SyncRun)
-        .where(models.SyncRun.organization_id == org)
-        .order_by(models.SyncRun.started_at.desc())
-        .limit(2)).all()
-
-    def _d(run: Optional[models.SyncRun]) -> Optional[dict]:
-        if run is None:
-            return None
-        return {
-            "status": run.status,
-            "started_at": clock.iso(run.started_at),
-            "finished_at": clock.iso(run.finished_at),
-        }
-
-    return (_d(rows[0] if rows else None), _d(rows[1] if len(rows) > 1 else None))
+    runs = (select(models.SyncRun)
+            .where(models.SyncRun.organization_id == org)
+            .order_by(models.SyncRun.started_at.desc()))
+    if company is not None:
+        runs = runs.where(or_(
+            models.SyncRun.connection_id == company.connection_id,
+            and_(models.SyncRun.connection_id.is_(None),
+                 models.SyncRun.started_at >= company.created_at)))
+    latest = session.scalars(runs.limit(2)).all()
+    ended = session.scalars(runs.where(
+        models.SyncRun.status.not_in(SYNC_IN_PROGRESS)).limit(1)).first()
+    good = session.scalars(runs.where(models.SyncRun.status == "OK").limit(1)).first()
+    return (
+        _sync_dict(latest[0] if latest else None),
+        _sync_dict(latest[1] if len(latest) > 1 else None),
+        daily_view.CompanySync(
+            company=name, last_sync=_sync_dict(ended),
+            good_at=clock.iso(good.finished_at or good.started_at) if good else None,
+            running=bool(latest) and latest[0].status in SYNC_IN_PROGRESS))
 
 
 def _moved_since(session: Session, org: str, since: datetime,
                  companies: Companies,
                  until: Optional[datetime] = None,
-                 on_document_dates: bool = False) -> dict[str, Any]:
+                 on_document_dates: bool = False,
+                 since_by_company: Optional[dict[str, datetime]] = None) -> dict[str, Any]:
     """What moved in the window, by kind and by company — with two calendars.
 
     The default reading is keyed on ``created_at`` — when PIE first wrote the
@@ -4976,6 +4999,11 @@ def _moved_since(session: Session, org: str, since: datetime,
     when nobody chose one. Customers and items stay on ``created_at`` in both
     modes — a master record has no business date to be counted by — and their
     tiles say "first seen" either way.
+
+    ``since_by_company`` starts each company's ingest window at its own previous
+    sync, ``since`` being for rows of none of them. Three companies pulled one
+    after another each finish minutes apart, and one window for all three opened
+    when the second had finished and counted only the last.
 
     Counted per company here rather than split out of a builder's list: those
     lists are capped, so a breakdown taken from one would not add up to its own
@@ -5012,7 +5040,13 @@ def _moved_since(session: Session, org: str, since: datetime,
             if until is not None:
                 bounds.append(business_date <= until.date())
         else:
-            bounds.append(model.created_at >= since)
+            own = since_by_company or {} if has_conn else {}
+            bounds.append(or_(
+                *(and_(model.connection_id == conn, model.created_at >= start)
+                  for conn, start in own.items()),
+                and_(or_(model.connection_id.is_(None),
+                         model.connection_id.not_in(list(own))) if own else true(),
+                     model.created_at >= since)))
             # Inclusive at the top: ``until`` already carries end-of-day when
             # the caller chose a date, so a strict `<` here would drop
             # everything that arrived on the last day of the range asked for.
@@ -5076,7 +5110,13 @@ def daily(moved_from: Optional[date] = Query(None),
     org, snapshot, th = _labels_only(session, principal)
     as_of = _as_of(snapshot) or clock.today(th.timezone)
     companies = Companies(session, org)
-    last_sync, previous_sync = _last_two_syncs(session, org)
+    last_sync, previous_sync, whole_book = _syncs(session, org)
+    by_company = {
+        c.connection_id: _syncs(session, org, c, companies.label_for(c.connection_id))
+        for c in session.scalars(
+            select(models.ZohoConnection)
+            .where(models.ZohoConnection.organization_id == org,
+                   models.ZohoConnection.enabled.is_(True)))}
 
     # ── each band's source, loaded the way its own screen loads it ──────────
     cash: dict[str, Any] = {}
@@ -5108,16 +5148,7 @@ def daily(moved_from: Optional[date] = Query(None),
         select(models.PurchaseOrderDoc)
         .where(models.PurchaseOrderDoc.organization_id == org)).all()
     supply_result = supply.build(
-        [supply.SupplierOrder(
-            vendor_id=po.vendor_id,
-            vendor_label=(vendors[po.vendor_id].name if po.vendor_id in vendors
-                          else "Supplier not in the contact list"),
-            number=po.number, ordered_on=po.date, expected_on=po.expected_date,
-            received_on=po.received_on,
-            pending_qty=float(po.pending_qty or 0),
-            ordered_qty=float(po.ordered_qty or 0),
-            total=(float(po.total) if po.total is not None else None),
-            status=po.status or "") for po in po_rows],
+        [_supplier_order(po, vendors) for po in po_rows],
         as_of) if po_rows else {}
 
     # Cadence needs the lines, and is the one genuinely expensive read here.
@@ -5166,13 +5197,18 @@ def daily(moved_from: Optional[date] = Query(None),
     # A chosen day means business dates; no choice means "since the last
     # sync", by ingest. See `_moved_since` for why the two calendars exist.
     moved = (_moved_since(session, org, since, companies, until=until,
-                          on_document_dates=moved_from is not None)
+                          on_document_dates=moved_from is not None,
+                          since_by_company=None if moved_from is not None else {
+                              conn: daily_view.window_since(last, previous, now=clock.now())[0]
+                              for conn, (last, previous, _) in by_company.items()})
              if since else {})
 
     return _envelope(
         daily_view.assemble(
             now=clock.now(), as_of=as_of, state_on=cash_on or stock_on,
-            last_sync=last_sync, approvals_pending=int(approvals_pending),
+            last_sync=last_sync,
+            companies=[standing for _, _, standing in by_company.values()] or [whole_book],
+            approvals_pending=int(approvals_pending),
             decisions_by_band=decisions_by_band, stock=stock_result,
             supply=supply_result, cadence=cadence_result, cash=cash,
             moved=moved, moved_window=(moved_from, moved_to),

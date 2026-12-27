@@ -390,6 +390,16 @@ class UnavailableZoho:
         return False
 
 
+#: Why a production deployment that never switched live quoting on reads no
+#: price and creates no document. Read by a salesperson first, so it says what
+#: they can do before it says who can change it.
+QUOTE_BOOKS_OFF = (
+    "Quoting is not connected to the books on this installation, so prices and "
+    "stock are not read from them and a quote cannot be created there. Enter "
+    "the prices yourself, send the quote another way and mark it as sent. "
+    "Whoever runs the installation switches this on with ZOHO_QUOTE_SERVICE=live.")
+
+
 def select_zoho_service(credentials: Optional["ZohoCredentials"] = None,
                         reason: str = "") -> ZohoService:
     """The configured quote-side adapter, mirroring ``ai.provider.select_provider``.
@@ -397,7 +407,8 @@ def select_zoho_service(credentials: Optional["ZohoCredentials"] = None,
     Mock is the default and stays the default: the test suite, the offline demo
     and a fresh clone all depend on it, and a deployment that has not
     deliberately said ``ZOHO_QUOTE_SERVICE=live`` must never write to a real
-    ledger by accident.
+    ledger by accident. In production that same default is ``off`` rather than
+    the mock (``settings.quote_books``): a real desk quoted the mock's prices.
 
     In live mode, credentials are not optional. Without them there is no book to
     talk to, and the honest answer is ``UnavailableZoho`` carrying why — not the
@@ -406,8 +417,10 @@ def select_zoho_service(credentials: Optional["ZohoCredentials"] = None,
     """
     from .config import settings
 
-    if settings.ZOHO_QUOTE_SERVICE != "live":
+    if settings.quote_books == "stand-in":
         return mock_zoho
+    if settings.quote_books == "off":
+        return UnavailableZoho(QUOTE_BOOKS_OFF)
     if credentials is None:
         return UnavailableZoho(
             reason or "No Zoho connection could be resolved for this quote.")

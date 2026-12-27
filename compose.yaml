@@ -69,6 +69,9 @@ x-backend-env: &backend-env
   UVICORN_WORKERS: ${UVICORN_WORKERS:-2}
 
   ZOHO_SOURCE: ${ZOHO_SOURCE:-fixture}
+  # Whether the Quote Builder reads prices from, and creates quotes in, the
+  # connected books. Anything but "live" here means it does neither and says so.
+  ZOHO_QUOTE_SERVICE: ${ZOHO_QUOTE_SERVICE:-}
 
   # Background work goes through the durable queue here, because this is the
   # deployment where a thread loses it: `deploy-up` replaces containers, and a

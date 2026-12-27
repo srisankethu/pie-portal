@@ -217,6 +217,31 @@ describe("opening a quote", () => {
     expect(screen.getByText("Quotation total")).toBeInTheDocument();
   });
 
+  // The warning used to wait for a connected system, so a company that had
+  // connected nothing — every new one — read invented prices with no word on it.
+  it("says the figures are invented, with no system connected", async () => {
+    getQuote.mockResolvedValue(quote({ lines: [line()], filterCounts: { ALL: 1 } }));
+    fieldDefinitions.mockResolvedValue([]);
+    mount();
+    expect(await screen.findByText("These lines were not checked against your books"))
+      .toBeInTheDocument();
+    expect(screen.getByText(/stand-in figures, not real ones/)).toBeInTheDocument();
+  });
+
+  it("says no books are connected in the server's own words", async () => {
+    getQuote.mockResolvedValue(quote({
+      lines: [line()], filterCounts: { ALL: 1 },
+      booksOff: "Enter the prices yourself and mark it as sent.",
+    }));
+    fieldDefinitions.mockResolvedValue([]);
+    mount();
+    expect(await screen.findByText("Quoting is not connected to your books"))
+      .toBeInTheDocument();
+    expect(screen.getByText("Enter the prices yourself and mark it as sent."))
+      .toBeInTheDocument();
+    expect(screen.queryByText(/stand-in figures/)).not.toBeInTheDocument();
+  });
+
   it("says why a draft could not be opened", async () => {
     getQuote.mockRejectedValue(new Error("That quote is not in this workspace"));
     fieldDefinitions.mockResolvedValue([]);

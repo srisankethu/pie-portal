@@ -1167,6 +1167,66 @@ def test_the_view_says_whether_send_can_do_anything(client, owner, monkeypatch):
     assert "does not match any customer" in view["sendBlock"]
 
 
+def test_production_without_live_quoting_invents_nothing(client, owner, monkeypatch):
+    """The default adapter is a stand-in for development, and it was what a
+    deployment got by *not* deciding: prices, stock and costs hashed from the
+    item code on a real quote, and "estimate created" for a document nobody
+    wrote. In production the same silence means no books."""
+    from app.config import settings
+
+    q = client.post("/api/v1/quotes", json={"customer": "Pitti"}, headers=owner).json()
+    _seed_lines(client, q["id"], _line("L1", price=None))
+    url = f"/api/v1/quotes/{q['id']}"
+
+    monkeypatch.setattr(settings, "APP_ENV", "production")
+    r = client.post(f"{url}/lines/L1/supply", json={"code": "2001175", "manual": True},
+                    headers=owner)
+    assert r.status_code == 200, r.text
+    line = next(ln for ln in client.get(url, headers=owner).json()["lines"]
+                if ln["id"] == "L1")
+    assert line["status"]["label"] == "BOOKS OFFLINE"
+    assert [line[k] for k in ("quoted", "avail", "inBooks")] == [None] * 3
+    assert line["economics"]["cost"] is None and line["economics"]["list_price"] is None
+
+    client.post(f"{url}/lines/L1/price", json={"price": 900}, headers=owner)
+    view = client.get(url, headers=owner).json()
+    assert view["booksLive"] is False and "not connected" in view["booksOff"]
+    assert view["canSendToErp"] is False and view["sendBlock"] == view["booksOff"]
+
+    # Signed, so what refuses the send is the missing book and nothing else.
+    monkeypatch.setattr(quote_workspace, "submission_block", lambda *a, **k: None)
+    sent = client.post(f"{url}/estimate", json={}, headers=owner).json()
+    assert sent["ok"] is False and sent["documentNumber"] is None
+    assert sent["message"] == view["booksOff"]
+    assert client.get(url, headers=owner).json()["estimate"] is None
+    # What the sentence tells them to do instead has to work.
+    marked = client.post(f"{url}/mark-sent", headers=owner).json()
+    assert marked["ok"] is True, marked
+
+
+def test_a_cost_the_stand_in_invented_stops_counting_where_there_is_none(monkeypatch):
+    from app.config import settings
+
+    ln = _line("L1")
+    ln.cost, ln.costSource = 100.0, "DEMO"
+    assert quote_workspace.line_input(ln).item_master_cost == 100
+    monkeypatch.setattr(settings, "APP_ENV", "production")
+    assert quote_workspace.line_input(ln).item_master_cost is None
+    ln.costSource = "BOOKS"
+    assert quote_workspace.line_input(ln).item_master_cost == 100
+
+
+def test_the_public_demo_is_not_told_how_the_installation_is_configured(
+        client, owner, monkeypatch):
+    from app.config import settings
+
+    q = client.post("/api/v1/quotes", json={"customer": "Pitti"}, headers=owner).json()
+    monkeypatch.setattr(settings, "APP_ENV", "production")
+    monkeypatch.setattr(settings, "PUBLIC_DEMO_ORG_ID", ORG)
+    view = client.get(f"/api/v1/quotes/{q['id']}", headers=owner).json()
+    assert view["booksOff"] is None and view["sendBlock"] is None
+
+
 def test_a_sent_quote_cannot_be_removed(client, owner):
     from app.commercial import quote_service
 

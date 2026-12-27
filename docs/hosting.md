@@ -589,3 +589,8 @@ Until gate 2 is closed, run with `ZOHO_SOURCE=fixture`. It is deterministic
 offline data, and it is also what stops a fabricated customer from ever
 appearing beside a real one: the demo seed is ignored outright in production and
 whenever the source is live.
+
+`ZOHO_QUOTE_SERVICE=live` is a separate switch, and it is the one that lets the
+Quote Builder read prices from the connected books and create quotes in them.
+Without it a production deployment does neither and says so on every quote; it
+never falls back to the development stand-in, whose prices are invented.

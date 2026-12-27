@@ -244,6 +244,23 @@ class Settings:
         return self.APP_ENV.strip().lower() == "production"
 
     @property
+    def quote_books(self) -> str:
+        """What the Quote Builder is allowed to treat as the books:
+        ``live``, ``stand-in`` or ``off``.
+
+        The stand-in invents: a price, a cost and a stock figure from a hash of
+        the item code, and an estimate number for a document nobody wrote. That
+        is what a fresh clone, the demo and the test suite need, and it is the
+        default — so a deployment that served real people and had not set
+        ``ZOHO_QUOTE_SERVICE`` quoted those prices to customers and answered
+        "estimate created" for quotes that went nowhere. In production, not live
+        is ``off``: the lines say the books are offline and the send says why.
+        """
+        if self.ZOHO_QUOTE_SERVICE.strip().lower() == "live":
+            return "live"
+        return "off" if self.is_production else "stand-in"
+
+    @property
     def queue_dispatch(self) -> bool:
         """Whether background work is dispatched through the durable queue."""
         return self.SYNC_DISPATCH == "queue"
@@ -580,6 +597,8 @@ class Settings:
     # different questions: that one is where analysis *reads history* from, this
     # one is whether the quoting screen may *write*. Defaulting this to live
     # would mean a fresh clone could put an estimate in front of a customer.
+    # Read it through ``quote_books``: in production "not live" does not mean
+    # the stand-in, it means no books at all.
     ZOHO_QUOTE_SERVICE: str = os.environ.get("ZOHO_QUOTE_SERVICE", "mock")
     # How long a reachability probe stands for. ``available`` is read once per
     # quote line, so without a cache a fifty-line RFQ spends fifty calls of the

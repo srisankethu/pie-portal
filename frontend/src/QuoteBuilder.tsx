@@ -1105,14 +1105,24 @@ export default function QuoteBuilder({ session }: { session: PlatformSession }) 
           stock and list price from a hash of the code, so a line reading
           "NOT IN BOOKS" under this organization's real system name is
           telling somebody something about nothing. §1 asks for the absence
-          to be stated rather than to read as a pass. */}
-      {hasLines && !quote.booksLive && quote.system && (
+          to be stated rather than to read as a pass.
+          With or without a connected system: the figures are just as invented
+          for a company that has connected nothing, which is every new one. */}
+      {hasLines && !quote.booksLive && (
         <Alert severity="warning" sx={{ mb: 2 }}>
-          <AlertTitle>These lines were not checked against {quote.systemLabel}</AlertTitle>
-          The platform is running against its offline stand-in, so stock, list
-          price and “in the books” on every line below are stand-in figures
-          rather than the ones {quote.systemLabel} holds. Set
-          <code> ZOHO_QUOTE_SERVICE=live </code> to read the real ledger.
+          <AlertTitle>
+            {quote.booksOff
+              ? "Quoting is not connected to your books"
+              : `These lines were not checked against ${quote.systemLabel}`}
+          </AlertTitle>
+          {quote.booksOff ?? (
+            <>
+              The platform is running against its offline stand-in, so stock, list
+              price and “in the books” on every line below are stand-in figures,
+              not real ones. Set
+              <code> ZOHO_QUOTE_SERVICE=live </code> to read the real ledger.
+            </>
+          )}
         </Alert>
       )}
 

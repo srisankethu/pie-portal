@@ -554,6 +554,12 @@ Then redo steps 2–5 with the new grant code, or rotate the credential in
 ZOHO_QUOTE_SERVICE=live      # default is "mock" — the offline stand-in
 ```
 
+The stand-in is for development. It derives a price, a cost and a stock figure
+from the item code and hands back an estimate number for a document nobody wrote,
+so with `APP_ENV=production` it is not used: until this is `live`, the Quote
+Builder says the books are not connected, leaves the prices to be typed and
+offers **Mark as sent** in place of the send.
+
 Deliberately separate from `ZOHO_SOURCE`. That one decides where *analysis reads
 history from*; this one decides whether the *quoting screen may write*. Being
 connected for analysis grants no ability to write.

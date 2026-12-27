@@ -87,6 +87,10 @@ into two containers instead.
    AUTO_BUILD_CATALOG=0
    ```
 
+   Add `ZOHO_QUOTE_SERVICE=live` once a company is connected and you want the
+   Quote Builder to read its prices and create quotes there. Until then quotes
+   are priced by hand and marked as sent, and the screen says so.
+
    Add one more once you have run step 4, and it is the difference between
    row-level security being on and being decorative:
 

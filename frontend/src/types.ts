@@ -542,6 +542,10 @@ export interface Quote {
    *  price from a hash of the code, so "NOT IN BOOKS" beside the company's
    *  real system name is a sentence about nothing unless this is true. */
   booksLive: boolean;
+  /** Set where this installation reads no books at all — production without live
+   *  quoting — in the server's own sentence. The lines then carry no figures
+   *  rather than invented ones, which is a different thing to tell somebody. */
+  booksOff?: string | null;
   /** Whoever started the quote, until it is handed over. Only the owner
    *  changes a quote, plus managers where the policy allows. */
   ownerId: string | null;

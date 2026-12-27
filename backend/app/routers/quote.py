@@ -27,7 +27,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from .. import approvals, clock, enquiry, quote_fields, quote_workspace, resolution
-from ..authz import Principal, current_principal
+from ..authz import Principal, current_principal, is_demo_org
 from ..commercial import policy as policy_service, quote_service
 from ..commercial.insight import quote_book
 from ..domain import models
@@ -62,6 +62,7 @@ from ..store import Line, Quote, store
 from ..ingestion.errors import (IngestionError, SourceUnavailable,
                                 SourceWriteRefused, SourceWriteUnknown)
 from ..zoho import (
+    QUOTE_BOOKS_OFF,
     QuoteWriter,
     ZohoService,
     select_zoho_service,
@@ -201,8 +202,9 @@ def books_for_quote(quote_id: str,
                     session: Session = Depends(get_session)) -> QuoteBooks:
     """Bind this quote to one connected company, or to an adapter that says it cannot.
 
-    In mock mode nothing is resolved and nothing is queried: the demo, the test
-    suite and a fresh clone keep the deterministic adapter they have always had.
+    Without live quoting nothing is resolved and nothing is queried: the demo,
+    the test suite and a fresh clone keep the deterministic adapter they have
+    always had, and a production deployment gets the one that refuses.
 
     In live mode the quote's customer is resolved through the same tolerant
     matcher the analysis uses — so a customer resolvable on one screen is
@@ -212,8 +214,8 @@ def books_for_quote(quote_id: str,
     never falls back to a book.
     """
     org = principal.organization_id
-    if settings.ZOHO_QUOTE_SERVICE != "live":
-        # The stand-in adapter, but the quote's own system's name on what it
+    if settings.quote_books != "live":
+        # The stand-in or the refusing adapter, but the quote's own system's name on what it
         # writes: a mock-mode send on a Business Central organization used to
         # be recorded and announced as a Zoho estimate.
         quote = _get_quote(session, quote_id, org, user_id=principal.user_id)
@@ -1750,7 +1752,10 @@ def _view(session: Session, principal: Principal, q: Quote) -> dict[str, Any]:
     # "NOT IN BOOKS" on a screen naming the company's real system is a
     # sentence about nothing. §1 asks for the absence to be stated rather than
     # to read as a pass, and this is the field that states it.
-    out["booksLive"] = settings.ZOHO_QUOTE_SERVICE == "live"
+    out["booksLive"] = settings.quote_books == "live"
+    # And where there is not even a stand-in, the sentence saying so. Two
+    # different things to tell somebody: figures that mean nothing, and none.
+    out["booksOff"] = QUOTE_BOOKS_OFF if _books_off(org) else None
     # Which company's catalogue priced this quote, by name. The id is on the
     # quote already; the builder needs the word, beside Quote / Customer /
     # Owner, for the same reason the ERP page names its Book.
@@ -1806,6 +1811,16 @@ def _view(session: Session, principal: Principal, q: Quote) -> dict[str, Any]:
     return out
 
 
+def _books_off(org: str) -> bool:
+    """Whether to say, on this organization's quotes, that no books are connected.
+
+    Not on the public demonstration workspace. Its quotes are seeded, nobody can
+    change or send one, and a stranger reading it can do nothing about how the
+    installation is configured.
+    """
+    return settings.quote_books == "off" and not is_demo_org(org)
+
+
 def _send_capability(session: Session, org: str, q: Quote) -> tuple[bool, Optional[str]]:
     """Can this quote be written into its book from here — and if not, why.
 
@@ -1815,7 +1830,9 @@ def _send_capability(session: Session, org: str, q: Quote) -> tuple[bool, Option
     connections and reads no secret. In mock mode nothing is resolved and the
     stand-in writes, as it always has.
     """
-    if settings.ZOHO_QUOTE_SERVICE != "live":
+    if _books_off(org):
+        return False, QUOTE_BOOKS_OFF
+    if settings.quote_books != "live":
         return True, None
     connector = _quote_connector(session, org, q)
     if connector and not conn.quote_writer_ready(connector):

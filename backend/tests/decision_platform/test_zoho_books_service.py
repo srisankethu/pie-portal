@@ -79,6 +79,18 @@ def test_mock_is_the_default_and_live_needs_saying_so(monkeypatch):
         "configuration decides the adapter; passing credentials must not force live"
 
 
+def test_in_production_not_live_is_no_books_rather_than_the_mock(monkeypatch):
+    monkeypatch.setattr(settings, "APP_ENV", "production")
+    for value in ("mock", "", "fixture"):
+        monkeypatch.setattr(settings, "ZOHO_QUOTE_SERVICE", value)
+        svc = select_zoho_service(CREDS)
+        assert isinstance(svc, UnavailableZoho) and svc.available is False
+        with pytest.raises(ZohoWriteRefused):
+            svc.create_sales_quotes("Pitti", [], customer_ref="1", reference="r")
+    monkeypatch.setattr(settings, "ZOHO_QUOTE_SERVICE", "live")
+    assert isinstance(select_zoho_service(CREDS), ZohoBooksService)
+
+
 def test_live_without_credentials_refuses_rather_than_falling_back(monkeypatch):
     monkeypatch.setattr(settings, "ZOHO_QUOTE_SERVICE", "live")
     svc = select_zoho_service(reason="no connection")

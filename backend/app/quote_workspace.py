@@ -44,6 +44,7 @@ from . import approvals, clock, memberships, quote_fields
 from .commercial import quote_service
 from .commercial.config import CommercialThresholds
 from .commercial.policy import load_for_org
+from .config import settings
 from .domain import models
 from .domain.enums import ApprovalKind, ApprovalStatus, QuoteDocumentWriteState, Role
 from .domain.origin import Companies
@@ -289,7 +290,11 @@ def line_input(ln: Line) -> quote_service.QuoteLineInput:
         qty=Decimal(str(ln.reqQty)),
         proposed_price=_money(ln.quoted),
         family=ln.family,
-        item_master_cost=_money(ln.cost),
+        # Never the stand-in's, once this is a deployment that has none: a draft
+        # keeps what it was resolved with, and a cost hashed from an item code
+        # must not go on clearing a floor after the books stopped inventing it.
+        item_master_cost=(None if ln.costSource == "DEMO"
+                          and settings.quote_books != "stand-in" else _money(ln.cost)),
         custom_cost=_money(ln.customCost),
         custom_cost_from_desk=not ln.customCostRestricted)
 

@@ -110,6 +110,7 @@ deployment needs no migration step.
 | Variable | Default | Purpose |
 |---|---|---|
 | `ZOHO_SOURCE` | `fixture` | `fixture` (deterministic offline data) or `api` (live Zoho), for every organization alike. |
+| `ZOHO_QUOTE_SERVICE` | `mock` | Whether the Quote Builder reads prices and stock from the connected books and creates quotes in them. `live` does both. Anything else is the offline stand-in in development, and **nothing at all in production**: lines read BOOKS OFFLINE, prices are typed, and a quote is marked as sent rather than sent. |
 | `ZOHO_HISTORY_DAYS` | `730` | Rolling fallback window, used when no start date is chosen. Shared across every organization. |
 | `ZOHO_SYNC_FROM` | — | Default start date (ISO) offered for a pull. The operator picks the actual date per run on **Data & connection**; an unparseable value falls back to the rolling window. |
 | `ZOHO_PAGE_SIZE` / `ZOHO_MAX_PAGES` | `200` / `50` | Pagination bounds. |

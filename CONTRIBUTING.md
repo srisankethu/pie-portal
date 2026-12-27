@@ -103,6 +103,9 @@ The fix has three parts, and all three are needed:
    `pytest-xdist` and `cffi` exactly; `ruff.toml` writes the rule set down. A
    gate whose meaning changes on someone else's release schedule is not a gate.
    Upgrading is now a deliberate commit that does nothing else.
+   `backend/constraints.txt` does the same for the runtime tree, transitives
+   included, and `requirements.txt` reads it, so CI and the production image
+   install the same versions.
 3. **Loud preconditions.** `verify.sh` stops immediately with a legible message
    when pie-parser is missing, instead of producing twenty-five collection
    errors that look like a data problem.

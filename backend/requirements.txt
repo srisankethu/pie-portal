@@ -1,3 +1,7 @@
+# What the app needs to run. The floors below are the reason a package is here;
+# the version actually installed is pinned in constraints.txt, transitives and all.
+-c constraints.txt
+
 fastapi>=0.111
 uvicorn[standard]>=0.30
 pydantic>=2.7

@@ -1,8 +1,9 @@
 # Tooling the gate depends on, pinned exactly.
 #
-# `requirements.txt` is what the app needs to *run*, and its ranges are fine
-# there. This file is different: these decide whether a change may merge, so a
-# new release changing its own defaults is a broken build nobody caused.
+# `requirements.txt` is what the app needs to *run*, and `constraints.txt` pins
+# what it resolves to. This file is the tooling on top: these decide whether a
+# change may merge, so a new release changing its own defaults is a broken build
+# nobody caused.
 #
 # That is not hypothetical here. It is why CLAUDE.md now has a ruff.toml beside
 # it. `gate.yml` ran `pip install -r backend/requirements.txt ruff` — unpinned —
@@ -17,9 +18,8 @@
 
 -r requirements.txt
 
-# Pinned to the versions the 1174-test suite was actually verified against.
-# Note requirements.txt asks for `pytest>=8.0`; what resolves today is 9.1.1, a
-# major version it has already crossed without anyone deciding to.
+# Pinned to the versions the suite was actually verified against. pytest is also
+# in constraints.txt, because requirements.txt asks for it; bump both together.
 ruff==0.16.1
 pytest==9.1.1
 

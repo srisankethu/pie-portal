@@ -20,7 +20,7 @@ WORKDIR /app
 
 # Dependencies before source, so editing a router does not re-resolve the whole
 # tree. psycopg ships a binary wheel, so no compiler is needed in this image.
-COPY backend/requirements.txt backend/requirements.txt
+COPY backend/requirements.txt backend/constraints.txt backend/
 RUN python -m pip install --no-cache-dir -r backend/requirements.txt
 
 # app/config.py resolves REPO_ROOT as three parents up from itself, so the

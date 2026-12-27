@@ -18,6 +18,7 @@ cd "$(dirname "$0")/.."
 # gets muted. backend/data/ is absent because it is generated.
 PATHS=(backend/app backend/tests backend/alembic frontend/src scripts
        ruff.toml backend/requirements.txt backend/requirements-dev.txt
+       backend/constraints.txt
        frontend/package.json frontend/package-lock.json backend/pytest.ini)
 
 {

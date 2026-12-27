@@ -104,8 +104,8 @@ class SageX3Client(RestTransport):
                 "GET", self._url(entity),
                 params={"representation": f"{entity}.$query",
                         "count": _PAGE, "startIndex": start})
-            rows = body.get("$resources") if isinstance(body, dict) else None
-            rows = rows if isinstance(rows, list) else []
+            rows = self.rows(
+                body.get("$resources") if isinstance(body, dict) else None, entity)
             yield from (_plain(r) for r in rows if isinstance(r, dict))
             if len(rows) < _PAGE:
                 return
@@ -281,6 +281,7 @@ class SageX3Source:
             if not in_window(when, self._since, self._until):
                 continue
             number = str(field_of(row, "NUM") or "")
+            self._tally.saw("salesorder", number)
             yield {
                 "salesorder_id": number,
                 "salesorder_number": number or None,
@@ -291,6 +292,7 @@ class SageX3Source:
                 "status": str(field_of(row, "ORDSTA") or "open"),
                 "total": field_of(row, "ORDNOT", "AMTNOT"),
             }
+        self._tally.complete("salesorder")
 
     def list_purchase_orders(self) -> Iterable[dict[str, Any]]:
         for row in self._client.query("PORDER"):
@@ -298,6 +300,7 @@ class SageX3Source:
             if not in_window(when, self._since, self._until):
                 continue
             number = str(field_of(row, "NUM") or "")
+            self._tally.saw("purchaseorder", number)
             yield {
                 "purchaseorder_id": number,
                 "purchaseorder_number": number or None,
@@ -309,6 +312,7 @@ class SageX3Source:
                 "status": str(field_of(row, "ORDSTA") or "open"),
                 "receives": [],
             }
+        self._tally.complete("purchaseorder")
 
 
 def _x3_build_source(material: CredentialMaterial,
@@ -626,6 +630,7 @@ class Sage100Source:
             if not in_window(when, self._since, self._until):
                 continue
             number = row.get("SalesOrderNo") or ""
+            self._tally.saw("salesorder", number)
             yield {
                 "salesorder_id": number,
                 "salesorder_number": number or None,
@@ -635,6 +640,7 @@ class Sage100Source:
                 "shipment_date": iso_date(row.get("ShipExpireDate")),
                 "status": row.get("OrderStatus") or "open",
             }
+        self._tally.complete("salesorder")
 
     def list_purchase_orders(self) -> Iterable[dict[str, Any]]:
         for row in self._client.resources("PO_PurchaseOrderHeader"):
@@ -642,6 +648,7 @@ class Sage100Source:
             if not in_window(when, self._since, self._until):
                 continue
             number = row.get("PurchaseOrderNo") or ""
+            self._tally.saw("purchaseorder", number)
             yield {
                 "purchaseorder_id": number,
                 "purchaseorder_number": number or None,
@@ -653,6 +660,7 @@ class Sage100Source:
                 "status": row.get("OrderStatus") or "open",
                 "receives": [],
             }
+        self._tally.complete("purchaseorder")
 
 
 def _sage100_build_source(material: CredentialMaterial,

@@ -433,3 +433,184 @@ def test_a_neighbours_row_cannot_pull_a_document_into_a_window_it_is_outside(
         organization_id=ORG, external_ref="SHARED").all()
     assert {r.connection_id for r in rows} == {"conn_a", "conn_b"}
     assert svc.report.retired == []
+
+
+# ── a document edited in the source ─────────────────────────────────────────
+def _with_lines(ref: str, *lines, customer="c1", stamp="edited"):
+    """Invoice ``ref`` holding ``(line_id, item_total)`` lines."""
+    return {**_invoice(ref, 10, total=str(sum(int(t) for _, t in lines))),
+            "customer_id": customer, "last_modified_time": stamp,
+            "line_items": [{"line_item_id": line_id, "item_id": "i1",
+                            "quantity": 1, "rate": total, "item_total": total}
+                           for line_id, total in lines]}
+
+
+def test_a_line_removed_from_an_invoice_leaves_with_it(session):
+    """Lines are written under their own ids, so an edit that dropped one left
+    it beside the others and the document added up to more than it said."""
+    _sync(session, _Source([_with_lines("A", ("1", "5000"), ("2", "20000"),
+                                        stamp="first")]))
+    svc = _sync(session, _Source([_with_lines("A", ("1", "5000"))]))
+
+    assert _refs(session, models.SalesTxn) == {"A:1"}
+    held = session.query(models.SalesTxn).one()
+    assert held.customer_id in svc.report.touched_customer_ids
+    assert held.product_id in svc.report.touched_product_ids
+
+
+def test_a_line_removed_from_a_bill_leaves_with_it(session):
+    class _Bills(_Source):
+        def __init__(self, lines, stamp):
+            super().__init__([])
+            self._bill = {"bill_id": "B", "vendor_id": None, "date": _day(5),
+                          "status": "open", "total": "1300",
+                          "last_modified_time": stamp,
+                          "line_items": [{"line_item_id": ref, "item_id": "i1",
+                                          "quantity": 1, "rate": cost}
+                                         for ref, cost in lines]}
+
+        def list_bills(self, skip=None):
+            return [self._bill]
+
+    _sync(session, _Bills([("1", "300"), ("2", "1000")], "first"))
+    svc = _sync(session, _Bills([("1", "300")], "edited"))
+    assert _refs(session, models.CostRecord) == {"B:1"}
+    assert svc.report.touched_product_ids
+
+
+def test_an_invoice_whose_lines_were_all_removed_keeps_none(session):
+    _sync(session, _Source([_with_lines("A", ("1", "5000"), stamp="first")]))
+    _sync(session, _Source([_with_lines("A")]))
+    assert _refs(session, models.SalesTxn) == set()
+    assert _refs(session, models.InvoiceDoc) == {"A"}, "still money owed"
+
+
+def test_lines_that_could_not_be_read_are_kept(session):
+    """The source stated lines and one made no sense. That is a failure to read
+    the document, not a statement that its lines are gone."""
+    _sync(session, _Source([_with_lines("A", ("1", "5000"), stamp="first")]))
+    broken = _with_lines("A", ("1", "5000"))
+    broken["line_items"][0]["quantity"] = "not a number"
+    svc = _sync(session, _Source([broken]))
+    assert _refs(session, models.SalesTxn) == {"A:1"}
+    assert [r["kind"] for r in svc.report.skipped] == ["invoice"]
+
+
+def test_a_removed_line_never_takes_a_similarly_named_documents_line(session):
+    """``_`` matches any character in a prefix match, and some systems put one
+    in a document number."""
+    _sync(session, _Source([_with_lines("A_1", ("1", "5000"), stamp="first"),
+                            _with_lines("AX1", ("9", "7000"), stamp="first")]))
+    _sync(session, _Source([_with_lines("A_1", ("2", "5000")),
+                            _with_lines("AX1", ("9", "7000"), stamp="first")]))
+    assert _refs(session, models.SalesTxn) == {"A_1:2", "AX1:9"}
+
+
+# ── orders, payments and credits follow the source too ──────────────────────
+class _Supply(_Source):
+    """A source holding one of everything ``run_supply`` reads, or none of it."""
+
+    def __init__(self, *, held=True, complete=True, applied=True):
+        super().__init__([], complete=complete)
+        self._held = held
+        self._applied = applied
+
+    def _listing(self, kind, id_key, row):
+        seen = self.listed.setdefault(kind, set())
+        if self._held:
+            seen.add(row[id_key])
+            yield row
+        if self._complete:
+            self.listing_complete.add(kind)
+
+    def list_sales_orders(self):
+        return self._listing("salesorder", "salesorder_id", {
+            "salesorder_id": "SO1", "customer_id": "c1", "date": _day(5),
+            "status": "open", "total": "700000"})
+
+    def list_purchase_orders(self):
+        return self._listing("purchaseorder", "purchaseorder_id", {
+            "purchaseorder_id": "PO1", "date": _day(5), "status": "open",
+            "total": "500000", "quantity_yet_to_receive": 5})
+
+    def list_customer_payments(self, skip=None):
+        return self._listing("customerpayment", "payment_id", {
+            "payment_id": "P1", "customer_id": "c1", "date": _day(5),
+            "amount": "100", "invoices": self._apps("invoice", "invoice_payment_id")})
+
+    def list_vendor_payments(self, skip=None):
+        return self._listing("vendorpayment", "payment_id", {
+            "payment_id": "VP1", "date": _day(5), "amount": "100",
+            "bills": self._apps("bill", "bill_payment_id")})
+
+    def list_credit_notes(self, skip=None):
+        return self._listing("creditnote", "creditnote_id", {
+            "creditnote_id": "CN1", "customer_id": "c1", "date": _day(5),
+            "total": "100",
+            "invoices_credited": self._apps("invoice", "creditnote_invoice_id")})
+
+    def list_vendor_credits(self, skip=None):
+        return self._listing("vendor_credit", "vendor_credit_id", {
+            "vendor_credit_id": "VC1", "date": _day(5), "total": "100",
+            "bills_credited": [{**a, "amount": "100"} for a in
+                               self._apps("bill", "vendor_credit_bill_id")]})
+
+    def _apps(self, document, key):
+        if not self._applied:
+            return []
+        return [{key: f"{document}-app", f"{document}_id": "D1",
+                 "date": _day(9), "amount_applied": "100"}]
+
+
+_SUPPLY_HEADERS = (models.SalesOrderDoc, models.PurchaseOrderDoc,
+                   models.PaymentReceipt, models.VendorPaymentDoc,
+                   models.CreditNoteDoc, models.VendorCreditDoc)
+_SUPPLY_APPLICATIONS = (models.PaymentApplication, models.BillPaymentApplication,
+                        models.CreditNoteApplication, models.VendorCreditApplication)
+
+
+def _held(session, tables) -> list[int]:
+    return [session.query(table).filter_by(organization_id=ORG).count()
+            for table in tables]
+
+
+def test_an_order_payment_or_credit_deleted_in_the_source_leaves_this_book(session):
+    """Only invoices, bills and quotes were ever swept, so a voided order stayed
+    open for good and committed demand only ever grew."""
+    _sync(session, _Supply())
+    assert _held(session, _SUPPLY_HEADERS) == [1] * 6
+    assert _held(session, _SUPPLY_APPLICATIONS) == [1] * 4
+
+    svc = _sync(session, _Supply(held=False))
+    assert _held(session, _SUPPLY_HEADERS) == [0] * 6
+    assert _held(session, _SUPPLY_APPLICATIONS) == [0] * 4, "nothing left settling"
+    assert len(svc.report.retired) == 6
+    live = {(e.source_doc_type, e.source_doc_id)
+            for e in EventLog(session, ORG).live()}
+    assert not live & {("sales_order", "SO1"), ("purchase_order", "PO1"),
+                       ("customer_payment", "P1"), ("vendor_payment", "VP1")}
+
+
+def test_a_supply_listing_cut_short_removes_nothing(session):
+    _sync(session, _Supply())
+    svc = _sync(session, _Supply(held=False, complete=False))
+    assert _held(session, _SUPPLY_HEADERS) == [1] * 6
+    assert svc.report.retired == []
+
+
+def test_a_settlement_taken_back_in_the_source_is_taken_back_here(session):
+    _sync(session, _Supply())
+    _sync(session, _Supply(applied=False))
+    assert _held(session, _SUPPLY_APPLICATIONS) == [0] * 4
+    assert _held(session, _SUPPLY_HEADERS) == [1] * 6
+
+
+def test_a_document_deleted_before_a_full_re_read_is_still_removed(session):
+    """A full re-read empties the resume cursor first. The sweep used to look
+    there for what was held, so it found nothing and the document stayed."""
+    _sync(session, _Source([_invoice("A", 10), _invoice("B", 20)]))
+    svc = SyncService(session, _Source([_invoice("A", 10)]), ORG, resume=False)
+    svc.begin()
+    svc.run()
+    session.commit()
+    assert _refs(session, models.InvoiceDoc) == {"A"}

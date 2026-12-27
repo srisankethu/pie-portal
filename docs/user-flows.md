@@ -440,7 +440,8 @@ sign-ins this organization owns that reach no company are listed below it with
 a **Remove** each (`DELETE /api/v1/data/credentials/{id}`, confirm dialog).
 Removing a company deliberately leaves its sign-in on file — so reconnecting
 does not mean re-entering a secret — and this is the way out of that retention
-rather than a reversal of it.
+rather than a reversal of it. The rows it synced stay too, and the same company
+connected again carries on with them rather than importing a second copy.
 **Branches.** Zoho rejects the credential → 502 inline · grant sees no
 companies → stated · remove a sign-in something still connects through → 409
 naming the count · remove one another organization owns → 403 · cancel on
@@ -535,7 +536,9 @@ half-filled client pair → the button stays disabled.
 before any insert · double-start → the existing job handed back (in-process
 lock + partial unique indexes; a second click is absorbed) · process dies →
 the next status read reaps the run to FAILED after a 10-min cold heartbeat,
-with "anything written was kept; running it again carries on" · exception
+with "anything written was kept; running it again carries on" · one company of
+several refused → the others are still read; the run ends PARTIAL naming it, and
+its `notes.companies` says how each company's own pull ended · exception
 after rows were written → **PARTIAL**, resumable, amber; FAILED only when
 nothing was written; both offer "Try again", which re-lists back to the last run
 that finished and so reads what this one did not · optional scope refused → not
@@ -570,7 +573,8 @@ an explanation. Out-of-range → 400.
 **Scheduled run (system).** A 60-second ticker in every API process; only the
 holder of the `sync-scheduler` database lease acts. Due orgs are queued through
 the **exact same path a click uses** — same double-start guard, same run row,
-same screens watching it. `since` is always the earliest window the org ever
+same screens watching it. An org is due when the company it pulled longest ago
+is, so refreshing one company by hand does not put off the rest. `since` is always the earliest window the org ever
 covered (Zoho filters by document date; a bill dated the 3rd but entered the
 11th would fall outside a narrower window) — cheap because the resume cursor
 skips unchanged documents. Dispatch is a daemon thread, or a durable queue
@@ -1340,7 +1344,8 @@ sitting on the Unanswered worklist as a question nobody could answer. The
 deletion sweep covers quotes now, under the three guards it has always
 applied — only a listing that ran to its end, only inside the window the pull
 actually covered, and only this connected company's documents. The header goes
-and its lines with it.
+and its lines with it. Sales orders, purchase orders, payments both ways and
+credits follow the same rule, with whatever they had settled.
 
 **What a sync may never delete is the outcome a person recorded.** Why a quote
 was lost and who took it is a fact somebody entered, not something derived

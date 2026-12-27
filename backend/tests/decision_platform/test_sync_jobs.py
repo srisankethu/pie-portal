@@ -652,6 +652,92 @@ def test_naming_one_company_still_reads_only_that_one(client, monkeypatch):
     assert set(seen) == {"conn_4u"}
 
 
+def _refusing(monkeypatch, client, *refused: str) -> list[str]:
+    """Every company answers except these, whose sign-in is refused on the first
+    read. Returns the companies read to the end, as they finish."""
+    read: list[str] = []
+
+    class Refused(Empty):
+        def list_contacts(self):
+            raise RuntimeError("invalid_code: the sign-in was refused")
+
+    class Answers(Empty):
+        def __init__(self, connection_id): self.connection_id = connection_id
+
+        def list_items(self):
+            read.append(self.connection_id)
+            return []
+
+    monkeypatch.setattr(
+        "app.ingestion.sync.get_source",
+        lambda session, org, since=None, connection_id=None, **kw: (
+            Refused() if connection_id in refused else Answers(connection_id)))
+    monkeypatch.setattr(jobs, "thread_dispatch", client.inline)
+    return read
+
+
+@pytest.mark.parametrize("refused", ["conn_sls", "conn_4u", "conn_ups"])
+def test_one_refused_sign_in_does_not_stop_the_other_companies(
+        client, monkeypatch, refused):
+    """Separate books behind separate sign-ins. The first refusal used to end the
+    run, so every company after it in the list stopped refreshing, for as long
+    as nobody reconnected the one."""
+    _connect(client, ("conn_sls", "SLS Engineers", True),
+             ("conn_4u", "4U Precision", True), ("conn_ups", "UPS", True))
+    read = _refusing(monkeypatch, client, refused)
+
+    client.post("/api/v1/data/sync", headers=_hdr(client), json={})
+
+    assert set(read) == {"conn_sls", "conn_4u", "conn_ups"} - {refused}
+    s = client.Maker()
+    run = s.query(models.SyncRun).one()
+    label = {"conn_sls": "SLS Engineers", "conn_4u": "4U Precision",
+             "conn_ups": "UPS"}[refused]
+    assert run.status == "PARTIAL", "one company's figures are still the old ones"
+    assert run.error.startswith(f"{label}: ") and "refused" in run.error
+    companies = run.notes[jobs.COMPANIES_NOTE]
+    assert {k: v["status"] for k, v in companies.items()} == {
+        "conn_sls": "OK", "conn_4u": "OK", "conn_ups": "OK", refused: "FAILED"}
+    assert "refused" in companies[refused]["error"]
+    s.close()
+
+
+def test_a_run_no_company_answered_is_a_failed_run(client, monkeypatch):
+    _connect(client, ("conn_sls", "SLS Engineers", True),
+             ("conn_4u", "4U Precision", True))
+    _refusing(monkeypatch, client, "conn_sls", "conn_4u")
+
+    client.post("/api/v1/data/sync", headers=_hdr(client), json={})
+
+    s = client.Maker()
+    run = s.query(models.SyncRun).one()
+    assert run.status == "FAILED"
+    assert {v["status"] for v in run.notes[jobs.COMPANIES_NOTE].values()} == {"FAILED"}
+    s.close()
+
+
+def test_a_full_re_read_clears_the_cursor_of_every_company(client, monkeypatch):
+    """A cursor left standing has its documents skipped as already held, which
+    is the one thing a full re-read is asked not to do. Only the first company's
+    was cleared."""
+    _pulled_connections(client, monkeypatch)
+    _connect(client, ("conn_sls", "SLS Engineers", True),
+             ("conn_4u", "4U Precision", True))
+    s = client.Maker()
+    for connection_id in ("conn_sls", "conn_4u"):
+        s.add(models.IngestedDocument(
+            organization_id=ORG, connection_id=connection_id,
+            doc_type="invoice", doc_id="INV-1",
+            modified_at="2026-01-01T00:00:00Z"))
+    s.commit()
+
+    client.post("/api/v1/data/sync", headers=_hdr(client), json={"full": True})
+
+    s.expire_all()
+    assert s.query(models.IngestedDocument).count() == 0
+    s.close()
+
+
 def test_an_organization_with_no_connections_still_pulls_once(client, monkeypatch):
     """The fixture source in development, and the legacy environment-variable
     credentials. Both want exactly one unattributed pass, which is what an empty

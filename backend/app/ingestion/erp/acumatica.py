@@ -118,9 +118,8 @@ class AcumaticaClient(RestTransport):
                 params["$expand"] = expand
             if filter_:
                 params["$filter"] = filter_
-            rows = self.request("GET", f"{self._entity}/{name}", params=params)
-            if not isinstance(rows, list):
-                rows = []
+            rows = self.rows(
+                self.request("GET", f"{self._entity}/{name}", params=params), name)
             yield from rows
             if len(rows) < _PAGE:
                 return
@@ -657,6 +656,13 @@ class AcumaticaSource:
             yield payload
         self._tally.complete(kind)
 
+    def _headers(self, kind: str, id_key: str,
+                 payloads: Iterable[dict[str, Any]]) -> Iterator[dict[str, Any]]:
+        """A kind read from its header rows alone, windowed and tallied."""
+        return self._tally.listing(kind, id_key, (
+            p for p in payloads if _is_trade(p)
+            and in_window(p.get("date"), self._since, self._until)))
+
     # ── the source protocol ──────────────────────────────────────────────────
     def list_contacts(self) -> Iterable[dict[str, Any]]:
         return (translate_customer(r) for r in self._rows("Customer"))
@@ -677,13 +683,9 @@ class AcumaticaSource:
 
     def list_customer_payments(self, skip: Optional[SkipPredicate] = None
                                ) -> Iterable[dict[str, Any]]:
-        for row in self._rows("Payment", expand="DocumentsToApply"):
-            payload = translate_payment(row)
-            if not _is_trade(payload):
-                continue
-            if not in_window(payload.get("date"), self._since, self._until):
-                continue
-            yield payload
+        return self._headers("customerpayment", "payment_id", (
+            translate_payment(r)
+            for r in self._rows("Payment", expand="DocumentsToApply")))
 
     def list_quotes(self, skip: Optional[SkipPredicate] = None
                     ) -> Iterable[dict[str, Any]]:
@@ -713,17 +715,13 @@ class AcumaticaSource:
         # Quotes live in this entity too and are read by ``list_quotes``.
         # Without this exclusion one document would arrive twice under two
         # kinds, and an offer nobody accepted would be counted as demand.
-        return (p for p in (translate_sales_order(r)
-                            for r in self._rows("SalesOrder")
-                            if not _is_quote(r))
-                if _is_trade(p)
-                and in_window(p.get("date"), self._since, self._until))
+        return self._headers("salesorder", "salesorder_id", (
+            translate_sales_order(r) for r in self._rows("SalesOrder")
+            if not _is_quote(r)))
 
     def list_purchase_orders(self) -> Iterable[dict[str, Any]]:
-        return (p for p in (translate_purchase_order(r)
-                            for r in self._rows("PurchaseOrder"))
-                if _is_trade(p)
-                and in_window(p.get("date"), self._since, self._until))
+        return self._headers("purchaseorder", "purchaseorder_id", (
+            translate_purchase_order(r) for r in self._rows("PurchaseOrder")))
 
 
 def _build_source(material: CredentialMaterial,

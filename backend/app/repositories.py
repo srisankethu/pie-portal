@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Optional, Sequence
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import Session
 
 from . import clock
@@ -153,6 +153,18 @@ class ReadModelRepository:
         return [model.connector == self.connector,
                 model.connection_id == self.connection_id]
 
+    def _unclaimed(self, model):
+        """The rows nobody owns that this pull may take as its own.
+
+        The two graded kinds ``_for_upsert`` explains, as one clause, because a
+        second reader has to agree with it: ``document_lines`` asks which lines
+        belong to a document this pull has just adopted.
+        """
+        claimable = [model.connector.is_(None)]
+        if self.adopt_connectionless:
+            claimable.append(model.connector == self.connector)
+        return and_(model.connection_id.is_(None), or_(*claimable))
+
     def _for_upsert(self, model, external_id: str, *, ref_col: str = "external_id"):
         """The row this pull should write to, adopting an unclaimed one.
 
@@ -204,15 +216,11 @@ class ReadModelRepository:
         if row is not None or not self.connector:
             return row
 
-        claimable = [model.connector.is_(None)]
-        if self.adopt_connectionless:
-            claimable.append(model.connector == self.connector)
         unclaimed = self.s.scalar(
             select(model).where(
                 model.organization_id == self.org,
                 col == external_id,
-                model.connection_id.is_(None),
-                or_(*claimable),
+                self._unclaimed(model),
             )
         )
         if unclaimed is not None:
@@ -847,19 +855,16 @@ class ReadModelRepository:
         against anything else would treat a document the pull never looked for
         as one Zoho has deleted.
 
-        **Scoped to this connection's own rows, like ``retire_document``**, and
-        it was not — the cursor subquery pinned the *reference* to this book
-        while the date bound read whatever row carried that reference. Where two
-        connected companies issue one reference, this company's document could
-        sit outside the covered window and the other's inside it, and the date
-        test would pass on the neighbour's row: a document this pull never
-        looked for, reported as one the source has deleted. ``retire_document``
-        is scoped and so would delete only this company's row — which is the row
-        that should never have been a candidate. No connector shipped today
-        keys ``external_ref`` on anything but a system-wide id, so the collision
-        is not reachable; the two functions disagreeing about their own rule is
-        reason enough, and ``retire_document``'s comment already claims this one
-        behaves this way.
+        **Scoped by the row's own provenance, like ``retire_document``.** The
+        two must agree about which rows are this company's: where two connected
+        companies issue one reference, this company's document can sit outside
+        the covered window while the other's sits inside it.
+
+        The resume cursor is deliberately not consulted. It says what this pull
+        may skip fetching, and it is silent about documents that are held all
+        the same: orders and credit notes never had an entry, and a full
+        re-read empties it first — so requiring one meant a document deleted
+        before a full re-read could never be removed again.
         """
         table = _MIRRORED.get(doc_type)
         if table is None:
@@ -871,27 +876,8 @@ class ReadModelRepository:
                 *self._source(model),
                 getattr(model, date_col) >= start,
                 getattr(model, date_col) <= end,
-                getattr(model, ref_col).in_(self._cursor_refs(doc_type)),
             ))
         return [str(r) for r in rows]
-
-    def _cursor_refs(self, doc_type: str) -> Any:
-        """This connection's document ids for one kind, as a subquery.
-
-        The third guard `_mirror` names: *only this connection's documents*.
-        The fact tables cannot answer it — they carry a reference and no book —
-        so the cursor table does, and it can: `mark_ingested` writes one row per
-        document per connection, immediately before each `_mirror` call.
-
-        A connection of ``None`` compares ``IS NULL`` and so matches exactly the
-        rows written by a caller that had no connection either, which is what
-        keeps a scripted pull behaving as it always has.
-        """
-        return select(models.IngestedDocument.doc_id).where(
-            models.IngestedDocument.organization_id == self.org,
-            models.IngestedDocument.connection_id == self.connection_id,
-            models.IngestedDocument.doc_type == doc_type,
-        )
 
     def unattributable_in_window(self, doc_type: str, start: date,
                                  end: date) -> int:
@@ -910,19 +896,38 @@ class ReadModelRepository:
         table = _MIRRORED.get(doc_type)
         if table is None or self.connection_id is None:
             return 0
-        model, ref_col, date_col = table
-        orphans = select(models.IngestedDocument.doc_id).where(
-            models.IngestedDocument.organization_id == self.org,
-            models.IngestedDocument.connection_id.is_(None),
-            models.IngestedDocument.doc_type == doc_type,
-        )
+        model, _ref_col, date_col = table
         return int(self.s.scalar(
             select(func.count()).select_from(model).where(
                 model.organization_id == self.org,
+                model.connection_id.is_(None),
                 getattr(model, date_col) >= start,
                 getattr(model, date_col) <= end,
-                getattr(model, ref_col).in_(orphans),
             )) or 0)
+
+    def document_lines(self, doc_type: str, doc_id: str) -> list[Any]:
+        """The line rows held for one of this connection's documents.
+
+        Includes a line this pull would adopt if the document still carried it.
+        The document's other lines are adopted as they are written, so one the
+        source has since removed would otherwise be the only row left behind.
+
+        The header is asked for first because that is an indexed lookup and the
+        prefix match is not: a first import of a large book would otherwise
+        scan every line written so far, once per document, to find nothing.
+        """
+        header, header_ref, _date = _MIRRORED[doc_type]
+        if self._for_upsert(header, doc_id, ref_col=header_ref) is None:
+            return []
+        held: list[Any] = []
+        for model, ref_col, prefixed in _RETIRE_FROM.get(doc_type, ()):
+            if prefixed:
+                held += self.s.scalars(select(model).where(
+                    model.organization_id == self.org,
+                    getattr(model, ref_col).startswith(f"{doc_id}:",
+                                                       autoescape=True),
+                    or_(and_(*self._source(model)), self._unclaimed(model))))
+        return held
 
     def retire_document(self, doc_type: str, doc_id: str) -> int:
         """Remove a document's read-model rows. Returns how many.
@@ -935,8 +940,10 @@ class ReadModelRepository:
         for model, ref_col, prefixed in _RETIRE_FROM.get(doc_type, ()):
             column = getattr(model, ref_col)
             # Line rows are keyed `{doc_id}:{line_id}`; header rows are the id.
-            match = (column.startswith(f"{doc_id}:") if prefixed
-                     else column == doc_id)
+            # Escaped because some systems put `_` in a document number, and an
+            # unescaped one matches any character — another document's lines.
+            match = (column.startswith(f"{doc_id}:", autoescape=True)
+                     if prefixed else column == doc_id)
             # Scoped to this connection, which the fact tables can finally
             # express. Until they carried provenance this matched on
             # `(organization_id, external_ref)` alone, so retiring one company's
@@ -951,6 +958,11 @@ class ReadModelRepository:
                 select(model).where(model.organization_id == self.org, match,
                                     *self._source(model))).all()
             for row in rows:
+                if model in _SETTLEMENTS:
+                    # What it settled goes first: those rows point at it.
+                    child, parent = _SETTLEMENTS[model]
+                    removed += self.drop_settlements(
+                        child, parent, getattr(row, parent), keep=set())
                 self.s.delete(row)
                 removed += 1
         # The cursor goes too, or the next pull believes it still holds it.
@@ -963,6 +975,25 @@ class ReadModelRepository:
         for row in cursor:
             self.s.delete(row)
         return removed
+
+    def drop_settlements(self, model: Any, parent: str, parent_id: str,
+                         keep: set[str]) -> int:
+        """Delete what one payment or credit no longer settles.
+
+        ``keep`` holds the references the source still states. An application
+        taken back there has to leave here too, or the document it once settled
+        goes on reading as settled by it.
+        """
+        rows = self.s.scalars(select(model).where(
+            model.organization_id == self.org,
+            getattr(model, parent) == parent_id)).all()
+        gone = [row for row in rows if row.external_ref not in keep]
+        for row in gone:
+            self.s.delete(row)
+        # Out before the header can be: nothing maps the reference between the
+        # two, so the session would not order the deletes by itself.
+        self.s.flush()
+        return len(gone)
 
     def clear_ingested(self) -> int:
         """Forget this connection's cursor, so its next pull re-fetches
@@ -1143,9 +1174,7 @@ class ReadModelRepository:
             app_row.paid_on = paid_on
             app_row.amount_applied = a.amount_applied
             app_row.source_ref = source_ref
-        for ref, stale in existing.items():
-            if ref not in seen:
-                self.s.delete(stale)
+        self.drop_settlements(model, parent_column.key, parent_id, keep=seen)
 
     def upsert_sales_order(self, customer_id: Optional[str],
                            so: SalesOrderIn) -> models.SalesOrderDoc:
@@ -1914,6 +1943,14 @@ _MIRRORED: dict[str, tuple[Any, str, str]] = {
     # as a question nobody could answer. Dated on the quote's own ``date``,
     # which is what the listing was bounded by.
     "quote": (models.QuoteDoc, "external_ref", "date"),
+    # Orders are the ones that only ever grew: nothing else closes an order
+    # that was voided or deleted rather than fulfilled.
+    "salesorder": (models.SalesOrderDoc, "external_ref", "date"),
+    "purchaseorder": (models.PurchaseOrderDoc, "external_ref", "date"),
+    "customerpayment": (models.PaymentReceipt, "external_ref", "date"),
+    "vendorpayment": (models.VendorPaymentDoc, "external_ref", "date"),
+    "creditnote": (models.CreditNoteDoc, "external_ref", "date"),
+    "vendorcredit": (models.VendorCreditDoc, "external_ref", "date"),
 }
 
 #: What to delete when a document is retired. The boolean says whether the
@@ -1939,4 +1976,20 @@ _RETIRE_FROM: dict[str, tuple[tuple[Any, str, bool], ...]] = {
     # possible mistakes.
     "quote": ((models.ErpQuoteLine, "quote_ref", False),
               (models.QuoteDoc, "external_ref", False)),
+    "salesorder": ((models.SalesOrderDoc, "external_ref", False),),
+    "purchaseorder": ((models.PurchaseOrderDoc, "external_ref", False),),
+    "customerpayment": ((models.PaymentReceipt, "external_ref", False),),
+    "vendorpayment": ((models.VendorPaymentDoc, "external_ref", False),),
+    "creditnote": ((models.CreditNoteDoc, "external_ref", False),),
+    "vendorcredit": ((models.VendorCreditDoc, "external_ref", False),),
+}
+
+#: Payments and credits, and the rows saying what each one settled. Those hang
+#: off the header's own key rather than its reference, so ``_RETIRE_FROM``'s two
+#: ways of matching cannot find them.
+_SETTLEMENTS: dict[Any, tuple[Any, str]] = {
+    models.PaymentReceipt: (models.PaymentApplication, "payment_receipt_id"),
+    models.VendorPaymentDoc: (models.BillPaymentApplication, "vendor_payment_id"),
+    models.CreditNoteDoc: (models.CreditNoteApplication, "credit_note_id"),
+    models.VendorCreditDoc: (models.VendorCreditApplication, "vendor_credit_id"),
 }

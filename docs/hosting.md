@@ -375,14 +375,21 @@ it spent discovering that nothing moved.
 
 What that buys costs one thing, and it is worth understanding rather than
 discovering: a listing that stopped early has not seen the whole book, so it
-cannot tell you about a document that was **deleted or voided** in Zoho. The
-code refuses to guess — an early-stopped listing is not marked complete, and the
-deletion sweep declines to run against it. Nothing is silently pruned; the
-mirror simply lags on deletions until a full listing happens.
+cannot tell you about an invoice or a bill that was **deleted or voided** in
+Zoho. (Orders, quotes, payments and credits are listed whole on every pull, so
+one deleted there leaves on the next.) The code refuses to guess — an
+early-stopped listing is not marked complete, and the deletion sweep declines to
+run against it. Nothing is silently pruned; the mirror simply lags on deletions
+until a full listing happens.
 
 That is what `--reconcile` is for. It lists everything while still skipping
 unchanged documents, so it costs list calls only — minutes, not the original
-hour — and it is the only mode that notices a deletion.
+hour — and short of a full re-read it is the only mode that notices a deleted
+invoice or bill.
+
+What neither mode does is re-read a document whose modified stamp has not moved.
+A document edited in Zoho replaces the lines it had; one imported wrongly by an
+earlier version and not edited since is only corrected by `--full`.
 
 ```bash
 # Nightly at 01:30 — incremental. Minutes.
@@ -392,7 +399,7 @@ hour — and it is the only mode that notices a deletion.
 (crontab -l 2>/dev/null; echo '30 2 * * 0 cd ~/pie-portal && docker compose --env-file .env.production exec -T api python -m app.sync_all --reconcile >> ~/sync.log 2>&1') | crontab -
 ```
 
-| Mode | Detail calls | List calls | Sees deletions | Use |
+| Mode | Detail calls | List calls | Sees deleted invoices and bills | Use |
 |---|---|---|---|---|
 | default | changed only | stops at the mark | no | nightly |
 | `--reconcile` | changed only | whole window | **yes** | weekly |

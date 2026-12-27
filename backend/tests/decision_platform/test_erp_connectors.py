@@ -30,6 +30,7 @@ from decimal import Decimal
 from urllib.parse import quote, unquote
 
 import dataclasses
+from types import SimpleNamespace
 
 import pytest
 from fastapi import FastAPI
@@ -615,6 +616,73 @@ class _Quiet(RestTransport):
     def _sleep(self, seconds):
         if seconds > 0:
             self.slept.append(seconds)
+
+
+# ── what a listing may say is absent ────────────────────────────────────────
+def _source_over(rows, connector):
+    """One connector's source, its client answering every listing with ``rows``."""
+    def answer(*_a, **_k):
+        return iter([dict(r) for r in rows])
+
+    return {
+        "dynamics365": lambda: dynamics365.BusinessCentralSource(
+            SimpleNamespace(pages=answer), "co"),
+        "netsuite": lambda: netsuite.NetSuiteSource(SimpleNamespace(suiteql=answer)),
+        "acumatica": lambda: acumatica.AcumaticaSource(
+            SimpleNamespace(entities=answer)),
+        "prophet21": lambda: prophet21.Prophet21Source(SimpleNamespace(view=answer)),
+        "sage_x3": lambda: sage.SageX3Source(SimpleNamespace(query=answer)),
+        "sage100": lambda: sage.Sage100Source(SimpleNamespace(resources=answer)),
+    }[connector]()
+
+
+#: One order under each connector's own id field, for both directions.
+_ORDER_IDS = {
+    "dynamics365": ("id", "id"), "netsuite": ("id", "id"),
+    "acumatica": ("OrderNbr", "OrderNbr"), "prophet21": ("order_no", "po_no"),
+    "sage_x3": ("NUM", "NUM"), "sage100": ("SalesOrderNo", "PurchaseOrderNo"),
+}
+
+
+@pytest.mark.parametrize("connector", sorted(_ORDER_IDS))
+def test_every_connector_says_which_orders_its_listing_held(connector):
+    """Without this the deletion sweep never runs for orders, and one deleted in
+    the ERP counts as open for ever. Not complete until the last row is taken:
+    an order the listing never reached is not one that is gone."""
+    for method, kind, id_field in zip(
+            ("list_sales_orders", "list_purchase_orders"),
+            ("salesorder", "purchaseorder"), _ORDER_IDS[connector]):
+        src = _source_over([{id_field: "1"}, {id_field: "2"}], connector)
+        rows = iter(getattr(src, method)())
+        next(rows)
+        assert kind not in src.listing_complete
+        list(rows)
+        assert src.listed[kind] == {"1", "2"}
+        assert kind in src.listing_complete
+
+
+@pytest.mark.parametrize("client, read", [
+    (dynamics365.BusinessCentralClient(tenant_id="t", client_id="c", client_secret="s"),
+     lambda c: c.pages("salesInvoices", company_id="co")),
+    (netsuite.NetSuiteClient(account_id="1", consumer_key="k", consumer_secret="s",
+                             token_id="t", token_secret="s"),
+     lambda c: c.suiteql("SELECT id FROM transaction")),
+    (acumatica.AcumaticaClient(base_url="https://erp.example", username="u",
+                               password="p", tenant="T"),
+     lambda c: c.entities("SalesInvoice")),
+    (prophet21.Prophet21Client(base_url="https://erp.example", username="u",
+                               password="p"),
+     lambda c: c.view("invoice_hdr")),
+    (sage.SageX3Client(base_url="https://erp.example", username="u", password="p",
+                       endpoint="PROD"),
+     lambda c: c.query("SINVOICE")),
+], ids=lambda v: getattr(v, "system", ""))
+def test_a_reply_with_no_list_in_it_is_not_an_empty_book(client, read, monkeypatch):
+    """Read as one, the listing would finish having seen nothing and the sweep
+    would remove every document held."""
+    monkeypatch.setattr(client, "request", lambda *a, **k: {"message": "try later"})
+    with pytest.raises(IngestionError, match="without a list"):
+        list(read(client))
 
 
 # ── the Business Central quote write ────────────────────────────────────────

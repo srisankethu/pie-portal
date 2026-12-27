@@ -132,7 +132,7 @@ class NetSuiteClient(RestTransport):
             }
             body = self.request("POST", url, params=params, json={"q": query},
                                 headers=headers, replayable=True)
-            for row in body.get("items") or []:
+            for row in self.rows(body.get("items"), "a query"):
                 row.pop("links", None)
                 yield row
             if not body.get("hasMore"):
@@ -674,21 +674,23 @@ class NetSuiteSource:
     def list_customer_payments(self, skip: Optional[SkipPredicate] = None
                                ) -> Iterable[dict[str, Any]]:
         where = "t.type = 'CustPymt'" + self._window_clause()
-        return (translate_payment(r) for r in self._client.suiteql(
-            "SELECT t.id, TO_CHAR(t.trandate, 'YYYY-MM-DD') AS trandate, "
-            "t.entity, t.foreigntotal, "
-            "TO_CHAR(t.lastmodifieddate, 'YYYY-MM-DD\"T\"HH24:MI:SS') "
-            "AS lastmodified, "
-            "TO_CHAR(t.createddate, 'YYYY-MM-DD\"T\"HH24:MI:SS') "
-            "AS createdtime "
-            f"FROM transaction t WHERE {where} ORDER BY t.id"))
+        return self._tally.listing("customerpayment", "payment_id", (
+            translate_payment(r) for r in self._client.suiteql(
+                "SELECT t.id, TO_CHAR(t.trandate, 'YYYY-MM-DD') AS trandate, "
+                "t.entity, t.foreigntotal, "
+                "TO_CHAR(t.lastmodifieddate, 'YYYY-MM-DD\"T\"HH24:MI:SS') "
+                "AS lastmodified, "
+                "TO_CHAR(t.createddate, 'YYYY-MM-DD\"T\"HH24:MI:SS') "
+                "AS createdtime "
+                f"FROM transaction t WHERE {where} ORDER BY t.id")))
 
     def list_purchase_orders(self) -> Iterable[dict[str, Any]]:
         where = "t.type = 'PurchOrd'" + self._window_clause()
-        return (translate_purchase_order(r) for r in self._client.suiteql(
-            f"SELECT {self._HEADER_COLUMNS} "
-            "FROM transaction t LEFT JOIN currency c ON c.id = t.currency "
-            f"WHERE {where} ORDER BY t.id"))
+        return self._tally.listing("purchaseorder", "purchaseorder_id", (
+            translate_purchase_order(r) for r in self._client.suiteql(
+                f"SELECT {self._HEADER_COLUMNS} "
+                "FROM transaction t LEFT JOIN currency c ON c.id = t.currency "
+                f"WHERE {where} ORDER BY t.id")))
 
     def list_quotes(self, skip: Optional[SkipPredicate] = None
                     ) -> Iterable[dict[str, Any]]:
@@ -707,11 +709,12 @@ class NetSuiteSource:
 
     def list_sales_orders(self) -> Iterable[dict[str, Any]]:
         where = "t.type = 'SalesOrd'" + self._window_clause()
-        return (translate_sales_order(r) for r in self._client.suiteql(
-            "SELECT t.id, t.tranid, TO_CHAR(t.trandate, 'YYYY-MM-DD') "
-            "AS trandate, TO_CHAR(t.shipdate, 'YYYY-MM-DD') AS shipdate, "
-            "t.entity, BUILTIN.DF(t.status) AS status, t.foreigntotal "
-            f"FROM transaction t WHERE {where} ORDER BY t.id"))
+        return self._tally.listing("salesorder", "salesorder_id", (
+            translate_sales_order(r) for r in self._client.suiteql(
+                "SELECT t.id, t.tranid, TO_CHAR(t.trandate, 'YYYY-MM-DD') "
+                "AS trandate, TO_CHAR(t.shipdate, 'YYYY-MM-DD') AS shipdate, "
+                "t.entity, BUILTIN.DF(t.status) AS status, t.foreigntotal "
+                f"FROM transaction t WHERE {where} ORDER BY t.id")))
 
 
 def _build_source(material: CredentialMaterial,

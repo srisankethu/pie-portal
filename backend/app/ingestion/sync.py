@@ -796,6 +796,8 @@ class SyncService:
                                     str(raw.get("last_modified_time") or ""))
             self.report.payments += 1
         self._note_listing_finished("customerpayment")
+        self._mirror("customerpayment", "customerpayment",
+                     name="customer_payment")
 
     def _sync_purchase_orders(self) -> None:
         for raw in self.source.list_purchase_orders():
@@ -817,6 +819,7 @@ class SyncService:
             self.log.record(ev.PURCHASE_ORDER_PLACED, po.date,
                        Source("purchase_order", po.external_ref), po)
             self.report.purchase_orders += 1
+        self._mirror("purchaseorder", "purchaseorder", name="purchase_order")
 
     def _sync_sales_orders(self) -> None:
         for raw in self.source.list_sales_orders():
@@ -839,6 +842,7 @@ class SyncService:
             self.log.record(ev.SALES_ORDER_PLACED, so.date,
                        Source("sales_order", so.external_ref), so)
             self.report.sales_orders += 1
+        self._mirror("salesorder", "salesorder", name="sales_order")
 
     def _sync_quote_documents(self) -> None:
         """Quotes as the ERP raised them — the demand side of the book.
@@ -917,10 +921,7 @@ class SyncService:
                 self.repo.replace_quote_lines(q)
                 self.report.quote_document_lines += len(q.lines)
             # Marked for every quote whose detail this run actually read,
-            # lines or none — see the predicate above. It is also what the
-            # deletion sweep reconciles against: a document with no cursor row
-            # is not a candidate for retirement, which is why this runs before
-            # ``_mirror`` and not only where a breakdown came back.
+            # lines or none — see the predicate above.
             if ref not in resumed:
                 self.repo.mark_ingested(
                     "quote", ref, str(raw.get("last_modified_time") or ""))
@@ -1021,7 +1022,11 @@ class SyncService:
             for app in applications:
                 self.repo.upsert_credit_note_application(
                     row.credit_note_id, customer_id, app)
+            self.repo.drop_settlements(
+                models.CreditNoteApplication, "credit_note_id",
+                row.credit_note_id, keep={a.external_ref for a in applications})
             self.report.credit_notes += 1
+        self._mirror("creditnote", "creditnote", name="credit_note")
 
     def _sync_vendor_credits(self) -> None:
         """Vendor credits and the bills they were set against.
@@ -1062,7 +1067,11 @@ class SyncService:
             for app in applications:
                 self.repo.upsert_vendor_credit_application(
                     row.vendor_credit_id, vendor_id, app)
+            self.repo.drop_settlements(
+                models.VendorCreditApplication, "vendor_credit_id",
+                row.vendor_credit_id, keep={a.external_ref for a in applications})
             self.report.vendor_credits += 1
+        self._mirror("vendor_credit", "vendorcredit", name="vendor_credit")
 
     def _sync_vendor_payments(self) -> None:
         for raw in self.source.list_vendor_payments(
@@ -1086,6 +1095,7 @@ class SyncService:
             self.repo.mark_ingested("vendorpayment", ref,
                                     str(raw.get("last_modified_time") or ""))
             self.report.vendor_payments += 1
+        self._mirror("vendorpayment", "vendorpayment", name="vendor_payment")
 
     def finish(self) -> None:
         """Assignments last: they are decided from the newest invoice found,
@@ -1102,8 +1112,12 @@ class SyncService:
         self.report.documents_fetched += getattr(self.source, "documents_fetched", 0)
         self.report.documents_resumed += getattr(self.source, "documents_resumed", 0)
 
-    def _mirror(self, kind: str, doc_type: str) -> None:
+    def _mirror(self, kind: str, doc_type: str, *, name: str = "") -> None:
         """Retire what we hold and Zoho no longer reports.
+
+        ``kind`` is the source's name for the listing and ``doc_type`` the one
+        the resume cursor uses. ``name`` is what the event log and the run
+        report call the document, where that differs from the cursor's.
 
         A sync is supposed to leave PIE a mirror of the source, and until now it
         only ever added: a document deleted in Zoho, or voided there, stayed in
@@ -1124,12 +1138,11 @@ class SyncService:
 
         **Only this connection's documents.** Another connected company's
         invoice is not missing merely because this company's listing did not
-        mention it. The fact tables cannot answer which book a row came from —
-        they carry a reference and nothing else — so the cursor table does, via
-        `ingested_in_window`. A document whose provenance was never recorded is
-        counted into `report.unattributable` and left alone: it may belong to a
-        company this pull has never read, and of the two possible mistakes only
-        one is recoverable.
+        mention it. Each row carries the connection it came from, and
+        `ingested_in_window` reads that. A document whose provenance was never
+        recorded is counted into `report.unattributable` and left alone: it may
+        belong to a company this pull has never read, and of the two possible
+        mistakes only one is recoverable.
 
         The guard reaches the delete as well, which it did not always. Until
         the fact tables carried provenance, `retire_document` matched on
@@ -1161,9 +1174,13 @@ class SyncService:
 
         held = self.repo.ingested_in_window(doc_type, start, end)
         for doc_id in sorted(set(held) - listed):
-            self.log.supersede(doc_type, doc_id)
+            self.log.supersede(name or doc_type, doc_id)
+            # Named before the rows go: the customers and items a withdrawn
+            # document was counted under have to be recomputed without it.
+            for line in self.repo.document_lines(doc_type, doc_id):
+                self._touch(line)
             self.repo.retire_document(doc_type, doc_id)
-            self.report.retired.append({"kind": doc_type, "ref": doc_id})
+            self.report.retired.append({"kind": name or doc_type, "ref": doc_id})
         self.report.unattributable += self.repo.unattributable_in_window(
             doc_type, start, end)
 
@@ -1558,6 +1575,7 @@ class SyncService:
             ref = str(raw.get("invoice_id", "?"))
             if self._refuses_currency("invoice", ref, raw):
                 continue
+            held = self.repo.document_lines("invoice", ref)
             self.log.supersede("invoice", ref)
             # The receivable header first, and before the line check: an invoice
             # with no usable revenue lines is still money owed, and dropping it
@@ -1568,7 +1586,10 @@ class SyncService:
                 lines = normalize_invoice(raw, system=self.connector)
             except NormalizationError as e:
                 self.report.skip("invoice", ref, e.code, e.detail)
+                if e.code == "NO_LINES":
+                    self._replace_lines(held, [])
                 continue
+            self._replace_lines(held, lines)
             by_line = {str(ln.get("line_item_id") or i): ln
                        for i, ln in enumerate(raw.get("line_items") or [])}
             number = str(raw.get("invoice_number") or ref)
@@ -1709,6 +1730,7 @@ class SyncService:
             ref = str(raw.get("bill_id", "?"))
             if self._refuses_currency("bill", ref, raw):
                 continue
+            held = self.repo.document_lines("bill", ref)
             # One supersede per document, before anything is recorded from it.
             # A bill produces two kinds of event — the payable and its cost
             # lines — and superseding inside either emitter would retire the
@@ -1723,7 +1745,10 @@ class SyncService:
                 lines = normalize_bill(raw, system=self.connector)
             except NormalizationError as e:
                 self.report.skip("bill", ref, e.code, e.detail)
+                if e.code == "NO_LINES":
+                    self._replace_lines(held, [])
                 continue
+            self._replace_lines(held, lines)
             self._read_lines(ev.COST_LINE_RECORDED, "bill", ref, raw, lines)
             by_line = {str(ln.get("line_item_id") or i): ln
                        for i, ln in enumerate(raw.get("line_items") or [])}
@@ -1767,6 +1792,32 @@ class SyncService:
             self.repo.mark_ingested("bill", ref, str(raw.get("last_modified_time") or ""))
         self._note_listing_finished("bill")
         self._mirror("bill", "bill")
+
+    def _replace_lines(self, held: list[Any], lines: list[Any]) -> None:
+        """Drop the held lines a document no longer carries.
+
+        A line is written under its own id, so an edit that removes or splits
+        one leaves the old row beside the new ones and the document adds up to
+        more than it says. Only ever called with what the source answered: a
+        document whose lines could not be read keeps the ones it had.
+
+        ``lines`` is the document as stated, not as resolved. A line this pull
+        could not place is still on the document and is not removed for it.
+        """
+        stated = {line.external_ref for line in lines}
+        for row in held:
+            self._touch(row)
+            if row.external_ref not in stated:
+                self.s.delete(row)
+        self.s.flush()
+
+    def _touch(self, line: Any) -> None:
+        """Name whose metrics a held sale or cost line was part of, before it
+        moves: an invoice reassigned to another customer changes both."""
+        customer_id = getattr(line, "customer_id", None)
+        if customer_id:
+            self.report.touched_customer_ids.add(customer_id)
+        self.report.touched_product_ids.add(line.product_id)
 
     def _read_lines(self, event_type: str, doc_type: str, doc_id: str,
                     raw: dict[str, Any], lines: list[Any]) -> None:

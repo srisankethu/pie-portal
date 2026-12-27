@@ -20,7 +20,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field as dc_field
 from datetime import date, datetime
 from decimal import Decimal
-from typing import Any, Callable, Iterable, Optional
+from typing import Any, Callable, Iterable, Iterator, Optional
 
 from ..errors import IngestionError
 
@@ -540,6 +540,19 @@ class DocumentTally:
 
     def complete(self, kind: str) -> None:
         self.listing_complete.add(kind)
+
+    def listing(self, kind: str, id_key: str,
+                payloads: Iterable[dict[str, Any]]) -> Iterator[dict[str, Any]]:
+        """Pass one whole listing through, recording what it held.
+
+        For the kinds read from their header rows alone. Complete only once the
+        caller has taken the last row: a listing abandoned half way is not
+        evidence about what it never reached.
+        """
+        for payload in payloads:
+            self.saw(kind, payload[id_key])
+            yield payload
+        self.complete(kind)
 
 
 def group_lines(rows: Iterable[dict[str, Any]], header_key: str,

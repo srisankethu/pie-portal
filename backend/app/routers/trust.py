@@ -289,6 +289,9 @@ def post_erasure(body: EraseRequest,
 
     row = erasure.erase(session, principal.organization_id,
                         reason=body.reason, actor_user_id=principal.user_id)
+    audit.append(session, organization_id=principal.organization_id,
+                 action=audit.ORGANIZATION_ERASED, actor=principal,
+                 subject_type="ERASURE_RECEIPT", subject_id=row.receipt_id)
     log.warning("erasure completed for %s by %s", principal.organization_id,
                 principal.user_id)
     return {

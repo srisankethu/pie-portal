@@ -23,7 +23,7 @@ from sqlalchemy.orm import sessionmaker
 
 import dbsupport
 from app.db import get_session
-from app.routers import platform_auth, trust as trust_router
+from app.routers import admin, platform_auth, trust as trust_router
 from app.seed import SEED_PASSWORD, ensure_org_and_users
 from app.trust import audit
 
@@ -43,7 +43,7 @@ def client():
     s.close()
 
     app = FastAPI()
-    for r in (platform_auth.router, trust_router.router):
+    for r in (platform_auth.router, trust_router.router, admin.router):
         app.include_router(r)
 
     def _override():
@@ -163,6 +163,71 @@ def test_the_audit_surface_is_owner_only(client):
                  "/api/v1/trust/audit/export"):
         assert client.get(path, headers=_hdr(client, SALES)).status_code == 403, path
         assert client.get(path, headers=_hdr(client)).status_code == 200, path
+
+
+# ── who may do what, and who changed it ─────────────────────────────────────
+def test_relaxing_an_approval_rule_is_on_the_chain(client):
+    """Approval off, a quote sent, approval back on: the policy row reads exactly
+    as it did before, and this is the only place the middle survives."""
+    hdr = _hdr(client)
+    for value in (False, True, True):
+        assert client.patch("/api/v1/admin/policy", headers=hdr, json={
+            "require_approval_for_quotes": value,
+            "allow_self_approval": False}).status_code == 200
+
+    rows = _entries(client, audit.POLICY_CHANGED)
+    assert [r.detail["changes"] for r in reversed(rows)] == [
+        {"require_approval_for_quotes": {"from": True, "to": False}},
+        {"require_approval_for_quotes": {"from": False, "to": True}},
+    ], "both sides, only what moved, and nothing for a save that moved nothing"
+    assert {(r.actor_label, r.subject_type) for r in rows} == {(OWNER, "APPROVAL_POLICY")}
+
+
+def test_giving_somebody_access_and_changing_it_is_on_the_chain(client):
+    hdr = _hdr(client)
+    made = client.post("/api/v1/admin/users", headers=hdr, json={
+        "name": "New Person", "email": "new@pie.example", "role": "SALESPERSON"}).json()
+    uid = made["user"]["user_id"]
+    for change in ({"role": "OWNER"}, {"member": False}, {"active": False},
+                   {"name": "Renamed"}):
+        assert client.patch(f"/api/v1/admin/users/{uid}", headers=hdr,
+                            json=change).status_code == 200
+
+    added, = _entries(client, audit.MEMBER_ADDED)
+    assert (added.subject_id, added.detail) == (uid, {"role": "SALESPERSON"})
+    changed = _entries(client, audit.MEMBER_CHANGED)
+    assert [r.detail["changes"] for r in reversed(changed)] == [
+        {"role": {"from": "SALESPERSON", "to": "OWNER"}},
+        {"member": {"from": True, "to": False}},
+        {"active": {"from": True, "to": False}},
+    ]
+
+
+def test_a_password_reset_is_on_the_chain_and_the_password_is_not(client):
+    hdr = _hdr(client)
+    made = client.post("/api/v1/admin/users", headers=hdr, json={
+        "name": "New Person", "email": "new@pie.example", "role": "SALESPERSON"}).json()
+    uid = made["user"]["user_id"]
+    reset = client.post(f"/api/v1/admin/users/{uid}/reset-password", headers=hdr).json()
+
+    row, = _entries(client, audit.PASSWORD_RESET)
+    assert (row.actor_label, row.subject_id) == (OWNER, uid)
+    s = client.Maker()
+    chain = audit.export_csv(s, ORG)
+    s.close()
+    assert uid in chain
+    assert made["temporary_password"] not in chain
+    assert reset["temporary_password"] not in chain
+
+
+def test_an_erasure_is_on_the_chain_it_leaves_behind(client):
+    hdr = _hdr(client)
+    r = client.post("/api/v1/trust/erasure", headers=hdr, json={
+        "confirm_organization_id": ORG, "reason": "We are leaving the service"})
+    assert r.status_code == 200, r.text
+    row, = _entries(client, audit.ORGANIZATION_ERASED)
+    assert row.actor_label == OWNER
+    assert client.get("/api/v1/trust/audit/verify", headers=hdr).json()["ok"] is True
 
 
 def test_the_verdict_covers_the_whole_chain_not_the_page(client):

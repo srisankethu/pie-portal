@@ -1749,7 +1749,11 @@ chain, not the returned page), `…/audit/verify` (the pollable check — report
 the first break or a clean bill), `…/audit/export` (JSON or CSV carrying every
 signed field so a third party can recompute the hashes without the vendor).
 Owner-only is load-bearing: the chain carries margin-policy transitions, and a
-per-role filtered chain would not verify.
+per-role filtered chain would not verify. Besides sign-ins, approvals and API
+keys it records every edit to the margin and approval policies
+(`POLICY_CHANGED`, both sides of each field), who was given access and what
+changed about it (`MEMBER_ADDED`, `MEMBER_CHANGED`), a password reset
+(`PASSWORD_RESET`, never the password) and an erasure (`ORGANIZATION_ERASED`).
 **Ends.** Clean verdict · a named first break (an incident) · export
 downloaded · 403 for any non-owner.
 ---

@@ -120,6 +120,13 @@ def _member_names(session: Session, org: str) -> dict[str, str]:
     return {u.user_id: u.name for u, _ in _members(session, org)}
 
 
+def _changes(before: dict, after: dict) -> dict[str, dict[str, Any]]:
+    """What moved, both sides, in the shape ``save_for_org`` records a margin
+    policy edit in."""
+    return {k: {"from": before[k], "to": after[k]}
+            for k in sorted(after) if after[k] != before[k]}
+
+
 # ── members ─────────────────────────────────────────────────────────────────
 @router.get("/users")
 def list_users(
@@ -200,6 +207,8 @@ def create_user(
     membership = memberships.add_member(
         session, organization_id=principal.organization_id, user_id=user.user_id,
         role=body.role, invited_by_user_id=principal.user_id)
+    _audit_member(session, principal, audit.MEMBER_ADDED, user,
+                  {"role": body.role.value})
     log.info("member added org=%s role=%s by=%s", principal.organization_id,
              body.role.value, principal.user_id)
     return {
@@ -207,6 +216,20 @@ def create_user(
         # Shown once, in the response to the owner who created the account.
         "temporary_password": password,
     }
+
+
+def _audit_member(session: Session, principal: Principal, action: str,
+                  user: models.User, detail: dict[str, Any]) -> None:
+    """Who did what to whose access. The id and never the address: this row
+    outlives an erasure. A password is not on it in any form."""
+    audit.append(session, organization_id=principal.organization_id, action=action,
+                 actor=principal, subject_type="USER", subject_id=user.user_id,
+                 detail=detail)
+
+
+def _access(user: models.User, membership: models.OrganizationMembership) -> dict:
+    return {"role": membership.role, "active": bool(user.active),
+            "member": membership.status == MembershipStatus.ACTIVE.value}
 
 
 class UpdateUser(BaseModel):
@@ -246,6 +269,7 @@ def update_user(
     session: Session = Depends(get_session),
 ) -> dict:
     user, membership = _require_member(session, principal, user_id)
+    before = _access(user, membership)
 
     if body.role is not None and body.role.value != membership.role:
         if user.user_id == principal.user_id:
@@ -293,6 +317,10 @@ def update_user(
         user.name = body.name.strip()
 
     session.flush()
+    after = _access(user, membership)
+    if after != before:
+        _audit_member(session, principal, audit.MEMBER_CHANGED, user,
+                      {"changes": _changes(before, after)})
     return _member_dict(user, membership,
                         _member_names(session, principal.organization_id))
 
@@ -313,6 +341,7 @@ def reset_password(
     # session working.
     user.password_changed_at = clock.now()
     session.flush()
+    _audit_member(session, principal, audit.PASSWORD_RESET, user, {})
     log.info("password reset org=%s user=%s by=%s", principal.organization_id,
              user.user_id, principal.user_id)
     return {"user_id": user.user_id, "temporary_password": password}
@@ -577,10 +606,19 @@ def update_policy(
     session: Session = Depends(get_session),
 ) -> dict:
     policy = approvals.get_policy(session, principal.organization_id)
-    for field, value in body.model_dump(exclude_none=True).items():
+    asked = body.model_dump(exclude_none=True)
+    before = {field: getattr(policy, field) for field in asked}
+    for field, value in asked.items():
         setattr(policy, field, value)
     policy.updated_by_user_id = principal.user_id
     session.flush()
+    changes = _changes(before, asked)
+    if changes:
+        audit.append(session, organization_id=principal.organization_id,
+                     action=audit.POLICY_CHANGED, actor=principal,
+                     subject_type="APPROVAL_POLICY",
+                     subject_id=principal.organization_id,
+                     detail={"changes": changes})
     log.info("policy updated org=%s by=%s", principal.organization_id,
              principal.user_id)
     return _policy_dict(policy)
